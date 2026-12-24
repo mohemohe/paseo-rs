@@ -942,16 +942,27 @@ mod tests {
         let providers = valid.agents.and_then(|a| a.providers).expect("providers");
         assert_eq!(providers.len(), 8);
 
-        // Upstream only lets the built-in agents and `acp` be extended.
-        for base in ["does-not-exist", "antigravity", "muse", "fx"] {
-            let config = format!(
-                r#"{{"agents":{{"providers":{{"bad":{{"extends":"{base}","label":"Bad"}}}}}}}}"#
-            );
-            let error = parse_persisted_config_str(&config).expect_err("unknown base must fail");
-            assert!(
-                error.to_string().contains("extends unknown provider"),
-                "{base}"
-            );
+        // A plugin can register the base later. An instance keeps what is its own.
+        let config = |fields: &str| {
+            format!(
+                r#"{{"agents":{{"providers":{{"work":{{"extends":"from-a-plugin"{fields}}}}}}}}}"#
+            )
+        };
+        let instance = r#","label":"Work","instanceDir":true,"instanceSettings":{"region":"us"}"#;
+        let valid = parse_persisted_config_str(&config(instance)).expect("a plugin's provider");
+        let work = &valid.agents.unwrap().providers.unwrap()["work"];
+        assert_eq!(work.instance_dir, Some(true));
+        assert_eq!(work.instance_settings.as_ref().unwrap()["region"], "us");
+        for (fields, expected) in [
+            ("", "must declare label"),
+            (r#","label":"Work","instanceDir":false"#, "expected true"),
+            (
+                r#","label":"Work","instanceSettings":[]"#,
+                "instanceSettings",
+            ),
+        ] {
+            let error = parse_persisted_config_str(&config(fields)).expect_err(fields);
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 }

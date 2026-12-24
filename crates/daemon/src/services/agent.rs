@@ -21,6 +21,7 @@ mod plugin_events;
 mod plugin_policy;
 mod prompt;
 mod provider_archive;
+mod provider_instances;
 mod provider_snapshot;
 mod provider_switch;
 mod provider_work;
@@ -39,6 +40,7 @@ mod workspace_actions;
 mod workspace_create;
 
 use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
+use provider_instances::{Instance, InstanceLaunch, instance_of};
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
 
@@ -57,8 +59,8 @@ use std::sync::{Arc, PoisonError, Weak};
 use futures_util::future::BoxFuture;
 use paseo_agent::providers::{
     ProviderKind, ProviderLaunchSpec, ProviderModelOverride, ProviderOverrideInput,
-    ProviderSession, ResolvedProviderConfig, launch_wrap_unsupported, locate_executable,
-    resolve_provider_registry,
+    ProviderSession, ResolvedProviderConfig, derive_provider, launch_wrap_unsupported,
+    locate_executable, merge_provider_options, resolve_provider_registry,
 };
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
@@ -286,6 +288,7 @@ struct AgentServiceInner {
     claude_versions: config::VersionCache,
     availability: catalog::AvailabilityCache,
     snapshots: provider_snapshot::SnapshotManager,
+    instances: provider_instances::ProviderInstances,
     /// Plugin providers registered by enabled server plugins (weak to avoid a cycle).
     plugin: std::sync::OnceLock<std::sync::Weak<super::PluginService>>,
     /// Creations and background queue resumes can outlive the requesting connection.
@@ -888,6 +891,7 @@ impl AgentService {
         let storage = workspace_updates.agent_storage();
         let merge_enabled = daemon_config.archive_after_merge.clone();
         let cleanup_enabled = daemon_config.idle_runtime_cleanup.clone();
+        let instances = provider_instances::ProviderInstances::new(&paseo_home);
         let service = Self {
             inner: Arc::new(AgentServiceInner {
                 daemon_config: Some(daemon_config),
@@ -917,6 +921,7 @@ impl AgentService {
                 claude_versions: Default::default(),
                 availability: Default::default(),
                 snapshots: Default::default(),
+                instances,
                 plugin: std::sync::OnceLock::new(),
                 creations: std::sync::Mutex::default(),
                 interrupt_session_timeout_ms: AtomicU64::new(
@@ -1019,7 +1024,30 @@ impl AgentService {
             (!session.commands.is_closed()).then_some(session.generation)?
         };
         let record = lookup_agent_record(&self.inner, id).await.ok()??;
-        let (overrides, registry) = self.usage_providers().await.ok()?;
+        let (overrides, registry, plugins) = self.usage_providers().await.ok()?;
+        let model = record
+            .runtime_info
+            .as_ref()
+            .and_then(|runtime| runtime.model.as_option().cloned())
+            .or_else(|| {
+                let config = record.config.as_option();
+                config.and_then(|config| config.model.as_option().cloned())
+            });
+        let mut plugins = plugins.into_iter();
+        if let Some(plugin) = plugins.find(|plugin| plugin.config.id == record.provider) {
+            let mut usage = self.plugin_usage_environment(&plugin).await?;
+            if usage.launch.command.is_empty() {
+                return None;
+            }
+            usage.env.extend(record.launch_env.unwrap_or_default());
+            return Some(AgentUsageScope {
+                generation,
+                provider: usage.provider,
+                model,
+                env: usage.env,
+                launch: usage.launch,
+            });
+        }
         let resolved = registry
             .into_iter()
             .find(|provider| provider.id == record.provider)?;
@@ -1049,15 +1077,10 @@ impl AgentService {
             resolved.env
         };
         env.extend(record.launch_env.clone().unwrap_or_default());
-        let config = record.config.as_option();
         Some(AgentUsageScope {
             generation,
             provider: provider.to_owned(),
-            model: record
-                .runtime_info
-                .as_ref()
-                .and_then(|runtime| runtime.model.as_option().cloned())
-                .or_else(|| config.and_then(|config| config.model.as_option().cloned())),
+            model,
             env: paseo_agent::login_shell::launch_env(env),
             launch,
         })
@@ -1069,29 +1092,28 @@ impl AgentService {
         (
             BTreeMap<String, paseo_core::config::ProviderOverride>,
             Vec<ResolvedProviderConfig>,
+            Vec<PluginProvider>,
         ),
         String,
     > {
         let home = self.inner.paseo_home.clone();
-        tokio::task::spawn_blocking(move || {
-            Ok((
-                read_provider_overrides(&home)?,
-                read_provider_registry(&home)?,
-            ))
-        })
-        .await
-        .map_err(|error| format!("config read task failed: {error}"))?
+        let overrides = tokio::task::spawn_blocking(move || read_provider_overrides(&home))
+            .await
+            .map_err(|error| format!("config read task failed: {error}"))??;
+        let (registry, plugins) = all_providers(&self.inner).await?;
+        Ok((overrides, registry, plugins))
     }
 
     /// Upstream `listProviderEnvironments`.
     pub(crate) async fn provider_usage_environments(&self) -> Vec<ProviderUsageEnvironment> {
-        let (overrides, registry) = match self.usage_providers().await {
+        let (overrides, registry, plugins) = match self.usage_providers().await {
             Ok(providers) => providers,
             Err(error) => {
                 eprintln!("usage discovery cannot read the providers: {error}");
                 return Vec::new();
             }
         };
+        let plugins = self.plugin_usage_environments(&overrides, plugins).await;
         registry
             .into_iter()
             .filter(|provider| {
@@ -1105,6 +1127,7 @@ impl AgentService {
                 provider: provider.derived_from.unwrap_or(provider.id),
                 label: provider.label,
             })
+            .chain(plugins)
             .collect()
     }
 
@@ -6691,7 +6714,7 @@ async fn plugin_provider_entries(
         .filter(|provider| wanted(&provider.config.id))
         .map(|provider| async move {
             let (mut entry, launch) =
-                plugin_provider_availability(plugin, &provider, fetched_at).await;
+                plugin_provider_availability(inner, plugin, &provider, fetched_at).await;
             let mut shared = None;
             if entry.status == paseo_protocol::ProviderStatus::Ready {
                 let listed = list_plugin_catalog(inner, plugin, &provider, cwd, launch, need).await;
@@ -6738,15 +6761,23 @@ async fn list_plugin_catalog(
     }
     let shared = if provider.metadata.has_catalog_cache_key {
         plugin
-            .provider_catalog_key(&provider.plugin_id, &config.id, options.clone())
+            .provider_catalog_key(&provider.plugin_id, &provider.metadata.id, options.clone())
             .await?
     } else {
         None
     };
-    let key = match &shared {
+    let mut key = match &shared {
         Some(key) => json!(["provider", key, config.options]),
         None => json!(["target", cwd, config.command, config.env, config.options]),
     };
+    // Other settings can come with other models.
+    if let (Some(instance), Some(key)) = (&provider.instance, key.as_array_mut()) {
+        key.push(json!([
+            instance.own_directory,
+            instance.settings,
+            instance.env
+        ]));
+    }
     let request = provider_snapshot::CatalogRequest {
         home: &inner.paseo_home,
         provider: &config.id,
@@ -6760,7 +6791,7 @@ async fn list_plugin_catalog(
         .catalogs()
         .list(request, async {
             plugin
-                .provider_catalog(&provider.plugin_id, &config.id, options)
+                .provider_catalog(&provider.plugin_id, &provider.metadata.id, options)
                 .await
                 .map(|catalog| plugin_catalog(&config.id, &catalog))
         })
@@ -6778,7 +6809,7 @@ async fn plugin_provider_availabilities(
     };
     let mut entries = Vec::new();
     for provider in plugin_providers(inner).await.unwrap_or_default() {
-        let (entry, _) = plugin_provider_availability(&plugin, &provider, fetched_at).await;
+        let (entry, _) = plugin_provider_availability(inner, &plugin, &provider, fetched_at).await;
         entries.push(entry);
     }
     entries
@@ -6831,6 +6862,7 @@ fn add_catalog(
 /// Whether a plugin provider can run, and the command it launches. `Ready` entries have no
 /// models yet.
 async fn plugin_provider_availability(
+    inner: &AgentServiceInner,
     plugin: &super::plugin::PluginService,
     provider: &PluginProvider,
     fetched_at: &str,
@@ -6840,7 +6872,7 @@ async fn plugin_provider_availability(
         provider: config.id.clone(),
         status: paseo_protocol::ProviderStatus::Unavailable,
         enabled: Some(config.enabled),
-        source: Some("plugin".to_owned()),
+        source: Some(config.source.to_owned()),
         error: None,
         models: None,
         modes: None,
@@ -6853,12 +6885,29 @@ async fn plugin_provider_availability(
         launch_wrap: config.launch_wrap.then_some(true),
         shown_models: (!config.shown_models.is_empty()).then(|| config.shown_models.clone()),
         authentication: provider.metadata.authentication.clone(),
+        instance_settings: None,
     };
+    if let Some(instance) = &provider.instance {
+        match inner.instances.describe(instance).await {
+            Ok(settings) => entry.instance_settings = settings,
+            Err(error) => {
+                tracing::warn!(provider = config.id, %error, "failed to read instance settings");
+            }
+        }
+    }
     if !config.enabled {
         return (entry, None);
     }
+    let instance = match provider.resolve_instance(inner, plugin).await {
+        Ok(instance) => instance,
+        Err(error) => {
+            entry.status = paseo_protocol::ProviderStatus::Error;
+            entry.error = Some(error);
+            return (entry, None);
+        }
+    };
     // Upstream reports a missing executable as unavailable without an error.
-    let Ok(launch) = plugin_provider_launch(config) else {
+    let Ok(launch) = plugin_provider_launch(config, &instance) else {
         return (entry, None);
     };
     entry.status = paseo_protocol::ProviderStatus::Ready;
@@ -6867,7 +6916,7 @@ async fn plugin_provider_availability(
             .as_ref()
             .map_or_else(|| json!({}), |launch| json!({ "launch": launch }));
         match plugin
-            .provider_status(&provider.plugin_id, &config.id, request)
+            .provider_status(&provider.plugin_id, &provider.metadata.id, request)
             .await
         {
             Ok(status) if status.get("available").and_then(Value::as_bool) == Some(true) => {}
@@ -6893,8 +6942,53 @@ struct PluginProvider {
     plugin_id: String,
     /// The plugin process that registered it.
     generation: u64,
+    /// What the plugin registered. An instance has another ID than this.
     metadata: paseo_plugin_runtime::PluginProviderMetadata,
     config: ResolvedProviderConfig,
+    /// `None` for a provider without instance hooks. An error when no plugin has the base.
+    instance: Option<Instance>,
+    missing_base: Option<String>,
+}
+
+impl PluginProvider {
+    /// What its instance adds to a launch. Nothing may launch the provider while this fails.
+    async fn resolve_instance(
+        &self,
+        inner: &AgentServiceInner,
+        plugin: &super::plugin::PluginService,
+    ) -> Result<InstanceLaunch, String> {
+        if let Some(error) = &self.missing_base {
+            return Err(error.clone());
+        }
+        match &self.instance {
+            Some(instance) => inner.instances.resolve(plugin, instance).await,
+            None => Ok(InstanceLaunch::default()),
+        }
+    }
+
+    /// A provider that extends one that nothing has, such as while its plugin is off.
+    fn without_base(
+        id: &str,
+        base: &str,
+        configured: &paseo_core::config::ProviderOverride,
+    ) -> Self {
+        let metadata = paseo_plugin_runtime::PluginProviderMetadata {
+            id: base.to_owned(),
+            ..Default::default()
+        };
+        let config = plugin_provider_config(&metadata, None);
+        let input = override_to_input(configured);
+        Self {
+            plugin_id: String::new(),
+            generation: 0,
+            config: derive_provider(id, &config, &input),
+            metadata,
+            instance: None,
+            missing_base: Some(format!(
+                "Custom provider '{id}' extends unknown provider '{base}'"
+            )),
+        }
+    }
 }
 
 /// The daemon's own providers and those of running plugins, with one provider for each id
@@ -6906,6 +7000,7 @@ async fn all_providers(
     let home = inner.paseo_home.clone();
     let config = inner.daemon_config.as_ref();
     let service = config.is_some_and(|config| config.opencode_service);
+    let was_instance = inner.instances.used();
     tokio::task::spawn_blocking(move || {
         let overrides = read_provider_overrides(&home)?;
         let mut registry = read_provider_registry(&home)?;
@@ -6916,29 +7011,71 @@ async fn all_providers(
         // Upstream has these only as plugins, which therefore replace the daemon's own.
         let replaceable =
             |kind: ProviderKind| matches!(kind, ProviderKind::Antigravity | ProviderKind::Muse);
+        let is_builtin = |id: &str| {
+            let mut known = registry.iter().filter(|known| known.id == id);
+            known.any(|known| known.source == "builtin" && !replaceable(known.kind))
+        };
         // Every use of a provider goes to the plugin that registered its id first.
         let mut seen = HashSet::new();
-        let plugins: Vec<_> = registered
+        let plugins: Vec<PluginProvider> = registered
             .into_iter()
             .filter(|(_, _, provider)| {
                 let configured = overrides.get(&provider.id);
-                let builtin = registry.iter().any(|known| {
-                    known.id == provider.id && known.source == "builtin" && !replaceable(known.kind)
-                });
-                !builtin
+                !is_builtin(&provider.id)
                     && configured.is_none_or(|configured| configured.extends.is_none())
                     && (configured.is_some() || provider.requires_configuration != Some(true))
                     && seen.insert(provider.id.clone())
             })
-            .map(|(plugin_id, generation, metadata)| PluginProvider {
-                config: plugin_provider_config(&metadata, overrides.get(&metadata.id)),
-                plugin_id,
-                generation,
-                metadata,
+            .map(|(plugin_id, generation, metadata)| {
+                let own = overrides.get(&metadata.id);
+                PluginProvider {
+                    config: plugin_provider_config(&metadata, own),
+                    instance: instance_of(&metadata.id, &plugin_id, generation, &metadata, own),
+                    plugin_id,
+                    generation,
+                    metadata,
+                    missing_base: None,
+                }
             })
             .collect();
-        // A bundled provider makes way for the plugin that upstream ships for it.
-        registry.retain(|known| plugins.iter().all(|plugin| plugin.config.id != known.id));
+        let extending = overrides.iter().filter_map(|(id, own)| {
+            let base = own.extends.as_deref().filter(|base| *base != "acp")?;
+            if ProviderKind::from_builtin_id(id).is_some() {
+                return None;
+            }
+            if let Some(base) = plugins.iter().find(|plugin| plugin.config.id == base) {
+                let (plugin, generation) = (&base.plugin_id, base.generation);
+                return Some(PluginProvider {
+                    plugin_id: plugin.clone(),
+                    generation,
+                    config: derive_provider(id, &base.config, &override_to_input(own)),
+                    instance: instance_of(id, plugin, generation, &base.metadata, Some(own)),
+                    metadata: base.metadata.clone(),
+                    missing_base: None,
+                });
+            }
+            // The daemon's own provider would run an instance without what the hooks of the
+            // plugin's give it, which can be another account.
+            let is_instance = own.instance_dir == Some(true)
+                || own.instance_settings.is_some()
+                || was_instance(id, base);
+            let known =
+                registry.iter().any(|known| known.id == *id) && (is_builtin(base) || !is_instance);
+            (!known).then(|| PluginProvider::without_base(id, base, own))
+        });
+        let extending: Vec<_> = extending.collect();
+        let plugins: Vec<_> = plugins.into_iter().chain(extending).collect();
+        // A bundled provider makes way for the plugin that upstream ships for it, also while the
+        // plugin is off when the user gave that one an account of its own.
+        registry.retain(|known| {
+            let replaced = known.source != "builtin" || replaceable(known.kind);
+            let is_instance = replaced
+                && overrides.get(&known.id).is_some_and(|own| {
+                    own.extends.is_none()
+                        && (own.instance_dir == Some(true) || own.instance_settings.is_some())
+                });
+            !is_instance && plugins.iter().all(|plugin| plugin.config.id != known.id)
+        });
         Ok((registry, plugins))
     })
     .await
@@ -7007,16 +7144,51 @@ fn plugin_provider_config(
 }
 
 /// The resolved command a plugin provider launches, or `None` when it declares no command.
-fn plugin_provider_launch(provider: &ResolvedProviderConfig) -> Result<Option<Value>, String> {
+fn plugin_provider_launch(
+    provider: &ResolvedProviderConfig,
+    instance: &InstanceLaunch,
+) -> Result<Option<Value>, String> {
+    plugin_launch(provider, instance, |program, env| {
+        Ok(json!({"command": locate_executable(program, env)?}))
+    })
+}
+
+/// Adds the arguments and the environment to the command that `locate` finds.
+fn plugin_launch(
+    provider: &ResolvedProviderConfig,
+    instance: &InstanceLaunch,
+    locate: impl FnOnce(&Path, &BTreeMap<String, String>) -> Result<Value, String>,
+) -> Result<Option<Value>, String> {
     let Some(program) = provider.program() else {
         return Ok(None);
     };
-    let executable = locate_executable(Path::new(program), &provider.env)?;
-    Ok(Some(json!({
-        "command": executable,
-        "args": provider.args(),
-        "env": paseo_agent::login_shell::launch_env(provider.env.clone()),
-    })))
+    let mut env = instance.env.clone().unwrap_or_default();
+    env.extend(provider.env.clone());
+    let mut launch = locate(Path::new(program), &env)?;
+    let own = instance.args.iter().flatten();
+    launch["args"] = provider.args().iter().chain(own).cloned().collect();
+    let unset = instance.unset_env.as_deref().unwrap_or_default();
+    launch["env"] = json!(paseo_agent::login_shell::launch_env_without(unset, env));
+    Ok(Some(launch))
+}
+
+/// The running plugin that contributes `provider`.
+async fn registered_plugin_provider(
+    inner: &AgentServiceInner,
+    provider: &ResolvedProviderConfig,
+) -> Result<(Arc<super::plugin::PluginService>, PluginProvider), String> {
+    let unavailable = || format!("Provider '{}' is not available", provider.id);
+    let plugin = inner
+        .plugin
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or_else(unavailable)?;
+    let registered = plugin_providers(inner)
+        .await?
+        .into_iter()
+        .find(|registered| registered.config.id == provider.id)
+        .ok_or_else(unavailable)?;
+    Ok((plugin, registered))
 }
 
 /// Connects to the plugin that contributes `provider`, for one agent session.
@@ -7024,18 +7196,8 @@ async fn connect_plugin_provider(
     inner: &AgentServiceInner,
     provider: &ResolvedProviderConfig,
 ) -> Result<paseo_agent::providers::PluginConnection, String> {
-    let unavailable = || format!("Provider '{}' is not available", provider.id);
-    let plugin = inner
-        .plugin
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .ok_or_else(unavailable)?;
-    let plugin_id = plugin_providers(inner)
-        .await?
-        .into_iter()
-        .find(|registered| registered.config.id == provider.id)
-        .ok_or_else(unavailable)?
-        .plugin_id;
+    let (plugin, registered) = registered_plugin_provider(inner, provider).await?;
+    let instance = registered.resolve_instance(inner, &plugin).await?;
     let mut request = json!({
         "clientInfo": {
             "name": "paseo",
@@ -7045,11 +7207,11 @@ async fn connect_plugin_provider(
         "versions": [paseo_agent::providers::PLUGIN_PROTOCOL_VERSION],
         "capabilities": paseo_agent::providers::PLUGIN_CAPABILITIES,
     });
-    if let Some(launch) = plugin_provider_launch(provider)? {
+    if let Some(launch) = plugin_provider_launch(provider, &instance)? {
         request["launch"] = launch;
     }
     plugin
-        .connect_provider(&plugin_id, &provider.id, request)
+        .connect_provider(&registered.plugin_id, &registered.metadata.id, request)
         .await
 }
 
@@ -7119,11 +7281,10 @@ fn merge_claude_provider(
                 .get_or_insert_with(BTreeMap::new)
                 .extend(extra_env.clone());
         }
-        if derived.options.is_some() {
-            merged.options = derived.options.clone();
-        }
-        if derived.params.is_some() {
-            merged.params = derived.params.clone();
+        if let Some(own) = derived.options.as_ref().or(derived.params.as_ref()) {
+            let mut options = merged.options.take().or(merged.params.take());
+            merge_provider_options(options.get_or_insert_default(), own);
+            merged.options = options;
         }
         if derived.models.is_some() {
             merged.models = derived.models.clone();
@@ -12299,6 +12460,7 @@ mod tests {
             claude_versions: Default::default(),
             availability: Default::default(),
             snapshots: Default::default(),
+            instances: provider_instances::ProviderInstances::new(home),
             plugin: std::sync::OnceLock::new(),
             creations: std::sync::Mutex::default(),
             interrupt_session_timeout_ms: AtomicU64::new(

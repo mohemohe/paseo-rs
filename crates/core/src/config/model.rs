@@ -834,6 +834,22 @@ pub struct ProviderOverride {
         skip_serializing_if = "Option::is_none"
     )]
     pub order: Option<f64>,
+    /// Gives this instance its own directory under the daemon home. Upstream only knows `true`.
+    #[serde(
+        rename = "instanceDir",
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_dir: Option<bool>,
+    /// Values for the fields the base provider declares. Secrets are stored apart from them.
+    #[serde(
+        rename = "instanceSettings",
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_settings: Option<JsonObject>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

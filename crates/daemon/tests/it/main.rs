@@ -111,6 +111,7 @@ mod projectless_workspaces;
 mod provider_image;
 mod provider_import;
 mod provider_installation;
+mod provider_instances;
 mod provider_snapshot;
 mod provider_switch;
 mod provider_work;

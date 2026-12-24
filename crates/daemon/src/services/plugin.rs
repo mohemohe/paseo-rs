@@ -233,6 +233,18 @@ impl PluginService {
             .await
     }
 
+    /// Runs a hook of the provider for one of its instances.
+    pub(crate) async fn provider_instance(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<Value, String> {
+        self.runtime
+            .provider_instance(plugin_id, provider_id, request)
+            .await
+    }
+
     /// Workspaces for which a provider returns the same key share its models and modes.
     pub(crate) async fn provider_catalog_key(
         &self,

@@ -191,7 +191,18 @@ fn apply_providers(raw: &mut Value, patch: &Value, current: &Value) -> Result<()
                     }
                 }
             }
-            merge(target, fields);
+            // An empty patch still adds the provider, with its defaults.
+            if target.is_null() {
+                *target = json!({});
+            }
+            // Upstream replaces every field but this one whole, so a key can be taken out of it.
+            let tools = fields.as_object_mut().unwrap().remove("paseoTools");
+            for (key, value) in fields.as_object().unwrap() {
+                target[key] = value.clone();
+            }
+            if let Some(tools) = tools {
+                merge(&mut target["paseoTools"], tools);
+            }
         }
     }
     if let Some(metadata) = patch.get("metadataGeneration") {

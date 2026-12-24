@@ -2102,6 +2102,8 @@ pub enum SessionInboundMessage {
     ProviderInstallationCheckUpdates(
         Box<crate::provider::ProviderInstallationCheckUpdatesRequestPayload>,
     ),
+    #[serde(rename = "provider.instance.secrets.set.request")]
+    ProviderInstanceSecretsSet(Box<crate::provider::ProviderInstanceSecretsSetRequestPayload>),
     #[serde(rename = "provider.installation.update.request")]
     ProviderInstallationUpdate(Box<crate::provider::ProviderInstallationUpdateRequestPayload>),
     #[serde(rename = "provider.installation.update.subscribe.request")]
@@ -3137,6 +3139,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "provider.installation.check_updates.response")]
     ProviderInstallationCheckUpdatesResponse {
         payload: Box<crate::provider::ProviderInstallationCheckUpdatesResponsePayload>,
+    },
+    #[serde(rename = "provider.instance.secrets.set.response")]
+    ProviderInstanceSecretsSetResponse {
+        payload: Box<crate::provider::ProviderInstanceSecretsSetResponsePayload>,
     },
     #[serde(rename = "provider.installation.update.response")]
     ProviderInstallationUpdateResponse {
@@ -5887,6 +5893,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "provider_diagnostic_request"
                         | "provider.installation.inspect.request"
                         | "provider.installation.check_updates.request"
+                        | "provider.instance.secrets.set.request"
                         | "provider.installation.update.request"
                         | "provider.installation.update.subscribe.request"
                         | "list_commands_request"
@@ -6202,6 +6209,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "provider_diagnostic_response"
                     | "provider.installation.inspect.response"
                     | "provider.installation.check_updates.response"
+                    | "provider.instance.secrets.set.response"
                     | "provider.installation.update.response"
                     | "provider.installation.update.subscribe.response"
                     | "provider.installation.update.progress"
@@ -6677,6 +6685,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::ProviderInstallationCheckUpdates(payload) => {
             Some(&payload.request_id)
         }
+        SessionInboundMessage::ProviderInstanceSecretsSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationUpdate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ProviderInstallationUpdateSubscribe(payload) => {
             Some(&payload.request_id)

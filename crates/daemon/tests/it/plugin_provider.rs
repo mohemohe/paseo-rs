@@ -24,7 +24,7 @@ export default function contribute(server) {
 "#;
 
 /// An ACP agent that asks before it edits and saves its sessions.
-const AGENT: &str = r#"#!/usr/bin/env python3
+pub(crate) const AGENT: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 root = os.path.dirname(os.path.abspath(__file__))
 def send(value):
@@ -89,13 +89,13 @@ for line in sys.stdin:
         send({"id": message["id"], "result": result})
 "#;
 
-struct Fixture {
-    home: TempDir,
-    cwd: PathBuf,
+pub(crate) struct Fixture {
+    pub(crate) home: TempDir,
+    pub(crate) cwd: PathBuf,
 }
 
 impl Fixture {
-    fn new(installed: bool) -> Self {
+    pub(crate) fn new(installed: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         let (cwd, plugin) = (root.join("project"), root.join("acp-example"));
@@ -142,7 +142,7 @@ impl Fixture {
         Self { home, cwd }
     }
 
-    fn requests(&self, method: &str) -> Vec<Value> {
+    pub(crate) fn requests(&self, method: &str) -> Vec<Value> {
         fs::read_to_string(self.home.path().join("requests.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -152,7 +152,7 @@ impl Fixture {
     }
 }
 
-async fn wait_for_plugin(client: &mut Client) {
+pub(crate) async fn wait_for_plugin(client: &mut Client) {
     for _ in 0..100 {
         let list = client
             .request(

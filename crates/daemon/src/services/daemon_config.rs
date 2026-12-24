@@ -350,23 +350,25 @@ impl DaemonConfigStore {
         self.handle(ctx, id, Operation::Get, None, None).await;
     }
 
+    /// Whether the configuration was applied.
     pub(crate) async fn set(
         &self,
         ctx: &SessionContext,
         id: String,
         config: Value,
         plugin: &PluginService,
-    ) {
+    ) -> bool {
         self.handle(ctx, id, Operation::Set(config), Some(plugin), None)
-            .await;
+            .await
     }
 
+    /// Whether the configuration was applied, as for `set`.
     pub(crate) async fn reload(
         &self,
         ctx: &SessionContext,
         id: String,
         services: &super::DaemonServices,
-    ) {
+    ) -> bool {
         // Match password.set lock order so a slow hash cannot overwrite a reload.
         let _mutation = self.password.mutations.lock().await;
         let listen_override = services.launch_options().listen_override;
@@ -383,7 +385,7 @@ impl DaemonConfigStore {
             Some(&services.plugin),
             listeners,
         )
-        .await;
+        .await
     }
 
     async fn handle(
@@ -393,7 +395,7 @@ impl DaemonConfigStore {
         op: Operation,
         plugin: Option<&PluginService>,
         listeners: Option<super::network_tunnel::ListenerReload<'_>>,
-    ) {
+    ) -> bool {
         let kind = match op {
             Operation::Get => "get_daemon_config_request",
             Operation::Set(_) => "set_daemon_config_request",
@@ -523,7 +525,7 @@ impl DaemonConfigStore {
                     if let Err(error) = plugin.reconcile_plugins(&state.view).await {
                         ctx.send_handler_error(id, kind, &error).await;
                         state.relay.apply();
-                        return;
+                        return true;
                     }
                     state.plugins_enabled = !state.plugins_enabled;
                 }
@@ -542,12 +544,17 @@ impl DaemonConfigStore {
                 if changed || toggle {
                     self.broadcast(&state.view).await;
                 }
+                true
             }
-            Err(error) if kind == "daemon.config.reload.request" => {
-                ctx.send_rpc_error(id, Some(kind.into()), error, Some("handler_error".into()))
-                    .await;
+            Err(error) => {
+                if kind == "daemon.config.reload.request" {
+                    let code = Some("handler_error".into());
+                    ctx.send_rpc_error(id, Some(kind.into()), error, code).await;
+                } else {
+                    ctx.send_handler_error(id, kind, &error).await;
+                }
+                false
             }
-            Err(error) => ctx.send_handler_error(id, kind, &error).await,
         }
     }
 

@@ -1057,6 +1057,18 @@ impl PluginRuntimeController {
             .await
     }
 
+    pub(crate) async fn provider_instance(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+    ) -> Result<Value, String> {
+        let process = self.provider_process(plugin_id)?;
+        process
+            .provider_instance(plugin_id, provider_id, request, self.rpc_timeout)
+            .await
+    }
+
     pub(crate) async fn provider_catalog_key(
         &self,
         plugin_id: &str,

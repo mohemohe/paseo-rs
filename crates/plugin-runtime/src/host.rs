@@ -1943,6 +1943,7 @@ fn server_register_provider(
         command: None,
         launch_wrap: None,
         authentication: None,
+        instance: None,
     };
     let requires = provider.get(js_string!("requiresConfiguration"), context)?;
     if !requires.is_undefined() && !requires.is_null() {

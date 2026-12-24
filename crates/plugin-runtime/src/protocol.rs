@@ -45,6 +45,16 @@ pub struct PluginProviderMetadata {
     pub command: Option<Vec<String>>,
     pub launch_wrap: Option<bool>,
     pub authentication: Option<paseo_protocol::AuthenticationLink>,
+    pub instance: Option<PluginProviderInstanceMetadata>,
+}
+
+/// What the daemon can ask about the instances of a provider. The hooks and the schema of the
+/// settings stay in the plugin.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginProviderInstanceMetadata {
+    pub fields: Option<Vec<Value>>,
+    /// Upstream `WorkerInstanceOperation`.
+    pub operations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -253,6 +263,12 @@ pub enum PluginHostCommand {
     #[serde(rename = "provider.installation.cancel")]
     ProviderInstallationCancel {
         request_id: u64,
+    },
+    #[serde(rename = "provider.instance")]
+    ProviderInstance {
+        request_id: u64,
+        provider_id: String,
+        request: Value,
     },
     #[serde(rename = "provider.catalog_key")]
     ProviderCatalogKey {

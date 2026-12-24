@@ -307,8 +307,14 @@ fn validate_provider_override(
         validate_provider_models(models, &format!("{base}.additionalModels"), issues);
     }
 
-    // Upstream `ProviderOverridesSchema`: only the built-in agents and `acp` can be extended.
-    // Bundled plugin providers (antigravity, muse, fx, ...) are configurable by ID, not bases.
+    if provider.instance_dir == Some(false) {
+        issues.push(ConfigIssue::new(
+            format!("{base}.instanceDir"),
+            "expected true",
+        ));
+    }
+
+    // Plugins register after the config loads, so whether `extends` names a provider shows later.
     const BUILTINS: [&str; 6] = ["claude", "codex", "copilot", "opencode", "pi", "omp"];
     if !BUILTINS.contains(&provider_id)
         && provider.extends.is_some()
@@ -319,19 +325,11 @@ fn validate_provider_override(
             format!("Custom provider \"{provider_id}\" must declare label."),
         ));
     }
-    if let Some(extends) = &provider.extends {
-        if !BUILTINS.contains(&extends.as_str()) && extends != "acp" {
-            issues.push(ConfigIssue::new(
-                format!("{base}.extends"),
-                format!("Provider \"{provider_id}\" extends unknown provider \"{extends}\"."),
-            ));
-        }
-        if extends == "acp" && provider.command.is_none() {
-            issues.push(ConfigIssue::new(
-                format!("{base}.command"),
-                format!("Provider \"{provider_id}\" extending \"acp\" must declare command."),
-            ));
-        }
+    if provider.extends.as_deref() == Some("acp") && provider.command.is_none() {
+        issues.push(ConfigIssue::new(
+            format!("{base}.command"),
+            format!("Provider \"{provider_id}\" extending \"acp\" must declare command."),
+        ));
     }
 }
 

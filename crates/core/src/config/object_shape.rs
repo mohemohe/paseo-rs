@@ -170,6 +170,12 @@ fn validate_provider_override_shape(
         &format!("{path}.params"),
         validate_leaf_shape,
     )?;
+    optional_object(
+        provider,
+        "instanceSettings",
+        &format!("{path}.instanceSettings"),
+        validate_leaf_shape,
+    )?;
     optional_object_array(
         provider,
         "models",

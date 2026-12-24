@@ -39,8 +39,9 @@ pub use logging::{PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream
 pub use protocol::{
     LifecycleCapabilities, LifecycleReply, PLUGIN_HOST_PROTOCOL,
     PluginAuthenticationSourceMetadata, PluginHostCommand, PluginHostEvent, PluginOutput,
-    PluginProviderInstallationMetadata, PluginProviderMetadata, PluginTunnelProviderMetadata,
-    PluginUsageSourceMetadata, WorktreeManagerCapabilities, WorktreeManagerMethod,
+    PluginProviderInstallationMetadata, PluginProviderInstanceMetadata, PluginProviderMetadata,
+    PluginTunnelProviderMetadata, PluginUsageSourceMetadata, WorktreeManagerCapabilities,
+    WorktreeManagerMethod,
 };
 pub use runtime::{
     LifecycleTarget, PLUGIN_JSON_DEPTH_LIMIT, PLUGIN_JSON_SERIALIZED_SIZE_LIMIT,

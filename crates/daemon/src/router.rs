@@ -1815,6 +1815,7 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
         SessionInboundMessage::ProviderInstallationUpdate(_)
+        | SessionInboundMessage::ProviderInstanceSecretsSet(_)
         | SessionInboundMessage::AgentSkillsReconcile { .. }
         | SessionInboundMessage::AgentSkillsUninstall { .. }
         | SessionInboundMessage::AgentSkillsSaveSelection { .. }
@@ -2095,6 +2096,9 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         }
         SessionInboundMessage::ProviderInstallationCheckUpdates(_) => {
             "provider.installation.check_updates.request"
+        }
+        SessionInboundMessage::ProviderInstanceSecretsSet(_) => {
+            "provider.instance.secrets.set.request"
         }
         SessionInboundMessage::ProviderInstallationUpdate(_) => {
             "provider.installation.update.request"
@@ -3530,19 +3534,31 @@ fn request_handler(
         }
 
         SessionInboundMessage::SetDaemonConfig(payload) => {
-            services
+            let removed = payload.config["removeProviders"].as_array();
+            let removed = removed.into_iter().flatten();
+            let removed: Vec<_> = removed
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            let applied = services
                 .daemon_config
                 .set(&ctx, payload.request_id, payload.config, &services.plugin)
                 .await;
+            if applied {
+                services.agent.providers_configured(removed).await;
+            }
         }
         SessionInboundMessage::DaemonConfigReload(payload) => {
             // Revocation may tear down the request task. Keep the whole reload
             // alive through reconciliation and publication.
             tokio::spawn(async move {
-                services
+                let applied = services
                     .daemon_config
                     .reload(&ctx, payload.request_id, &services)
                     .await;
+                // What a refused file no longer lists is still in use.
+                if applied {
+                    services.agent.providers_configured(Vec::new()).await;
+                }
             })
             .await
             .expect("reload task panicked");
@@ -3746,6 +3762,22 @@ fn request_handler(
                     ),
                 },
             )
+            .await;
+        }
+        SessionInboundMessage::ProviderInstanceSecretsSet(request) => {
+            let result = services
+                .agent
+                .set_instance_secrets(&request.provider, request.secrets)
+                .await;
+            let (secret_status, error) = installation_result(result.map(Some));
+            ctx.send_session(SessionOutboundMessage::ProviderInstanceSecretsSetResponse {
+                payload: Box::new(paseo_protocol::ProviderInstanceSecretsSetResponsePayload {
+                    provider: request.provider,
+                    secret_status,
+                    error,
+                    request_id: request.request_id,
+                }),
+            })
             .await;
         }
         SessionInboundMessage::ProviderInstallationUpdate(request) => {

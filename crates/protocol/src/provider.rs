@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::agent::{
     AgentAttachment, AgentMode, AgentOptionControl, AgentSelectOption, ProviderOptions,
@@ -260,6 +260,25 @@ pub struct ProviderSnapshotEntry<M = AgentModelDefinition> {
         skip_serializing_if = "Option::is_none"
     )]
     pub authentication: Option<AuthenticationLink>,
+    /// What this instance of the provider can be set to.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_settings: Option<ProviderInstanceSettingsSnapshot>,
+}
+
+/// `ProviderInstanceSettingsSnapshotSchema`: a form for the settings, without any secret value.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstanceSettingsSnapshot {
+    /// `ProviderConfigFieldSchema`. Later versions can have other types of fields.
+    pub fields: Vec<Value>,
+    /// The values that are not secret, by field.
+    pub values: Map<String, Value>,
+    /// Whether each `secret` field has a stored value.
+    pub secret_status: BTreeMap<String, bool>,
 }
 
 /// `AuthenticationLinkSchema`: the source that signs in to an account.
@@ -302,6 +321,7 @@ impl<M> ProviderSnapshotEntry<M> {
             launch_wrap: self.launch_wrap,
             shown_models: self.shown_models,
             authentication: self.authentication,
+            instance_settings: self.instance_settings,
         }
     }
 }
@@ -886,6 +906,36 @@ pub struct ProviderInstallationCheckUpdatesResponsePayload {
     pub request_id: String,
     pub update_check: RequiredNullable<ProviderInstallationUpdateCheck>,
     pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstanceSecretsSetRequestPayload {
+    /// The ID of the instance.
+    pub provider: String,
+    /// A string stores the secret of that field, null clears it, and others stay as they are.
+    pub secrets: BTreeMap<String, Option<String>>,
+    pub request_id: String,
+}
+
+impl std::fmt::Debug for ProviderInstanceSecretsSetRequestPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderInstanceSecretsSetRequestPayload")
+            .field("provider", &self.provider)
+            .field("secrets", &self.secrets.keys())
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstanceSecretsSetResponsePayload {
+    pub provider: String,
+    /// Whether each secret field has a stored value. Null when `error` is set.
+    pub secret_status: RequiredNullable<BTreeMap<String, bool>>,
+    pub error: RequiredNullable<String>,
+    pub request_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

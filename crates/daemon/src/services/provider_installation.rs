@@ -229,6 +229,9 @@ fn exit_message(line: &str, status: ExitStatus) -> String {
     }
 }
 
+/// `None` when the provider declares no command, and an error when it is not set up to launch.
+type PluginLaunch = Result<Option<Value>, String>;
+
 /// The installation of a provider that a plugin contributes. The plugin answers for it.
 pub(crate) struct PluginInstallation {
     pub(crate) service: Arc<PluginService>,
@@ -236,7 +239,7 @@ pub(crate) struct PluginInstallation {
     pub(crate) provider_id: String,
     pub(crate) metadata: PluginProviderInstallationMetadata,
     /// The command it runs, and whether that was found.
-    pub(crate) launch: Option<Value>,
+    pub(crate) launch: PluginLaunch,
 }
 
 impl PluginInstallation {
@@ -252,7 +255,7 @@ impl PluginInstallation {
         reports: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, String> {
         let mut request = json!({});
-        if let Some(launch) = &self.launch {
+        if let Some(launch) = self.launch.as_ref().map_err(Clone::clone)? {
             request["launch"] = launch.clone();
         }
         if let Some(version) = installed {
@@ -356,8 +359,8 @@ impl<K: PartialEq, V> Cached<K, V> {
 type ReleaseFetcher = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 type InspectionCache = Cached<ProviderCommand, (Inspection, Option<PathBuf>)>;
 type CheckCache = Cached<(ProviderCommand, String), Check>;
-type PluginInspectionCache = Cached<Option<Value>, Inspection>;
-type PluginCheckCache = Cached<(Option<Value>, Option<String>), Check>;
+type PluginInspectionCache = Cached<PluginLaunch, Inspection>;
+type PluginCheckCache = Cached<(PluginLaunch, Option<String>), Check>;
 
 #[derive(Default)]
 struct ReadCaches {

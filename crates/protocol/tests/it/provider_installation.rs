@@ -29,6 +29,33 @@ fn requests_round_trip_with_top_level_request_id() {
     }
 }
 
+#[test]
+fn instance_secrets_round_trip_without_showing_a_value() {
+    let frame = json!({"type":"session","message":{
+        "type":"provider.instance.secrets.set.request","provider":"work","requestId":"r",
+        "secrets":{"apiKey":"sk-hidden","token":null}}});
+    let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
+    let WSInboundMessage::Session { message } = &decoded else {
+        panic!("expected session")
+    };
+    assert_eq!(request_id(message), Some("r"));
+    let shown = format!("{message:?}");
+    assert!(
+        shown.contains("apiKey") && !shown.contains("sk-hidden"),
+        "{shown}"
+    );
+    assert_eq!(to_value(decoded).unwrap(), frame);
+    for (status, error) in [
+        (json!({"apiKey":true,"token":false}), json!(null)),
+        (json!(null), json!("no such provider")),
+    ] {
+        outbound(
+            "provider.instance.secrets.set.response",
+            json!({"requestId":"r","secretStatus":status,"error":error}),
+        );
+    }
+}
+
 fn outbound(kind: &str, mut payload: Value) {
     payload["provider"] = json!("claude");
     let frame = json!({"type":"session","message":{"type":kind,"payload":payload}});

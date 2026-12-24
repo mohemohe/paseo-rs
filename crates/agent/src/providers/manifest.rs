@@ -762,53 +762,14 @@ pub fn resolve_provider_registry(
             by_id.insert(id.clone(), resolved);
             continue;
         }
-        let Some(base) = by_id.get(extends).cloned() else {
+        // A provider that the user configured is no base, as upstream.
+        let base = by_id
+            .get(extends)
+            .filter(|_| find_builtin_def(extends).is_some());
+        let Some(base) = base.cloned() else {
             continue;
         };
-        let mut env = base.env.clone();
-        if let Some(extra) = &ov.env {
-            env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        let mut disallowed_tools = base.disallowed_tools.clone();
-        if let Some(extra) = &ov.disallowed_tools {
-            disallowed_tools.extend(extra.iter().cloned());
-        }
-        let options = ov
-            .options
-            .clone()
-            .or_else(|| ov.params.clone())
-            .unwrap_or_else(|| base.options.clone());
-        let command = ov
-            .command
-            .clone()
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| base.command.clone());
-        let resolved = ResolvedProviderConfig {
-            id: id.clone(),
-            label: ov.label.clone().unwrap_or_else(|| id.clone()),
-            description: ov
-                .description
-                .clone()
-                .unwrap_or_else(|| base.description.clone()),
-            docs_url: base.docs_url.clone(),
-            install_url: base.install_url.clone(),
-            kind: base.kind,
-            source: "custom",
-            derived_from: Some(extends.to_owned()),
-            enabled: ov.enabled.unwrap_or(true),
-            command,
-            env,
-            options,
-            models: ov.models.clone().unwrap_or_default(),
-            additional_models: ov.additional_models.clone().unwrap_or_default(),
-            shown_models: ov.shown_models.clone().unwrap_or_default(),
-            disallowed_tools,
-            default_mode_id: base.default_mode_id.clone(),
-            default_modes: base.default_modes.clone(),
-            order: ov.order,
-            launch_wrap: base.launch_wrap,
-            opencode_service: false,
-        };
+        let resolved = derive_provider(id, &base, ov);
         order_list.push(id.clone());
         by_id.insert(id.clone(), resolved);
     }
@@ -826,6 +787,69 @@ pub fn resolve_provider_registry(
         (None, None) => std::cmp::Ordering::Equal,
     });
     result
+}
+
+/// Objects merge recursively, and any other value replaces the one of the base.
+pub fn merge_provider_options(base: &mut Map<String, Value>, own: &Map<String, Value>) {
+    for (key, value) in own {
+        match (base.get_mut(key), value) {
+            (Some(Value::Object(base)), Value::Object(own)) => merge_provider_options(base, own),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The provider `id` that extends `base`, with its own settings on top.
+pub fn derive_provider(
+    id: &str,
+    base: &ResolvedProviderConfig,
+    ov: &ProviderOverrideInput,
+) -> ResolvedProviderConfig {
+    let mut env = base.env.clone();
+    if let Some(extra) = &ov.env {
+        env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let mut disallowed_tools = base.disallowed_tools.clone();
+    if let Some(extra) = &ov.disallowed_tools {
+        disallowed_tools.extend(extra.iter().cloned());
+    }
+    let mut options = base.options.clone();
+    if let Some(own) = ov.options.as_ref().or(ov.params.as_ref()) {
+        merge_provider_options(&mut options, own);
+    }
+    let command = ov
+        .command
+        .clone()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| base.command.clone());
+    ResolvedProviderConfig {
+        id: id.to_owned(),
+        label: ov.label.clone().unwrap_or_else(|| id.to_owned()),
+        description: ov
+            .description
+            .clone()
+            .unwrap_or_else(|| base.description.clone()),
+        docs_url: base.docs_url.clone(),
+        install_url: base.install_url.clone(),
+        kind: base.kind,
+        source: "custom",
+        derived_from: Some(base.id.clone()),
+        enabled: ov.enabled.unwrap_or(true),
+        command,
+        env,
+        options,
+        models: ov.models.clone().unwrap_or_default(),
+        additional_models: ov.additional_models.clone().unwrap_or_default(),
+        shown_models: ov.shown_models.clone().unwrap_or_default(),
+        disallowed_tools,
+        default_mode_id: base.default_mode_id.clone(),
+        default_modes: base.default_modes.clone(),
+        order: ov.order,
+        launch_wrap: base.launch_wrap,
+        opencode_service: false,
+    }
 }
 
 /// Apply `models` and `additional_models` overrides onto a discovered runtime model list.
@@ -1167,6 +1191,16 @@ mod tests {
                 ..Default::default()
             },
         );
+        let options = |value: Value| value.as_object().cloned();
+        overrides.insert(
+            "codex".to_owned(),
+            ProviderOverrideInput {
+                options: options(
+                    json!({"endpoint": "a", "sandbox": {"mode": "read", "net": true}}),
+                ),
+                ..Default::default()
+            },
+        );
         overrides.insert(
             "codex-fast".to_owned(),
             ProviderOverrideInput {
@@ -1176,6 +1210,7 @@ mod tests {
                     "OPENAI_BASE_URL".into(),
                     "http://x".into(),
                 )])),
+                options: options(json!({"region": "jp", "sandbox": {"mode": "write"}})),
                 ..Default::default()
             },
         );
@@ -1197,6 +1232,10 @@ mod tests {
         assert_eq!(
             codex_fast.env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("http://x")
+        );
+        assert_eq!(
+            json!(codex_fast.options),
+            json!({"endpoint": "a", "region": "jp", "sandbox": {"mode": "write", "net": true}})
         );
     }
 }

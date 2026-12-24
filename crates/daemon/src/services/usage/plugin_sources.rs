@@ -288,7 +288,7 @@ fn host_scopes(
             "provider": environment.provider,
             "env": env.unwrap_or_default(),
         });
-        if owner {
+        if owner && !environment.launch.command.is_empty() {
             scope["launch"] = launch_scope(&environment.launch, &environment.env);
         }
         // The launch carries the provider's environment: keep its digest only.

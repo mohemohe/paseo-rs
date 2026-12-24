@@ -283,7 +283,8 @@ async fn provider_removal_and_legacy_profile_edits_round_trip() {
     })).await;
     assert_eq!(
         config["providers"]["claude"],
-        json!({"env":{"FIRST":"one","SECOND":"two"}})
+        json!({"env":{"SECOND":"two"}}),
+        "a key that the new environment leaves out is gone"
     );
     let profile = &config["agentProfiles"][0];
     assert_eq!(profile["systemPrompt"], "remember");

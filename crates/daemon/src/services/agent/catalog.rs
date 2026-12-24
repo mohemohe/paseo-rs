@@ -487,6 +487,7 @@ impl CatalogTarget {
             launch_wrap: None,
             shown_models: None,
             authentication: None,
+            instance_settings: None,
         };
         let provider = match provider {
             Ok(provider) => provider,
@@ -651,6 +652,7 @@ impl CatalogTarget {
             launch_wrap: resolved.launch_wrap.then_some(true),
             shown_models,
             authentication: None,
+            instance_settings: None,
         };
 
         if !resolved.enabled {
@@ -737,26 +739,29 @@ impl AgentService {
             return Ok(None);
         };
         let providers = super::plugin_providers(&self.inner).await?;
-        let provider = providers.into_iter().find(|found| found.config.id == id);
-        Ok(provider.and_then(|provider| {
-            let config = provider.config;
-            let launch = config.program().map(|program| {
-                let found =
-                    paseo_agent::providers::locate_executable(program.as_ref(), &config.env);
-                serde_json::json!({
-                    "resolved": found.is_ok(),
-                    "command": found.unwrap_or_else(|_| program.into()),
-                    "args": config.args(),
-                    "env": paseo_agent::login_shell::launch_env(config.env.clone()),
-                })
-            });
-            Some(PluginInstallation {
-                service,
-                plugin_id: provider.plugin_id,
-                metadata: provider.metadata.installation?,
-                provider_id: config.id,
-                launch,
+        let Some(mut provider) = providers.into_iter().find(|found| found.config.id == id) else {
+            return Ok(None);
+        };
+        let Some(metadata) = provider.metadata.installation.take() else {
+            return Ok(None);
+        };
+        // The links do not need a launch, so one that cannot happen only shows in the calls.
+        let instance = provider.resolve_instance(&self.inner, &service).await;
+        let launch = instance.map(|instance| {
+            super::plugin_launch(&provider.config, &instance, |program, env| {
+                let found = locate_executable(program, env);
+                let resolved = found.is_ok();
+                let command = found.unwrap_or_else(|_| program.into());
+                Ok(serde_json::json!({"resolved": resolved, "command": command}))
             })
+            .unwrap_or_default()
+        });
+        Ok(Some(PluginInstallation {
+            service,
+            plugin_id: provider.plugin_id,
+            metadata,
+            provider_id: provider.metadata.id,
+            launch,
         }))
     }
 

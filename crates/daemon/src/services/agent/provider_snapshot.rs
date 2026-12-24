@@ -343,12 +343,14 @@ fn initial_record_for(resolved: &ResolvedProviderConfig) -> Record {
         launch_wrap: resolved.launch_wrap.then_some(true),
         shown_models,
         authentication: None,
+        instance_settings: None,
     })
 }
 
 impl AgentService {
     pub(crate) fn bind_provider_events(&self, events: &Arc<EventSources>) {
         self.inner.snapshots.events.get_or_init(|| events.clone());
+        self.watch_instances();
         self.start_refresh_worker(REFRESH_INTERVAL);
     }
 
@@ -492,6 +494,7 @@ impl AgentService {
                     launch_wrap: None,
                     shown_models: None,
                     authentication: None,
+                    instance_settings: None,
                 });
                 state.order = vec!["claude".to_owned()];
                 state.records.clear();
@@ -731,16 +734,20 @@ impl AgentService {
             .map(|plugin| plugin.config.id)
             .collect();
         if !linked.is_empty() {
-            let service = self.clone();
-            let providers = Some(linked.clone());
-            // A provider can take its time, and usage does not have to wait for it.
-            tokio::spawn(async move {
-                service
-                    .refresh(None, providers, Refresh::Account, REFRESH_INTERVAL)
-                    .await;
-            });
+            self.refresh_accounts(linked.clone());
         }
         linked
+    }
+
+    /// Reads again what providers list that have another account or secret now. They can take
+    /// their time, and nothing has to wait for it.
+    pub(super) fn refresh_accounts(&self, providers: Vec<String>) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .refresh(None, Some(providers), Refresh::Account, REFRESH_INTERVAL)
+                .await;
+        });
     }
 
     pub(super) async fn refresh_providers_snapshot(

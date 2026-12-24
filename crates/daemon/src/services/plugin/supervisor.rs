@@ -565,6 +565,28 @@ impl Process {
         .await
     }
 
+    pub(super) async fn provider_instance(
+        &self,
+        id: &str,
+        provider_id: &str,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let provider_id = provider_id.to_owned();
+        self.provider_command(
+            id,
+            "provider.instance",
+            move |request_id| PluginHostCommand::ProviderInstance {
+                request_id,
+                provider_id,
+                request,
+            },
+            timeout,
+            None,
+        )
+        .await
+    }
+
     pub(super) async fn provider_catalog_key(
         &self,
         id: &str,

@@ -18,11 +18,11 @@ use paseo_protocol::{
     ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload,
     ProviderDraftConfig, ProviderInstallationCheckUpdatesRequestPayload,
     ProviderInstallationInspectRequestPayload, ProviderInstallationUpdateRequestPayload,
-    ProviderInstallationUpdateSubscribeRequestPayload, RefreshAgentRequestPayload,
-    RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage, SetAgentModeRequestPayload,
-    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SetDaemonConfigRequestPayload,
-    ShutdownServerRequestPayload, StashListRequestPayload, StashPopRequestPayload,
-    StashSaveRequestPayload, SubscribeRequest, SyncCursor, SyncSubscribe,
+    ProviderInstallationUpdateSubscribeRequestPayload, ProviderInstanceSecretsSetRequestPayload,
+    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
+    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
+    SetDaemonConfigRequestPayload, ShutdownServerRequestPayload, StashListRequestPayload,
+    StashPopRequestPayload, StashSaveRequestPayload, SubscribeRequest, SyncCursor, SyncSubscribe,
     UsageListReportsRequestPayload, WorkspaceBaseBranchSetRequestPayload, WorkspaceIds,
     WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest,
     WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest,
@@ -1414,6 +1414,21 @@ impl crate::DaemonClient {
             ProviderInstallationCheckUpdatesRequestPayload {
                 provider: provider.to_owned(),
                 refresh,
+                request_id: request_id.to_owned(),
+            },
+        ))
+    }
+
+    /// `provider.instance.secrets.set.request` (upstream `setProviderInstanceSecrets`).
+    pub fn provider_instance_secrets_set_request(
+        request_id: &str,
+        provider: &str,
+        secrets: std::collections::BTreeMap<String, Option<String>>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::ProviderInstanceSecretsSet(Box::new(
+            ProviderInstanceSecretsSetRequestPayload {
+                provider: provider.to_owned(),
+                secrets,
                 request_id: request_id.to_owned(),
             },
         ))

@@ -105,9 +105,18 @@ pub fn child_env() -> impl Iterator<Item = (&'static str, &'static str)> {
 pub fn launch_env(
     overrides: std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
+    launch_env_without(&[], overrides)
+}
+
+/// The same without the variables of the daemon that `unset` names.
+pub fn launch_env_without(
+    unset: &[String],
+    overrides: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
     current_env()
         .into_iter()
         .chain(child_env().map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .filter(|(key, _)| !unset.contains(key))
         .chain(overrides)
         .filter(|(key, _)| key != "PASEO_PASSWORD")
         .collect()

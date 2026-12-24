@@ -240,7 +240,9 @@ async fn list_provider(
 ) -> Result<Vec<ImportableSession>, String> {
     if provider.kind == ProviderKind::Plugin {
         // Upstream offers no sessions of a provider that is not installed.
-        if plugin_provider_launch(provider).is_err() {
+        let (plugin, registered) = registered_plugin_provider(inner, provider).await?;
+        let instance = registered.resolve_instance(inner, &plugin).await?;
+        if plugin_provider_launch(provider, &instance).is_err() {
             return Ok(Vec::new());
         }
         let connection = connect_plugin_provider(inner, provider).await?;

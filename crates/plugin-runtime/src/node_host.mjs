@@ -1856,6 +1856,91 @@ function validateProviderInstallation(id, installation) {
     throw new Error(`Invalid installation update callback for plugin provider ${id}`);
 }
 
+/** The operation the daemon calls for each instance hook. */
+const INSTANCE_HOOK_OPERATIONS = {
+  resolveInstance: "resolve",
+  prepareInstance: "prepare",
+  cleanupInstance: "cleanup",
+  signInCommand: "sign_in_command",
+};
+const INSTANCE_HOOKS = Object.keys(INSTANCE_HOOK_OPERATIONS);
+
+/** The fields cross to the daemon as data, so each must be a plain, known field descriptor. */
+function validateProviderInstance(id, { instance, command }) {
+  if (instance === undefined) return;
+  // connect() receives the instance's env, unset keys and args only through the launch command.
+  if (command === undefined)
+    throw new Error(`Plugin provider ${id} declares instance hooks and so requires a command`);
+  const settings = instance.instanceSettings;
+  if (settings !== undefined) {
+    if (typeof settings.schema?.safeParse !== "function")
+      throw new Error(`Plugin provider ${id} instanceSettings requires a schema`);
+    const fields = ProviderConfigFieldsSchema.safeParse(JSON.parse(JSON.stringify(settings.fields ?? null)));
+    if (!fields.success)
+      throw new Error(`Invalid instanceSettings fields for plugin provider ${id}: ${fields.error.message}`);
+  }
+  for (const hook of INSTANCE_HOOKS) {
+    if (instance[hook] !== undefined && typeof instance[hook] !== "function")
+      throw new Error(`Invalid ${hook} callback for plugin provider ${id}`);
+  }
+}
+
+function instanceMetadata(instance) {
+  const settings = instance.instanceSettings;
+  return {
+    ...(settings ? { fields: settings.fields } : {}),
+    operations: [
+      // The schema lives here, so a provider with settings is also asked to validate them here.
+      ...(settings ? ["context"] : []),
+      ...INSTANCE_HOOKS.filter((hook) => instance[hook]).map((hook) => INSTANCE_HOOK_OPERATIONS[hook]),
+    ],
+  };
+}
+
+/** The settings the schema accepts, and the secrets of the fields that are visible under them. */
+function instanceContext(instance, { settings, stored }) {
+  const declared = instance.instanceSettings;
+  const parsed = declared ? declared.schema.safeParse(settings) : { success: true, data: settings };
+  if (!parsed.success) return { invalid: parsed.error.message };
+  const fields = declared?.fields ?? [];
+  const values = Object.assign(
+    Object.create(null),
+    Object.fromEntries(fields.flatMap((field) => (field.default !== undefined ? [[field.key, field.default]] : []))),
+    parsed.data,
+  );
+  const visible = fields.filter(({ visibleWhen }) => {
+    if (!visibleWhen) return true;
+    const { key, equals } = visibleWhen;
+    return Array.isArray(equals) ? equals.includes(values[key]) : equals === values[key];
+  });
+  const secrets = visible
+    .filter(({ type, key }) => type === "secret" && Object.hasOwn(stored, key) && stored[key] !== "")
+    .map(({ key }) => [key, stored[key]]);
+  return { settings: parsed.data, secrets: Object.fromEntries(secrets) };
+}
+
+async function runProviderInstanceHook(providerId, request) {
+  const instance = providers.get(providerId)?.instance;
+  if (!instance) throw new Error(`Provider has no instance hooks: ${providerId}`);
+  const { context, resolved } = request;
+  switch (request.operation) {
+    case "context":
+      return instanceContext(instance, request.input);
+    case "resolve":
+      return await instance.resolveInstance?.(context);
+    case "prepare":
+      await instance.prepareInstance?.(context);
+      return null;
+    case "cleanup":
+      await instance.cleanupInstance?.(context, resolved);
+      return null;
+    case "sign_in_command":
+      return await instance.signInCommand?.(context, resolved);
+    default:
+      throw new Error(`Unknown instance operation: ${request.operation}`);
+  }
+}
+
 function registerProvider(provider) {
   const id = typeof provider?.id === "string" ? provider.id.trim() : "";
   if (!PROVIDER_ID.test(id)) throw new Error(`Invalid plugin provider ID: ${provider?.id}`);
@@ -1866,6 +1951,7 @@ function registerProvider(provider) {
   if (provider.docsUrl !== undefined && (typeof provider.docsUrl !== "string" || !/^https?:\/\//.test(provider.docsUrl)))
     throw new Error(`Plugin provider ${id} docsUrl must be an http(s) URL`);
   validateProviderInstallation(id, provider.installation);
+  validateProviderInstance(id, provider);
   if (providers.has(id)) throw new Error(`Duplicate plugin provider ID: ${id}`);
   providers.set(id, { ...provider, id });
 }
@@ -2123,6 +2209,7 @@ function providerMetadata(provider) {
     ...(provider.command !== undefined ? { command: provider.command } : {}),
     ...(provider.launchWrap !== undefined ? { launch_wrap: provider.launchWrap } : {}),
     ...(provider.authentication !== undefined ? { authentication: provider.authentication } : {}),
+    ...(provider.instance ? { instance: instanceMetadata(provider.instance) } : {}),
   };
 }
 
@@ -2489,6 +2576,32 @@ const ProviderStatusSchema = z.discriminatedUnion("available", [
   z.object({ available: z.literal(true), diagnostic: z.string().optional() }),
   z.object({ available: z.literal(false), diagnostic: z.string().min(1) }),
 ]);
+const ProviderConfigFieldBase = {
+  key: z.string().min(1),
+  label: z.string(),
+  description: z.string().optional(),
+  visibleWhen: z.object({ key: z.string(), equals: z.any() }).optional(),
+};
+const ProviderTextFieldBase = {
+  ...ProviderConfigFieldBase,
+  placeholder: z.string().optional(),
+  required: z.boolean().optional(),
+};
+const ProviderConfigFieldsSchema = z.array(
+  z.discriminatedUnion("type", [
+    z.object({ ...ProviderTextFieldBase, type: z.literal("text") }),
+    z.object({ ...ProviderTextFieldBase, type: z.literal("secret") }),
+    z.object({ ...ProviderConfigFieldBase, type: z.literal("toggle"), default: z.boolean().optional() }),
+    z.object({
+      ...ProviderConfigFieldBase,
+      type: z.literal("select"),
+      default: z.string().optional(),
+      options: z.array(
+        z.object({ value: z.string(), label: z.string(), description: z.string().optional() }),
+      ),
+    }),
+  ]),
+);
 const ProviderInputSchema = z.any();
 const ProviderEventSchema = z.any();
 
@@ -2976,6 +3089,14 @@ async function handleProviderMessage(command) {
     }
     return;
   }
+  if (command.type === "provider.instance") {
+    try {
+      sendResult(command.request_id, await runProviderInstanceHook(command.provider_id, command.request));
+    } catch (error) {
+      sendRpcError(command.request_id, hostError("rpcHandler", { method: "provider.instance", message: errorMessage(error) }));
+    }
+    return;
+  }
   if (command.type === "provider.catalog_key") {
     const provider = providers.get(command.provider_id);
     if (!provider) {
@@ -3313,6 +3434,7 @@ function handleCommand(command) {
     case "provider.installation.check_updates":
     case "provider.installation.update":
     case "provider.installation.cancel":
+    case "provider.instance":
     case "provider.catalog_key":
     case "provider.catalog":
     case "provider.connect":
