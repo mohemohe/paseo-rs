@@ -4,6 +4,7 @@
 use super::{ActiveTab, ConnectionStatus, Page, State, TimelineKind, TimelineLoad, TimelinePage};
 use crate::bridge::{BridgeCommand, TimelineWindow};
 use crate::i18n::tr;
+use crate::timeline::Slot;
 use crate::{composer, timeline};
 use paseo_protocol::{AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload};
 use rune::Tx;
@@ -183,10 +184,25 @@ impl State {
     }
 
     pub(crate) fn timeline_scroll_key(&self) -> String {
+        self.timeline_key("timeline-scroll")
+    }
+
+    fn timeline_slots(&self, agent: &super::AgentSession) -> Vec<Slot> {
+        timeline::present_slots(
+            &agent.timeline,
+            agent.turn_running(),
+            self.settings.auto_expand_reasoning,
+            self.settings.turn_display_mode,
+            &self.timeline_expanded,
+        )
+    }
+
+    /// `key` as the focused pane's timeline prefixes it.
+    fn timeline_key(&self, key: &str) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
             matches!(layout.root, super::SplitNode::Group { .. }).then_some(layout.focused_pane_id)
         });
-        crate::view::pane_key(pane_id, "timeline-scroll")
+        crate::view::pane_key(pane_id, key)
     }
 
     pub(crate) fn timeline_active(&self) -> bool {
@@ -252,11 +268,7 @@ impl State {
                     .prompt_request = Some(request_id);
             }
         }
-        let moved = self
-            .timeline_pages
-            .get_mut(&self.selected_agent)
-            .is_some_and(|page| page.outline.poll());
-        self.poll_find(tx) || moved
+        self.poll_find(tx)
     }
 
     pub(crate) fn finish_prompts(
@@ -443,29 +455,18 @@ impl State {
 
     pub(crate) fn center_entry(&mut self, id: &str, find: bool, tx: &mut Tx) {
         if let Some(agent) = self.selected_agent()
-            && let Some(target) = agent.timeline.iter().find(|entry| entry.id == id)
+            && let Some(at) = agent.timeline.iter().position(|entry| entry.id == id)
         {
-            let group = timeline::present_with_reasoning(
-                &agent.timeline,
-                agent.turn_running(),
-                self.settings.auto_expand_reasoning,
-                self.settings.turn_display_mode,
-                &self.timeline_expanded,
-            )
-            .into_iter()
-            .find_map(|item| match item {
-                timeline::StreamItem::Summary { key, folded, .. }
-                    if folded.iter().any(|row| row.id == id) =>
-                {
-                    Some(key)
-                }
-                timeline::StreamItem::Work { run, .. }
-                    if run.len() > 1 && run.iter().any(|row| row.id == id) =>
-                {
-                    Some(format!("work-{}", run[0].id))
-                }
-                _ => None,
-            });
+            let target = &agent.timeline[at];
+            let group = self
+                .timeline_slots(agent)
+                .into_iter()
+                .find(|slot| slot.holds(at))
+                .and_then(|slot| match &slot {
+                    Slot::Summary { key, .. } => Some(key.clone()),
+                    Slot::Work { run, .. } if run.len() > 1 => Some(slot.key(&agent.timeline)),
+                    _ => None,
+                });
             let work = matches!(target.kind, TimelineKind::Tool | TimelineKind::Reasoning);
             if find && target.kind == TimelineKind::User {
                 self.timeline_expanded.insert(format!("prompt-{id}"));
@@ -477,13 +478,24 @@ impl State {
                 self.timeline_expanded.insert(id.to_owned());
             }
         }
-        let key = format!("timeline-entry-{id}");
+        // Rows out of sight are not built: name the one that will hold the message.
+        let row = self.selected_agent().and_then(|agent| {
+            let at = agent.timeline.iter().position(|entry| entry.id == id)?;
+            let slots = self.timeline_slots(agent);
+            // An open turn summary comes before the rows it folds.
+            let slot = slots.iter().rfind(|slot| slot.holds(at))?;
+            Some(crate::view::session::row_key(slot, &agent.timeline))
+        });
+        let Some(key) = row.map(|key| self.timeline_key(&key)) else {
+            return;
+        };
         let scroll = self.timeline_scroll_key();
         tx.release_stick_bottom(&scroll);
+        // Upstream jumps too (`scrollToIndex`): rows measured on the way would stop a glide.
         if find {
-            tx.scroll_center_highlight_in(scroll, key, "timeline-find-active");
+            tx.scroll_center_highlight_in_instant(scroll, key, "timeline-find-active");
         } else {
-            tx.scroll_center_in(scroll, key);
+            tx.scroll_center_in_instant(scroll, key);
         }
     }
 }

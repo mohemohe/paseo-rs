@@ -2193,7 +2193,8 @@ pub(crate) struct TimelinePage {
     pub(crate) history_ready: bool,
     pub away: bool,
     pub viewport: Rc<Cell<Option<TimelineViewport>>>,
-    pub layout: std::cell::RefCell<Option<crate::view::session::TimelineLayout>>,
+    /// The key of the first message in the viewport, which paging in older rows holds in place.
+    pub first_row: Option<String>,
     older_failed: bool,
     pub prompts: Vec<paseo_protocol::AgentTimelinePrompt>,
     pub outline: crate::view::session::outline::Outline,

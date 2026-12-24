@@ -876,12 +876,7 @@ fn check_timeline_prepend(visible: u64) {
         })
         .unwrap();
     assert_eq!(
-        rt.state.timeline_pages[id]
-            .layout
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .first_visible(),
+        rt.state.timeline_pages[id].first_row.clone(),
         Some(format!("stream-agent-claude-a-{visible}"))
     );
     send_page(1, 40, Some(request));
@@ -3062,7 +3057,7 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert_eq!(rt.state.composer.text, "");
     assert!(rt.find("empty-session").is_some());
     assert!(rt.find("timeline-scroll").is_none());
-    assert!(rt.find("timeline-entry-entry-1").is_none());
+    assert!(rt.find("timeline-entry-entry-2").is_none());
     // A workspace without agents shows a draft composer of its own, empty.
     assert!(rt.find("composer").is_some());
     assert!(
@@ -3081,7 +3076,7 @@ fn empty_workspace_selection_shows_empty_session_without_leaking_draft_or_permis
     assert_eq!(rt.state.selected_agent, "agent-claude");
     assert!(rt.find("empty-session").is_none());
     assert!(rt.find("timeline-scroll").is_some());
-    assert!(rt.find("timeline-entry-entry-1").is_some());
+    assert!(rt.find("timeline-entry-entry-2").is_some());
     assert_eq!(rt.state.composer.text, "claude draft");
     assert!(
         rt.find("permission-card-12:agent-claude-perm-001")

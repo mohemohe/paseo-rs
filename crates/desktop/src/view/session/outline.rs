@@ -1,12 +1,9 @@
 //! The prompt rail lives in the left gutter of the parent timeline.
-use std::collections::HashMap;
-
 use paseo_protocol::AgentTimelinePrompt;
 use rune::{Color, Curve, Easing, El, Spring, Tx, col, el, row, text};
 
 use super::{
-    AgentSession, SENT_ATTACHMENT, State, StreamItem, Theme, TimelineEntry, TimelineKind, metrics,
-    type_scale,
+    AgentSession, SENT_ATTACHMENT, State, Theme, TimelineEntry, TimelineKind, metrics, type_scale,
 };
 
 const MIN_PANE: f32 = 918.0;
@@ -21,11 +18,9 @@ pub(crate) struct Outline {
     pub size: [f32; 2],
     pub hovered: Option<usize>,
     focused: Option<usize>,
-    reading_changed: bool,
-    top: f32,
-    // Window coordinates, like the viewport's top. Ignore rows since evicted by
-    // resolving the reading position against the currently mounted timeline.
-    prompt_tops: HashMap<String, f32>,
+    /// The last prompt that starts at or above the viewport's top. It can name a row since
+    /// evicted, so the reading position is resolved against the current timeline.
+    reading: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,20 +100,21 @@ impl Outline {
     pub(crate) fn reset(&mut self) {
         self.hovered = None;
         self.focused = None;
-        self.prompt_tops.clear();
+        self.reading = None;
     }
 
-    pub(crate) fn poll(&mut self) -> bool {
-        std::mem::take(&mut self.reading_changed)
+    /// Notes the prompt being read; whether it changed.
+    pub(super) fn read(&mut self, prompt: Option<&String>) -> bool {
+        let changed = self.reading.as_ref() != prompt;
+        if changed {
+            self.reading = prompt.cloned();
+        }
+        changed
     }
 
     fn active(&self, rows: &[TimelineEntry], prompts: &[Prompt]) -> Option<usize> {
         if let Some(entry) = rows.iter().rev().find(|entry| {
-            entry.kind == TimelineKind::User
-                && self
-                    .prompt_tops
-                    .get(&entry.id)
-                    .is_some_and(|&y| y <= self.top)
+            entry.kind == TimelineKind::User && self.reading.as_ref() == Some(&entry.id)
         }) {
             let target = local_target(entry);
             return prompts.iter().position(|p| p.target == target);
@@ -135,45 +131,6 @@ impl Outline {
             .iter()
             .rposition(|p| matches!(p.target, Target::Seq(n) if n <= seq))
     }
-}
-
-pub(super) fn track(element: El, state: &State, agent: &AgentSession, item: &StreamItem<'_>) -> El {
-    let StreamItem::User(entry) = item else {
-        return element;
-    };
-    if !state.settings.chat_outline_enabled
-        || state
-            .timeline_pages
-            .get(&agent.id)
-            .is_none_or(|page| page.outline.size[0] < MIN_PANE)
-    {
-        return element;
-    }
-    let agent_id = agent.id.clone();
-    let id = entry.id.clone();
-    element.on_layout_tx(move |state: &mut State, [_, y, _, _], tx| {
-        let Some(page) = state.timeline_pages.get_mut(&agent_id) else {
-            return;
-        };
-        let outline = &mut page.outline;
-        let top = outline.top;
-        // Coalesce crossings from a long jump into one update in the poll hook.
-        let previous = outline
-            .prompt_tops
-            .entry(id.clone())
-            .or_insert(f32::INFINITY);
-        let crossed = (*previous <= top) != (y <= top);
-        *previous = y;
-        if state.live_mode {
-            if crossed && !outline.reading_changed {
-                outline.reading_changed = true;
-                tx.wake_after(std::time::Duration::ZERO);
-            }
-            tx.live_only();
-        } else if !crossed {
-            tx.live_only();
-        }
-    })
 }
 
 fn visible_prompts(
@@ -212,10 +169,9 @@ pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Them
         return viewport;
     };
     let agent_id = agent.id.clone();
-    let mut viewport = viewport.on_layout(move |state: &mut State, [_, y, width, height]| {
+    let mut viewport = viewport.on_layout(move |state: &mut State, [_, _, width, height]| {
         if let Some(page) = state.timeline_pages.get_mut(&agent_id) {
             page.outline.size = [width, height];
-            page.outline.top = y;
         }
     });
     let outline = &page.outline;
@@ -389,17 +345,14 @@ mod tests {
         assert_eq!(prompts.len(), 3);
         assert_eq!(prompts[1].preview, "indexed 5");
         assert_eq!(prompts[2].preview, "prompt 9");
-        let mut outline = Outline {
-            top: 99.0,
-            prompt_tops: HashMap::from([("5".into(), 100.0), ("9".into(), 200.0)]),
-            ..Default::default()
-        };
+        let mut outline = Outline::default();
         assert_eq!(outline.active(&rows, &prompts), Some(0));
-        outline.top = 100.0;
+        assert!(outline.read(Some(&"5".to_owned())));
         assert_eq!(outline.active(&rows, &prompts), Some(1));
-        outline.top = 250.0;
+        assert!(outline.read(Some(&"9".to_owned())));
         assert_eq!(outline.active(&rows, &prompts), Some(2));
-        assert_eq!(outline.active(&rows[..2], &prompts), Some(1));
+        // An evicted prompt leaves the position to the oldest row until the rows are laid out.
+        assert_eq!(outline.active(&rows[..2], &prompts), Some(0));
     }
 
     #[test]

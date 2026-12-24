@@ -1239,11 +1239,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if older_request.is_some()
                     && away
                     && state.selected_agent == agent_id
-                    && let Some(key) = page
-                        .layout
-                        .get_mut()
-                        .as_ref()
-                        .and_then(|l| l.first_visible())
+                    && let Some(key) = page.first_row.clone()
                 {
                     tx.keep_on_screen(key);
                 }

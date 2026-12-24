@@ -9,10 +9,13 @@
 mod find_panel;
 pub(crate) mod highlights;
 pub(crate) mod outline;
+mod stream;
 mod turn_actions;
+pub(crate) use stream::row_key;
 pub(super) use turn_actions::metric_rows;
 
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use rune::{Color, Cycle, El, Icon, ScrollSpec, Tx, col, el, icon, memo, row, text};
@@ -31,7 +34,9 @@ use crate::state::{
     TimelineViewport, toggle_standalone_tool_row, toggle_timeline_row,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
-use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
+use crate::timeline::{
+    self, Shape, Slot, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter,
+};
 use crate::tracks::ChildTimeline;
 
 /// The session pane's side padding, which the timeline's viewport reaches past to the pane's
@@ -45,22 +50,6 @@ const WORK_ROW_BLEED: f32 = 13.0;
 /// `composer.attachments` wording).
 const SENT_ATTACHMENT: &str = "添付ファイル";
 const THINKING: &str = "Thinking";
-
-// Rune updates these window coordinates even on scroll-only frames.
-pub(crate) struct TimelineLayout {
-    viewport: rune::Live<[f32; 4]>,
-    rows: Vec<(String, rune::Live<[f32; 4]>)>,
-}
-
-impl TimelineLayout {
-    pub(crate) fn first_visible(&self) -> Option<String> {
-        let [_, top, _, height] = self.viewport.get();
-        self.rows.iter().find_map(|(key, rect)| {
-            let [_, y, _, h] = rect.get();
-            (height > 0.0 && h > 0.0 && y + h > top && y < top + height).then(|| key.clone())
-        })
-    }
-}
 
 /// How a pane draws its session: the focused pane owns the active editor, its popovers and
 /// keyboard shortcuts; another split pane shows the same controls backed by its own agent
@@ -96,7 +85,7 @@ struct SessionPane<'a> {
     agent: &'a AgentSession,
     agent_id: &'a str,
     cwd: &'a str,
-    viewport: &'a rune::Live<[f32; 4]>,
+    source: &'a std::rc::Rc<stream::Source>,
     child: Option<&'a ChildTimeline>,
 }
 
@@ -129,10 +118,6 @@ pub(crate) fn session_content(
         SessionAccess::Remote { server_id, .. } => Some(server_id),
         _ => None,
     };
-    let prefix = match access {
-        SessionAccess::Remote { key_prefix, .. } => Some(key_prefix),
-        _ => None,
-    };
     let composer_owner = match access {
         SessionAccess::Unfocused { composer } => Some(composer),
         SessionAccess::Focused
@@ -144,22 +129,9 @@ pub(crate) fn session_content(
         SessionAccess::Child { timeline } => Some(timeline),
         _ => None,
     };
-    let viewport_rect = rune::Live::new([0.0; 4]);
-    let before = state.plugin_rows.borrow().len();
-    let session = SessionPane {
-        compact: super::is_compact(chrome.window_width),
-        agent,
-        agent_id: child.map_or(&agent.id, |child| &child.id),
-        cwd: &agent.config.cwd,
-        viewport: &viewport_rect,
-        id: pane_id,
-        focused,
-        interactive,
-        remote,
-        server_id,
-        prefix,
-        child,
-    };
+    let compact = super::is_compact(chrome.window_width);
+    let source = stream::Source::new(&access, agent, pane_id, compact, t);
+    let session = source.session(agent, child);
     let (pane_key, pane_label, scroll_key, scroll_label) = match child {
         Some(child) => (
             "subagent-pane",
@@ -179,11 +151,7 @@ pub(crate) fn session_content(
         .get(&agent.id)
         .filter(|_| child.is_none() && !remote);
     let status = page.map(|page| page.status()).unwrap_or_default();
-    let mut layout = page.map(|_| TimelineLayout {
-        viewport: viewport_rect.clone(),
-        rows: Vec::new(),
-    });
-    let (entries, prompts) = timeline_entries(state, agent, session, t, layer, layout.as_mut());
+    let entries = timeline_entries(state, agent, session, t, layer);
     let scroll_key = session.key(&scroll_key);
     let mut scroll = col()
         .key(scroll_key.clone())
@@ -205,20 +173,18 @@ pub(crate) fn session_content(
         // visible row while the user is scrolled up and follows the bottom while at the end.
         scroll = scroll.scroll_anchor();
     }
-    if !prompts.is_empty() {
-        scroll = scroll.on_layout_tx(move |_: &mut State, _, tx| {
-            tx.live_only();
-            for (id, key) in &prompts {
-                prompt_preview::measure(tx, id, key);
-            }
-        });
+    let prompts = source.clone();
+    scroll = scroll.on_layout_tx(move |_: &mut State, _, tx| {
+        tx.live_only();
+        for (id, key) in prompts.prompts() {
+            prompt_preview::measure(tx, &id, &key);
+        }
+    });
+    let has_plugins = source.has_plugins();
+    if has_plugins {
+        scroll = scroll.drawn_rect_into(&source.viewport);
     }
-    let has_plugins = state.plugin_rows.borrow().len() > before;
-    if has_plugins || layout.is_some() {
-        scroll = scroll.drawn_rect_into(&viewport_rect);
-    }
-    if let (Some(page), Some(layout)) = (page, layout) {
-        page.layout.replace(Some(layout));
+    if let Some(page) = page {
         let viewport = page.viewport.clone();
         let wake = state.compose.waker.clone();
         scroll = scroll.scroll_anchor().on_scroll_offset(move |pos| {
@@ -468,14 +434,14 @@ fn timeline_entries(
     session: SessionPane<'_>,
     t: &Theme,
     layer: &mut Vec<El>,
-    mut layout: Option<&mut TimelineLayout>,
-) -> (El, Vec<(String, String)>) {
+) -> El {
     let lang = state.settings.lang();
     let child = session.child;
-    let (items, pending) = match child {
+    let rows = child.map_or(&agent.timeline, |child| &child.entries);
+    let (mut slots, pending) = match child {
         Some(child) => (
-            timeline::present_with_reasoning(
-                &child.entries,
+            timeline::present_slots(
+                rows,
                 child.status.eq_ignore_ascii_case("running"),
                 state.settings.auto_expand_reasoning,
                 state.settings.turn_display_mode,
@@ -484,8 +450,8 @@ fn timeline_entries(
             Vec::new(),
         ),
         None => (
-            timeline::present_with_reasoning(
-                &agent.timeline,
+            timeline::present_slots(
+                rows,
                 agent.turn_running(),
                 state.settings.auto_expand_reasoning,
                 state.settings.turn_display_mode,
@@ -517,7 +483,7 @@ fn timeline_entries(
                 t.foreground,
                 move |state, _| state.load_older_child(&parent, &id),
             )));
-        } else if items.is_empty() && child.error.is_none() {
+        } else if slots.is_empty() && child.error.is_none() {
             entries.push_child(
                 text(if child.loading {
                     tr(lang, "読み込み中…")
@@ -555,7 +521,7 @@ fn timeline_entries(
                 t.foreground,
                 move |state, _| state.request_archived_timeline(&id, Some(cursor.clone())),
             )));
-        } else if items.is_empty() {
+        } else if slots.is_empty() {
             entries.push_child(
                 text(if loading {
                     tr(lang, "読み込み中…")
@@ -592,92 +558,42 @@ fn timeline_entries(
                 )),
         );
     }
-    // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
-    // as upstream's optimistic user rows do.
-    let pending_at = match items.last() {
-        Some(StreamItem::Running { .. }) => items.len() - 1,
-        _ => items.len(),
-    };
-    let mut gaps = state
+    let running = slots.pop_if(|slot| matches!(slot, Slot::Running { .. }));
+    let page = state
         .timeline_pages
         .get(&agent.id)
-        .filter(|_| child.is_none() && !session.remote)
-        .into_iter()
-        .flat_map(|page| page.gaps())
-        .peekable();
-    let mut prompts = Vec::new();
-    let mut above: Option<&StreamItem<'_>> = None;
-    for (index, item) in items.iter().enumerate() {
-        let after_pending = index == pending_at && !pending.is_empty();
-        if after_pending {
-            push_pending_rows(&mut entries, state, &pending, above, t);
-        }
-        let gap = match above {
-            // Below pending rows: a user row's gap.
-            _ if after_pending => 16.0,
-            Some(above) => timeline::gap_between(above, item),
-            None => 0.0,
-        };
-        if let Some(&cursor) = gaps.peek() {
-            let first = match item {
-                StreamItem::User(row)
-                | StreamItem::Assistant { entry: row, .. }
-                | StreamItem::Todo(row)
-                | StreamItem::Plugin(row)
-                | StreamItem::Notice(row)
-                | StreamItem::Marker(row) => Some(*row),
-                StreamItem::Work { run, .. } => run.first().copied(),
-                _ => None,
-            };
-            if first
-                .and_then(|row| row.position.as_ref())
-                .is_some_and(|at| at.seq >= cursor)
-            {
-                gaps.next();
-                let agent_id = agent.id.clone();
-                let page = &state.timeline_pages[&agent.id];
-                let label = if page.older_request.is_some() {
-                    tr(lang, "読み込み中…")
-                } else {
-                    tr(lang, "履歴をさらに読み込む")
-                };
-                entries.push_child(row().w_full().center().mt(12.0).child(super::action_button(
-                    session.key(&format!("timeline-load-gap-{cursor}")),
-                    label,
-                    label,
-                    page.older_request.is_none(),
-                    t.surface2,
-                    t.foreground,
-                    move |state, _| {
-                        state.load_timeline_before_for(&agent_id, cursor);
-                    },
-                )));
-            }
-        }
-        let mut content = stream_item(state, item, t, layer, &mut prompts, session);
-        if session.focused && child.is_none() {
-            content = outline::track(content, state, agent, item);
-        }
-        // Keep per-frame geometry handlers off the Markdown memo root so Rune
-        // can reuse its flattened subtree when another reply streams.
-        let key = session.key(&format!("stream-{}", item_key(item)));
-        // Prepending can change the first row's gap. Keep it outside the anchor
-        // so the wrapper and its message always share the same top edge.
-        let mut wrapper = col().key(key.clone()).w_full().mt(gap).child(content);
-        if let Some(layout) = &mut layout
-            && !matches!(item, StreamItem::Footer(_) | StreamItem::Running { .. })
-        {
-            let rect = rune::Live::new([0.0; 4]);
-            wrapper = wrapper.drawn_rect_into(&rect);
-            layout.rows.push((key, rect));
-        }
-        entries.push_child(wrapper);
-        above = Some(item);
+        .filter(|_| child.is_none() && !session.remote);
+    let gaps = page.into_iter().flat_map(|page| page.gaps());
+    if !session.remote {
+        session
+            .source
+            .register_plugins(state, session, &slots, rows);
     }
-    if pending_at == items.len() && !pending.is_empty() {
+    let mut above = slots.last().map(|slot| slot.shape(rows));
+    if !slots.is_empty() {
+        let stream = stream::rows(session, &slots, rows, gaps);
+        let track = page.map(|_| agent);
+        entries.push_child(stream::list(state, session, stream, rows, track, layer));
+    }
+    // Sends the daemon has not recorded yet follow the timeline (above its working indicator),
+    // as upstream's optimistic user rows do.
+    if !pending.is_empty() {
         push_pending_rows(&mut entries, state, &pending, above, t);
+        above = Some(Shape::Prompt);
     }
-    (entries, prompts)
+    if let Some(slot) = running
+        && let Some(item) = slot.item(rows)
+    {
+        let gap = above.map_or(0.0, |above| timeline::gap_between(above, slot.shape(rows)));
+        entries.push_child(
+            col()
+                .key(session.key(&stream::row_key(&slot, rows)))
+                .w_full()
+                .mt(gap)
+                .child(stream_item(state, &item, None, t, layer, session)),
+        );
+    }
+    entries
 }
 
 fn child_header(state: &State, child: &ChildTimeline, session: SessionPane<'_>, t: &Theme) -> El {
@@ -741,14 +657,13 @@ fn push_pending_rows(
     entries: &mut El,
     state: &State,
     pending: &[PendingRow<'_>],
-    above: Option<&StreamItem<'_>>,
+    above: Option<Shape>,
     t: &Theme,
 ) {
-    let mut gap = match above {
-        Some(StreamItem::User(_)) => 4.0,
-        Some(_) => 16.0,
-        None => 0.0,
-    };
+    let mut gap = above.map_or(0.0, |above| match above {
+        Shape::Prompt => 4.0,
+        _ => 16.0,
+    });
     for row in pending {
         let (body, media) = composer::prompt_display(row.text, row.attachments);
         let displayed = crate::state::displayed_host(state).map(str::to_owned);
@@ -843,36 +758,19 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
     .child(user_bubble(state, None, &body, attachments, ("", None), t))
 }
 
-/// A stable name for a stream item, from the row it starts with.
-fn item_key(item: &StreamItem<'_>) -> String {
-    match item {
-        StreamItem::User(entry)
-        | StreamItem::Assistant { entry, .. }
-        | StreamItem::Todo(entry)
-        | StreamItem::Plugin(entry)
-        | StreamItem::Notice(entry)
-        | StreamItem::Marker(entry) => entry.id.clone(),
-        StreamItem::Work { run, .. } => {
-            format!("work-{}", run.first().map_or("", |entry| &entry.id))
-        }
-        StreamItem::Summary { key, .. } => key.clone(),
-        StreamItem::Footer(footer) => footer.key.clone(),
-        StreamItem::Running { key, .. } => key.clone(),
-    }
-}
-
+/// Draws one stream item. `run` is where a run of calls sits in the timeline's rows.
 fn stream_item(
     state: &State,
     item: &StreamItem<'_>,
+    run: Option<Range<usize>>,
     t: &Theme,
     layer: &mut Vec<El>,
-    prompts: &mut Vec<(String, String)>,
     session: SessionPane<'_>,
 ) -> El {
     match item {
         StreamItem::User(entry) => {
             let key = session.key(&prompt_preview::content_key(entry));
-            prompts.push((entry.id.clone(), key.clone()));
+            session.source.measure_prompt(&entry.id, &key);
             user_message(state, entry, key, t, layer, session)
         }
         StreamItem::Assistant {
@@ -912,7 +810,13 @@ fn stream_item(
                 },
                 t,
             )),
-        StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t, session),
+        StreamItem::Work {
+            run: calls,
+            thinking,
+        } => {
+            let start = run.map_or(0, |run| run.start);
+            work_run(state, calls, start, *thinking, t, session)
+        }
         StreamItem::Todo(entry) => todo_row(state, entry, t),
         StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
@@ -1761,12 +1665,17 @@ fn displayed_tool_status(child_status: Option<&str>, status: ToolStatus) -> Tool
     }
 }
 
+/// The most calls an opened summary builds whether they are in sight or not.
+const MOUNTED_CALLS: usize = 40;
+
 /// A run of tool calls and thoughts: one collapsed row, or a summary row over several that
-/// expands into them (upstream tool-call grouping, `OverviewToolCallGroupView`). `thinking`: the
-/// run ends in the thought the running turn is still writing.
+/// expands into them (upstream tool-call grouping, `OverviewToolCallGroupView`). `start`: where
+/// the run begins in the timeline's rows. `thinking`: the run ends in the thought the running
+/// turn is still writing.
 fn work_run(
     state: &State,
-    run: &[&TimelineEntry],
+    run: &[TimelineEntry],
+    start: usize,
     thinking: bool,
     t: &Theme,
     session: SessionPane<'_>,
@@ -1815,17 +1724,22 @@ fn work_run(
                 .pl(20.0)
                 .border_sides([0.0, 0.0, 0.0, 1.0], t.border);
             let last = run.len() - 1;
-            for (index, entry) in run.iter().enumerate() {
-                rail.push_child(tool_row(
-                    state,
-                    entry,
-                    WorkRow {
-                        thinking: thinking && index == last,
-                        standalone: false,
-                    },
-                    t,
-                    session,
+            let place = move |index| WorkRow {
+                thinking: thinking && index == last,
+                standalone: false,
+            };
+            if run.len() > MOUNTED_CALLS {
+                rail.push_child(stream::calls(
+                    session.key(&format!("{key}-rows")),
+                    session.source,
+                    run,
+                    start,
+                    place,
                 ));
+            } else {
+                for (index, entry) in run.iter().enumerate() {
+                    rail.push_child(tool_row(state, entry, place(index), t, session));
+                }
             }
             group.push_child(
                 col()
@@ -2429,20 +2343,52 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
             t,
         );
     }
-    let Some((item, server)) = entry
-        .plugin
-        .as_ref()
-        .zip(crate::state::displayed_host(state))
-    else {
+    let Some((plugin, key, input)) = plugin_row_input(state, session, entry) else {
         return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
-    let Some(plugin) = state
+    let content = match plugin
+        .timeline
+        .get(&key)
+        .filter(|row| row.input == input)
+        .and_then(|row| row.tree.as_ref())
+    {
+        Some(tree) => {
+            let path = session.key(&format!("timeline-entry-{}", entry.id));
+            col()
+                .key(path.clone())
+                .w_full()
+                .child(crate::plugin_view::render_panel_tree(
+                    state,
+                    tree,
+                    &key.plugin,
+                    &crate::plugin_view::PluginPalette::new(t),
+                    &format!("{path}-plugin"),
+                ))
+        }
+        None => unavailable_plugin_row(state.settings.lang(), entry, t),
+    };
+    match session.source.plugin_rect(&entry.id) {
+        Some(rect) => content.drawn_rect_into(&rect),
+        None => content,
+    }
+}
+
+/// The installed plugin that draws `entry` and what its row asks of it.
+fn plugin_row_input<'a>(
+    state: &'a State,
+    session: SessionPane<'_>,
+    entry: &TimelineEntry,
+) -> Option<(
+    &'a crate::state::PluginRuntimeSnapshot,
+    crate::state::PluginRowKey,
+    crate::state::PluginRowInput,
+)> {
+    let item = entry.plugin.as_ref()?;
+    let server = crate::state::displayed_host(state)?;
+    let plugin = state
         .plugin_runtime_snapshots
         .iter()
-        .find(|p| p.plugin_id == item.plugin_id)
-    else {
-        return unavailable_plugin_row(state.settings.lang(), entry, t);
-    };
+        .find(|p| p.plugin_id == item.plugin_id)?;
     let key = crate::state::PluginRowKey {
         server: server.into(),
         agent: session.agent_id.into(),
@@ -2460,38 +2406,8 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
         theme: state.plugin_theme.get(),
         host_label: crate::state::displayed_host_label(state),
     };
-    if input.version().is_none() {
-        return unavailable_plugin_row(state.settings.lang(), entry, t);
-    }
-    let content = match plugin
-        .timeline
-        .get(&key)
-        .filter(|row| row.input == input)
-        .and_then(|row| row.tree.as_ref())
-    {
-        Some(tree) => {
-            let path = session.key(&format!("timeline-entry-{}", entry.id));
-            col()
-                .key(path.clone())
-                .w_full()
-                .child(crate::plugin_view::render_panel_tree(
-                    state,
-                    tree,
-                    &item.plugin_id,
-                    &crate::plugin_view::PluginPalette::new(t),
-                    &format!("{path}-plugin"),
-                ))
-        }
-        None => unavailable_plugin_row(state.settings.lang(), entry, t),
-    };
-    let rect = rune::Live::new([0.0; 4]);
-    state.plugin_rows.borrow_mut().push(PluginRow {
-        key,
-        input,
-        viewport: session.viewport.clone(),
-        rect: rect.clone(),
-    });
-    content.drawn_rect_into(&rect)
+    input.version()?;
+    Some((plugin, key, input))
 }
 
 fn unavailable_plugin_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {

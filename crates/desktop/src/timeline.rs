@@ -14,7 +14,9 @@
 //! (`agent-stream/turn-footer.tsx`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
     sync::Arc,
 };
 
@@ -762,6 +764,14 @@ impl TimelinePosition {
         }
     }
 
+    /// The lowest and highest seq this row stands for or is anchored at.
+    fn span(&self) -> (u64, u64) {
+        self.covers.iter().fold(
+            (self.seq.min(self.seq_end), self.seq.max(self.seq_end)),
+            |(low, high), &(start, end)| (low.min(start).min(end), high.max(start).max(end)),
+        )
+    }
+
     /// Whether this row stands for a seq of `ranges` that `other` does not.
     fn covers_beyond(ranges: &[(u64, u64)], other: &TimelinePosition) -> bool {
         ranges.iter().any(|&(start, end)| {
@@ -1114,19 +1124,72 @@ fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -
     }
 }
 
+/// Finds rows by id and tool call while a whole timeline folds again. A hash only says where to
+/// look first: a row that changed since is searched for among all of them.
+#[derive(Default)]
+struct RowIndex {
+    ids: HashMap<u64, usize>,
+    calls: HashMap<u64, usize>,
+}
+
+impl RowIndex {
+    fn call_key(row: &TimelineEntry) -> Option<u64> {
+        let tool = row.tool.as_ref()?;
+        (row.kind == TimelineKind::Tool).then(|| {
+            let epoch = row.position.as_ref().map(|at| &at.epoch);
+            hashed(&(&tool.call_id, &row.turn_id, epoch))
+        })
+    }
+
+    fn insert(&mut self, index: usize, row: &TimelineEntry) {
+        self.ids.entry(hashed(&row.id)).or_insert(index);
+        if let Some(call) = Self::call_key(row) {
+            self.calls.entry(call).or_insert(index);
+        }
+    }
+}
+
+fn hashed(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The first row `matches` accepts: where the index points (`hint`, `None` without an index), or
+/// the first of all rows when that one is not it. An index without the key rules every row out.
+fn locate(
+    rows: &[TimelineEntry],
+    hint: Option<Option<usize>>,
+    matches: impl Fn(&TimelineEntry) -> bool,
+) -> Option<usize> {
+    match hint {
+        Some(None) => None,
+        Some(Some(index)) if rows.get(index).is_some_and(&matches) => Some(index),
+        _ => rows.iter().position(matches),
+    }
+}
+
 /// Folds one row into `rows` as upstream's reducer folds a stream event; `live` rows may also
 /// continue a message a steering prompt interrupted.
-fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
+fn fold(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry, live: bool) {
+    fold_indexed(rows, entry, live, None);
+}
+
+fn fold_indexed(
+    rows: &mut Vec<TimelineEntry>,
+    mut entry: TimelineEntry,
+    live: bool,
+    index: Option<&RowIndex>,
+) {
+    let by_id = index.map(|index| index.ids.get(&hashed(&entry.id)).copied());
     if entry.kind == TimelineKind::Todo {
-        let end = rows
-            .iter()
-            .position(|r| r.id == entry.id)
-            .unwrap_or(rows.len());
+        let end = locate(rows, by_id, |row| row.id == entry.id).unwrap_or(rows.len());
         entry.title = format!("{}件のタスクを作成", entry.todos.len());
         entry.body.clear();
         todo_activity(&rows[..end], &mut entry);
     }
-    if let Some(existing) = rows.iter_mut().find(|existing| existing.id == entry.id) {
+    if let Some(at) = locate(rows, by_id, |row| row.id == entry.id) {
+        let existing = &mut rows[at];
         if same_plugin(existing, &entry) && can_join(existing, &entry) {
             join_plugin(existing, entry);
             return;
@@ -1187,13 +1250,16 @@ fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
         }
         TimelineKind::Tool if entry.tool.is_some() => {
             let call = entry.tool.as_ref().map(|tool| tool.call_id.as_str());
-            if let Some(existing) = rows.iter_mut().find(|existing| {
+            let by_call = index.map(|index| {
+                RowIndex::call_key(&entry).and_then(|key| index.calls.get(&key).copied())
+            });
+            if let Some(at) = locate(rows, by_call, |existing| {
                 existing.kind == TimelineKind::Tool
                     && existing.tool.as_ref().map(|tool| tool.call_id.as_str()) == call
                     && existing.turn_id == entry.turn_id
                     && can_join(existing, &entry)
             }) {
-                join_tool(existing, entry);
+                join_tool(&mut rows[at], entry);
                 return;
             }
             rows.push(entry);
@@ -1273,8 +1339,13 @@ impl Retention {
 fn coalesce(rows: &mut Vec<TimelineEntry>) {
     let shown = std::mem::take(rows);
     rows.reserve(shown.len());
+    let mut index = RowIndex::default();
     for row in shown {
-        fold(rows, row, false);
+        let before = rows.len();
+        fold_indexed(rows, row, false, Some(&index));
+        if rows.len() > before {
+            index.insert(before, &rows[before]);
+        }
     }
 }
 
@@ -1547,52 +1618,194 @@ pub fn merge_history(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>)
 
 fn merge_rows(rows: &mut Vec<TimelineEntry>, entries: Vec<TimelineEntry>) {
     let mut unique: Vec<TimelineEntry> = Vec::with_capacity(entries.len());
+    let mut read_at: HashMap<String, usize> = HashMap::with_capacity(entries.len());
     for mut entry in entries {
-        match unique.iter_mut().find(|read| read.id == entry.id) {
-            Some(read) => {
-                entry.keep_metadata(read);
-                *read = entry;
+        match read_at.get(&entry.id) {
+            Some(&index) => {
+                entry.keep_metadata(&unique[index]);
+                unique[index] = entry;
             }
-            None => unique.push(entry),
+            None => {
+                read_at.insert(entry.id.clone(), unique.len());
+                unique.push(entry);
+            }
         }
     }
-    // Each history row follows the one merged before it.
-    let mut floor = 0;
+    let mut placed = Placed::default();
+    for row in &*rows {
+        placed.add(row);
+    }
+    // Each history row follows the one merged before it: `run` holds those that go in together,
+    // before the row at `at`.
+    let mut at = 0;
+    let mut run: Vec<TimelineEntry> = Vec::new();
     for mut entry in unique {
-        // A row no shown row stands for may fill a gap a live chunk was folded across (live rows
-        // of a new connection arrive before the catch-up read of the rows missed meanwhile).
-        let gap = entry.position.as_ref().and_then(|at| {
-            (!rows.iter().any(|row| {
-                row.position
+        // Every other shown row stays as it is (see `against_history`).
+        let mut reach = entry.ranges();
+        let meets = |row: &TimelineEntry, reach: &[(u64, u64)]| {
+            row.id == entry.id
+                || row
+                    .position
                     .as_ref()
-                    .is_some_and(|shown| shown.covers(&at.epoch, at.seq))
-            }))
-            .then_some(at.seq)
-        });
-        let shown = std::mem::take(rows);
-        // The rows that stay of those before the floor (a split row stays as several).
-        let mut kept_before_floor = 0;
-        for (index, existing) in shown.into_iter().enumerate() {
-            let kept = against_history(existing, &mut entry, gap);
-            if index < floor {
-                kept_before_floor += kept.len();
+                    .zip(entry.position.as_ref())
+                    .is_some_and(|(shown, read)| {
+                        let within =
+                            |seq: u64| reach.iter().any(|&(from, to)| from <= seq && seq <= to);
+                        let reply = row.is_text() && !row.parts.is_empty();
+                        (within(shown.seq)
+                            || within(shown.seq_end)
+                            || shown.covers(&read.epoch, read.seq)
+                            || (reply
+                                && (row.parts.iter().filter_map(TextPart::anchor).any(within)
+                                    || {
+                                        let (first, last) = shown.span();
+                                        first <= read.seq && read.seq <= last
+                                    })))
+                            && shown.epoch == read.epoch
+                    })
+        };
+        let touched = placed.may_meet(&entry);
+        if touched {
+            at = insert_run(rows, &mut run, at);
+            // The updates of a call or marker the entry takes in can reach further rows.
+            loop {
+                let mut further = reach.clone();
+                for row in &*rows {
+                    if row.kind == entry.kind && !row.is_text() && meets(row, &reach) {
+                        further.extend(row.ranges());
+                    }
+                }
+                let further = union_ranges(further);
+                if further == reach {
+                    break;
+                }
+                reach = further;
             }
-            rows.extend(kept);
         }
-        floor = kept_before_floor;
+        if touched
+            && let Some(first) = rows.iter().position(|row| meets(row, &reach))
+            && let Some(last) = rows.iter().rposition(|row| meets(row, &reach))
+        {
+            // A row no shown row stands for may fill a gap a live chunk was folded across (live
+            // rows of a new connection arrive before the catch-up read of the rows missed
+            // meanwhile).
+            let gap = entry.position.as_ref().and_then(|at| {
+                (!rows[first..=last].iter().any(|row| {
+                    row.position
+                        .as_ref()
+                        .is_some_and(|shown| shown.covers(&at.epoch, at.seq))
+                }))
+                .then_some(at.seq)
+            });
+            let shown: Vec<TimelineEntry> = rows.drain(first..=last).collect();
+            let mut stay = Vec::with_capacity(shown.len());
+            // Where the row before `at` ends up (a split row stays as several).
+            let mut kept_before = at.min(first) + at.saturating_sub(last + 1);
+            for (index, existing) in (first..).zip(shown) {
+                let kept = against_history(existing, &mut entry, gap);
+                if index < at {
+                    kept_before += kept.len();
+                }
+                stay.extend(kept);
+            }
+            // The parts of a split row can have ids of their own.
+            for row in &stay {
+                placed.add(row);
+            }
+            at = kept_before;
+            rows.splice(first..first, stay);
+        }
         let after = entry.position.as_ref().and_then(|position| {
-            rows.iter().rposition(|existing| {
+            rows[at..].iter().rposition(|existing| {
                 existing
                     .position
                     .as_ref()
-                    .is_some_and(|shown| shown.epoch == position.epoch && shown.seq < position.seq)
+                    .is_some_and(|shown| shown.seq < position.seq && shown.epoch == position.epoch)
             })
         });
-        let index = after.map_or(0, |index| index + 1).max(floor);
-        rows.insert(index, entry);
-        floor = index + 1;
+        if let Some(after) = after {
+            let end = insert_run(rows, &mut run, at);
+            at = end + after + 1;
+        }
+        placed.add(&entry);
+        run.push(entry);
     }
+    insert_run(rows, &mut run, at);
     coalesce(rows);
+}
+
+/// What the rows a merge has placed so far answer to, so that a history row none of them is
+/// about needs no look at each of them. A row that went stays: this only rules rows out.
+#[derive(Default)]
+struct Placed {
+    ids: HashSet<String>,
+    epochs: HashMap<String, PlacedSeqs>,
+}
+
+#[derive(Default)]
+struct PlacedSeqs {
+    /// Where the rows and their chunks are anchored.
+    anchors: BTreeSet<u64>,
+    /// The seqs replies of several chunks reach across, as disjoint `(first, last)`.
+    replies: BTreeMap<u64, u64>,
+}
+
+impl Placed {
+    fn add(&mut self, row: &TimelineEntry) {
+        if !self.ids.contains(&row.id) {
+            self.ids.insert(row.id.clone());
+        }
+        let Some(position) = &row.position else {
+            return;
+        };
+        if !self.epochs.contains_key(&position.epoch) {
+            self.epochs
+                .insert(position.epoch.clone(), PlacedSeqs::default());
+        }
+        let Some(seqs) = self.epochs.get_mut(&position.epoch) else {
+            return;
+        };
+        seqs.anchors.extend([position.seq, position.seq_end]);
+        if !row.is_text() || row.parts.is_empty() {
+            return;
+        }
+        seqs.anchors
+            .extend(row.parts.iter().filter_map(TextPart::anchor));
+        let (mut first, mut last) = position.span();
+        while let Some((&from, &to)) = seqs.replies.range(..=last).next_back()
+            && to >= first
+        {
+            seqs.replies.remove(&from);
+            (first, last) = (first.min(from), last.max(to));
+        }
+        seqs.replies.insert(first, last);
+    }
+
+    /// Whether [`against_history`] may change a placed row, or `entry`.
+    fn may_meet(&self, entry: &TimelineEntry) -> bool {
+        self.ids.contains(&entry.id)
+            || entry.position.as_ref().is_some_and(|at| {
+                self.epochs.get(&at.epoch).is_some_and(|seqs| {
+                    at.ranges()
+                        .iter()
+                        .any(|&(from, to)| seqs.anchors.range(from..=to).next().is_some())
+                        || seqs
+                            .replies
+                            .range(..=at.seq)
+                            .next_back()
+                            .is_some_and(|(_, &last)| last >= at.seq)
+                })
+            })
+    }
+}
+
+/// Puts `run` before the row at `at`, returning the index after it.
+fn insert_run(rows: &mut Vec<TimelineEntry>, run: &mut Vec<TimelineEntry>, at: usize) -> usize {
+    let end = at + run.len();
+    if !run.is_empty() {
+        rows.splice(at..at, run.drain(..));
+    }
+    end
 }
 
 /// Retire by stable anchor, even when a retained row received a later update.
@@ -1837,7 +2050,7 @@ pub(crate) enum StreamItem<'a> {
     },
     /// A run of tool calls and thoughts: one row, or a summary row over several.
     Work {
-        run: Vec<&'a TimelineEntry>,
+        run: &'a [TimelineEntry],
         /// The run ends in the thought the running turn is still writing (upstream keeps a
         /// thought loading until the turn moves on, `finalizeActiveThoughts`).
         thinking: bool,
@@ -1857,21 +2070,150 @@ pub(crate) enum StreamItem<'a> {
     },
 }
 
-impl StreamItem<'_> {
-    fn is_work(&self) -> bool {
-        matches!(self, Self::Work { .. } | Self::Summary { .. })
+/// Where one [`StreamItem`] sits in the timeline's rows. It borrows none of them, so the row it
+/// stands for can be built later than the view, once it comes near the viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// A row drawn on its own, as its kind says.
+    Row {
+        index: usize,
+        streaming: bool,
+        footer_below: bool,
+    },
+    Summary {
+        key: String,
+        folded: Range<usize>,
+        expanded: bool,
+    },
+    Work {
+        run: Range<usize>,
+        thinking: bool,
+    },
+    /// The footer of the turn these rows make up.
+    Footer(Range<usize>),
+    Running {
+        key: String,
+        started_ms: Option<i64>,
+    },
+}
+
+impl Slot {
+    /// What to draw; `None` once `rows` no longer has it.
+    pub(crate) fn item<'a>(&self, rows: &'a [TimelineEntry]) -> Option<StreamItem<'a>> {
+        Some(match self {
+            Self::Row {
+                index,
+                streaming,
+                footer_below,
+            } => {
+                let row = rows.get(*index)?;
+                match row.kind {
+                    TimelineKind::User => StreamItem::User(row),
+                    TimelineKind::Assistant if row.tool.is_none() => StreamItem::Assistant {
+                        entry: row,
+                        streaming: *streaming,
+                        footer_below: *footer_below,
+                    },
+                    TimelineKind::Tool | TimelineKind::Reasoning => StreamItem::Work {
+                        run: std::slice::from_ref(row),
+                        thinking: *streaming,
+                    },
+                    TimelineKind::Todo => StreamItem::Todo(row),
+                    TimelineKind::Plugin => StreamItem::Plugin(row),
+                    _ if row.notice.is_some() => StreamItem::Notice(row),
+                    _ => StreamItem::Marker(row),
+                }
+            }
+            Self::Summary {
+                key,
+                folded,
+                expanded,
+            } => StreamItem::Summary {
+                key: key.clone(),
+                folded: rows.get(folded.clone())?,
+                expanded: *expanded,
+            },
+            Self::Work { run, thinking } => StreamItem::Work {
+                run: rows.get(run.clone())?,
+                thinking: *thinking,
+            },
+            Self::Footer(turn) => StreamItem::Footer(turn_footer(rows.get(turn.clone())?)?),
+            Self::Running { key, started_ms } => StreamItem::Running {
+                key: key.clone(),
+                started_ms: *started_ms,
+            },
+        })
     }
+
+    /// A stable name for what is drawn, from the row it starts with.
+    pub(crate) fn key(&self, rows: &[TimelineEntry]) -> String {
+        let id = |index: usize| rows.get(index).map_or("", |row| row.id.as_str());
+        match self {
+            Self::Row { index, .. } => match rows.get(*index).map(|row| row.kind) {
+                // The key a group headed by this call has once a second call follows it.
+                Some(TimelineKind::Tool | TimelineKind::Reasoning) => {
+                    format!("work-{}", id(*index))
+                }
+                _ => id(*index).to_owned(),
+            },
+            Self::Work { run, .. } => format!("work-{}", id(run.start)),
+            Self::Footer(turn) => format!("turn-footer-{}", id(turn.end.saturating_sub(1))),
+            Self::Summary { key, .. } | Self::Running { key, .. } => key.clone(),
+        }
+    }
+
+    pub(crate) fn shape(&self, rows: &[TimelineEntry]) -> Shape {
+        match self {
+            Self::Row { index, .. } => match rows.get(*index).map(|row| (row.kind, &row.tool)) {
+                Some((TimelineKind::User, _)) => Shape::Prompt,
+                Some((TimelineKind::Assistant, None)) => Shape::Reply,
+                Some((TimelineKind::Tool | TimelineKind::Reasoning, _)) => Shape::Work,
+                _ => Shape::Other,
+            },
+            Self::Work { .. } | Self::Summary { .. } => Shape::Work,
+            Self::Footer(_) | Self::Running { .. } => Shape::Other,
+        }
+    }
+
+    /// The first of the rows it draws; `None` for a turn's footer, summary and indicator.
+    pub(crate) fn first_row(&self) -> Option<usize> {
+        match self {
+            Self::Row { index, .. } => Some(*index),
+            Self::Work { run, .. } => Some(run.start),
+            _ => None,
+        }
+    }
+
+    /// Whether it draws, or folds away, the row at `index`.
+    pub(crate) fn holds(&self, index: usize) -> bool {
+        match self {
+            Self::Row { index: row, .. } => *row == index,
+            Self::Work { run: rows, .. } | Self::Summary { folded: rows, .. } => {
+                rows.contains(&index)
+            }
+            Self::Footer(_) | Self::Running { .. } => false,
+        }
+    }
+}
+
+/// What decides the gap between two things the timeline draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Prompt,
+    Reply,
+    /// Tool rows, thoughts and summaries of them.
+    Work,
+    Other,
 }
 
 /// Upstream `getGapBetweenStreamItems`: 4 between prompts and between a reply and tool rows,
 /// none between tool rows, 16 otherwise.
-pub(crate) fn gap_between(item: &StreamItem<'_>, below: &StreamItem<'_>) -> f32 {
+pub(crate) fn gap_between(item: Shape, below: Shape) -> f32 {
     match (item, below) {
-        (StreamItem::User(_), StreamItem::User(_)) => 4.0,
-        (StreamItem::User(_), _) => 16.0,
-        (item, below) if item.is_work() && below.is_work() => 0.0,
-        (StreamItem::Assistant { .. }, below) if below.is_work() => 4.0,
-        (item, StreamItem::Assistant { .. }) if item.is_work() => 4.0,
+        (Shape::Prompt, Shape::Prompt)
+        | (Shape::Reply, Shape::Work)
+        | (Shape::Work, Shape::Reply) => 4.0,
+        (Shape::Work, Shape::Work) => 0.0,
         _ => 16.0,
     }
 }
@@ -1917,16 +2259,16 @@ fn turn_details(turn: &[TimelineEntry], last: Option<usize>) -> Option<&[Timelin
 }
 
 pub(crate) fn turn_summary(lang: Lang, details: &[TimelineEntry]) -> String {
-    let calls: Vec<_> = details
+    let mut calls = details
         .iter()
         .filter(|row| {
             foldable(row) && matches!(row.kind, TimelineKind::Tool | TimelineKind::Reasoning)
         })
-        .collect();
-    if calls.is_empty() {
+        .peekable();
+    if calls.peek().is_none() {
         tr(lang, "ターンの詳細を表示").into()
     } else {
-        work_summary(lang, &calls)
+        work_summary(lang, calls)
     }
 }
 
@@ -1937,30 +2279,45 @@ pub(crate) fn present_with_reasoning<'a>(
     mode: TurnDisplayMode,
     expanded_rows: &BTreeSet<String>,
 ) -> Vec<StreamItem<'a>> {
-    let mut turns: Vec<&[TimelineEntry]> = Vec::new();
+    present_slots(rows, turn_open, auto_expand_reasoning, mode, expanded_rows)
+        .iter()
+        .filter_map(|slot| slot.item(rows))
+        .collect()
+}
+
+/// Where each thing the timeline draws sits in `rows` (see [`present`]).
+pub(crate) fn present_slots(
+    rows: &[TimelineEntry],
+    turn_open: bool,
+    auto_expand_reasoning: bool,
+    mode: TurnDisplayMode,
+    expanded_rows: &BTreeSet<String>,
+) -> Vec<Slot> {
+    let mut turns: Vec<Range<usize>> = Vec::new();
     let mut start = 0;
     for index in 1..rows.len() {
         if !continues_turn(&rows[index - 1], &rows[index]) {
-            turns.push(&rows[start..index]);
+            turns.push(start..index);
             start = index;
         }
     }
     if start < rows.len() {
-        turns.push(&rows[start..]);
+        turns.push(start..rows.len());
     }
     let running = turn_open;
-    let started_ms = turns.last().and_then(|turn| turn_started_ms(turn));
+    let last_turn = turns.last().map(|turn| &rows[turn.clone()]);
+    let started_ms = last_turn.and_then(turn_started_ms);
     // Keep the in-flight fork menu anchored while the turn streams new rows.
-    let running_key = turns
-        .last()
-        .copied()
-        .and_then(|turn| turn.first())
+    let running_key = last_turn
+        .and_then(<[_]>::first)
         .map_or("pending", |row| row.turn_id.as_deref().unwrap_or(&row.id));
-    let mut items = Vec::new();
+    let mut slots = Vec::new();
     let turn_count = turns.len();
-    for (turn_index, turn) in turns.into_iter().enumerate() {
+    for (turn_index, range) in turns.into_iter().enumerate() {
+        let start = range.start;
+        let turn = &rows[range.clone()];
         let open = running && turn_index + 1 == turn_count;
-        let footer = (!open).then(|| turn_footer(turn)).flatten();
+        let footer = !open && has_footer(turn);
         let last_assistant = turn
             .iter()
             .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
@@ -1970,7 +2327,8 @@ pub(crate) fn present_with_reasoning<'a>(
             None
         };
         let mut expanded = false;
-        let mut work: Vec<&TimelineEntry> = Vec::new();
+        // The run of calls and thoughts being gathered: always contiguous rows.
+        let mut work: Option<Range<usize>> = None;
         for (index, row) in turn.iter().enumerate() {
             if index == 1
                 && let Some(folded) = details
@@ -1980,9 +2338,9 @@ pub(crate) fn present_with_reasoning<'a>(
                     turn[0].turn_id.as_ref().unwrap_or(&turn[0].id)
                 );
                 expanded = expanded_rows.contains(&key);
-                items.push(StreamItem::Summary {
+                slots.push(Slot::Summary {
                     key,
-                    folded,
+                    folded: start + 1..start + 1 + folded.len(),
                     expanded,
                 });
             }
@@ -1995,61 +2353,47 @@ pub(crate) fn present_with_reasoning<'a>(
                 && !(index == 0 && details.is_some())
                 && is_work(row, auto_expand_reasoning)
             {
-                work.push(row);
+                let at = start + index;
+                work = Some(work.map_or(at, |run| run.start)..at + 1);
                 continue;
             }
-            if !work.is_empty() {
-                items.push(StreamItem::Work {
-                    run: std::mem::take(&mut work),
+            if let Some(run) = work.take() {
+                slots.push(Slot::Work {
+                    run,
                     thinking: false,
                 });
             }
-            items.push(match row.kind {
-                TimelineKind::User => StreamItem::User(row),
-                TimelineKind::Assistant if row.tool.is_none() => StreamItem::Assistant {
-                    entry: row,
-                    streaming: row.streaming || (open && index + 1 == turn.len()),
-                    // Upstream `hasFooterBelow`: a finished turn's footer, or the working
-                    // indicator under the running turn.
-                    footer_below: (open || footer.is_some())
-                        && Some(index) == last_assistant
-                        && index + 1 == turn.len(),
+            let last = index + 1 == turn.len();
+            slots.push(Slot::Row {
+                index: start + index,
+                streaming: match row.kind {
+                    TimelineKind::Tool | TimelineKind::Reasoning => {
+                        open && last && row.kind == TimelineKind::Reasoning && row.streaming
+                    }
+                    _ => row.streaming || (open && last),
                 },
-                TimelineKind::Tool | TimelineKind::Reasoning => StreamItem::Work {
-                    run: vec![row],
-                    thinking: open
-                        && index + 1 == turn.len()
-                        && row.kind == TimelineKind::Reasoning
-                        && row.streaming,
-                },
-                TimelineKind::Todo => StreamItem::Todo(row),
-                TimelineKind::Plugin => StreamItem::Plugin(row),
-                _ if row.notice.is_some() => StreamItem::Notice(row),
-                _ => StreamItem::Marker(row),
+                // Upstream `hasFooterBelow`: a finished turn's footer, or the working
+                // indicator under the running turn.
+                footer_below: (open || footer) && Some(index) == last_assistant && last,
             });
         }
-        if !work.is_empty() {
+        if let Some(run) = work {
             // Only a live, unfinalized thought in the open turn is still being written.
-            let thinking = open
-                && work
-                    .last()
-                    .is_some_and(|row| row.kind == TimelineKind::Reasoning && row.streaming);
-            items.push(StreamItem::Work {
-                run: work,
-                thinking,
-            });
+            let last = &rows[run.end - 1];
+            let thinking = open && last.kind == TimelineKind::Reasoning && last.streaming;
+            slots.push(Slot::Work { run, thinking });
         }
-        if let Some(footer) = footer {
-            items.push(StreamItem::Footer(footer));
+        if footer {
+            slots.push(Slot::Footer(range));
         }
     }
     if running {
-        items.push(StreamItem::Running {
+        slots.push(Slot::Running {
             key: format!("stream-indicator-{running_key}"),
             started_ms,
         });
     }
-    items
+    slots
 }
 
 /// When a turn's prompt was sent (Unix milliseconds): the time of the row that started it.
@@ -2058,6 +2402,24 @@ fn turn_started_ms(turn: &[TimelineEntry]) -> Option<i64> {
         .filter(|row| is_turn_trigger(row))
         .and_then(|row| row.timestamp.as_deref())
         .and_then(iso_millis)
+}
+
+/// Whether [`turn_footer`] has anything to show for `turn`, without gathering its text.
+fn has_footer(turn: &[TimelineEntry]) -> bool {
+    let (Some(last), Some(anchor)) = (turn.last(), footer_anchor(turn)) else {
+        return false;
+    };
+    let anchor = &turn[anchor];
+    (anchor.kind == TimelineKind::Assistant
+        && (anchor.position.is_some()
+            || anchor.message_id.as_ref().is_some_and(|id| !id.is_empty())))
+        || last.timestamp.as_deref().and_then(iso_millis).is_some()
+        || turn.iter().any(|row| {
+            !row.turn_metrics.is_empty()
+                || (row.kind == TimelineKind::Assistant
+                    && row.tool.is_none()
+                    && !row.body.trim().is_empty())
+        })
 }
 
 /// The footer of a finished turn (upstream `closeTurn`): its reply to copy and how long it
@@ -2121,31 +2483,35 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
 
 /// Upstream `summarizeToolCalls` + `useOverviewSummaryLabel`: what a run of tool
 /// calls did, such as `2個のファイルを編集 および 3個のコマンドを実行`.
-pub(crate) fn work_summary(lang: Lang, calls: &[&TimelineEntry]) -> String {
-    let mut edited: Vec<&str> = Vec::new();
-    let mut read: Vec<&str> = Vec::new();
+pub(crate) fn work_summary<'a>(
+    lang: Lang,
+    calls: impl IntoIterator<Item = &'a TimelineEntry>,
+) -> String {
+    let mut edited: HashSet<&str> = HashSet::new();
+    let mut read: HashSet<&str> = HashSet::new();
     let (mut thoughts, mut commands, mut searches, mut others) = (0, 0, 0, 0);
     for call in calls {
         let Some(tool) = call.tool.as_ref() else {
             thoughts += 1;
             continue;
         };
-        let name = tool.name.trim().to_ascii_lowercase();
+        let named = |suffix: &str| {
+            let name = tool.name.trim().as_bytes();
+            name.len()
+                .checked_sub(suffix.len())
+                .is_some_and(|start| name[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+        };
         let path = tool.file_path.as_deref().unwrap_or(call.id.as_str());
         match tool.kind {
             ToolKind::Edit | ToolKind::Write => {
-                if !edited.contains(&path) {
-                    edited.push(path);
-                }
+                edited.insert(path);
             }
             ToolKind::Shell => commands += 1,
             ToolKind::Read => {
-                if !read.contains(&path) {
-                    read.push(path);
-                }
+                read.insert(path);
             }
             ToolKind::Search => searches += 1,
-            _ if name.ends_with("web_search") || name.ends_with("llm_context") => searches += 1,
+            _ if named("web_search") || named("llm_context") => searches += 1,
             _ => others += 1,
         }
     }
@@ -2694,7 +3060,7 @@ mod tests {
                 &BTreeSet::new(),
             );
             assert!(
-                matches!(&items[1], StreamItem::Work { run, thinking: false } if run == &[&rows[1]])
+                matches!(&items[1], StreamItem::Work { run, thinking: false } if *run == &rows[1..2])
             );
         }
     }
@@ -3097,7 +3463,7 @@ mod tests {
         assert!(!thinking);
         assert_eq!(run.len(), 4);
         assert_eq!(
-            work_summary(Lang::Ja, run),
+            work_summary(Lang::Ja, *run),
             "2個のファイルを編集 および 1個のコマンドを実行"
         );
         assert!(matches!(
@@ -3575,7 +3941,7 @@ mod tests {
         assert_eq!(humanize_tool_name("web_fetch"), "Web fetch");
         assert_eq!(humanize_tool_name("mcp__github__x"), "mcp__github__x");
         let thought = chunk(1, TimelineKind::Reasoning, "…", None);
-        assert_eq!(work_summary(Lang::Ja, &[&thought]), "思考");
+        assert_eq!(work_summary(Lang::Ja, [&thought]), "思考");
         let calls = [
             tool(1, "a", ToolStatus::Completed, None),
             tool(2, "b", ToolStatus::Completed, None),
@@ -3591,11 +3957,11 @@ mod tests {
         }
         let run: Vec<&TimelineEntry> = calls.iter().chain([&read, &search]).collect();
         assert_eq!(
-            work_summary(Lang::En, &run),
+            work_summary(Lang::En, run.iter().copied()),
             "ran 2 commands, read 1 file, and searched 1 time"
         );
         assert_eq!(
-            work_summary(Lang::Ja, &run),
+            work_summary(Lang::Ja, run.iter().copied()),
             "2個のコマンドを実行, 1個のファイルを読み取り, および 1回検索"
         );
     }

@@ -209,6 +209,12 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
             rt.frame(0.016);
         };
         let key = |seq| format!("timeline-entry-{agent_id}-history-{seq}");
+        // Only the rows near the viewport have elements.
+        let loaded = |rt: &Runtime<State>, seq: u64| {
+            let id = format!("{agent_id}-history-{seq}");
+            let agent = rt.state.selected_agent().unwrap();
+            agent.timeline.iter().any(|row| row.id == id)
+        };
         let deadline = Instant::now() + TIMEOUT;
         while rt.find(&key(321)).is_none() {
             assert!(
@@ -218,8 +224,8 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
             frame(&mut rt);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(rt.find(&key(60)).is_none());
-        assert!(rt.find(&key(240)).is_some());
+        assert!(!loaded(&rt, 60));
+        assert!(loaded(&rt, 240));
         rt.click("composer");
         rt.key(KeyEvent {
             key: Key::Command('f'),
@@ -274,7 +280,7 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
 
         // The first prompt is known only through the index. Its mark uses
         // the same window path without retiring either the first hit or tail.
-        assert!(rt.find(&key(1)).is_none());
+        assert!(!loaded(&rt, 1));
         assert!(rt.find("chat-outline-tick-1").is_some());
         rt.click("chat-outline-tick-1");
         let deadline = Instant::now() + TIMEOUT;
@@ -292,8 +298,8 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(rt.find(&key(60)).is_some());
-        assert!(rt.find(&key(321)).is_some());
+        assert!(loaded(&rt, 60));
+        assert!(loaded(&rt, 321));
     }
     assert!(bridge.shutdown(Duration::from_secs(4)));
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();

@@ -616,6 +616,8 @@ fn project_window(
 mod sidebar_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timeline_perf_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/support/paths.rs"]
