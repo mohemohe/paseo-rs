@@ -300,14 +300,14 @@ async fn unrecognized_daemon_frames_do_not_disconnect_the_bridge() {
             _ => plugins_seen = true,
         }
     }
-    // The events, control and composer connections each received the unrecognized frames.
+    // The events, control, timeline and composer connections each received the unrecognized frames.
     let deadline = Instant::now() + TEST_TIMEOUT;
-    while injected_connections.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+    while injected_connections.load(Ordering::SeqCst) < 4 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         injected_connections.load(Ordering::SeqCst),
-        3,
+        4,
         "every bridge connection received the unrecognized frames"
     );
 

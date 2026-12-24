@@ -1138,8 +1138,8 @@ fn history_seqs(event: &BridgeEvent, agent_id: &str) -> Option<Vec<u64>> {
     }
 }
 
-/// The real daemon expands both page boundaries to whole turns. Reading backwards must not
-/// move the head used for the next subscription, or that subscription will report "behind".
+/// The newest page and the ones before it hold a fixed number of rows, wherever turns begin.
+/// Reading backwards must not move the head used for the next subscription, or that subscription will report "behind".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn older_pages_preserve_the_head_and_current_skips_catch_up() {
     use paseo_core::database::open_paseo_database;
@@ -1203,13 +1203,13 @@ async fn older_pages_preserve_the_head_and_current_skips_catch_up() {
     };
 
     select();
-    let (cursor, mut rows) = read_page(None, 55, 255);
+    let (cursor, mut rows) = read_page(None, 216, 255);
     harness.command(BridgeCommand::FetchOlderTimeline {
         agent_id: agent_id.clone(),
         cursor,
         request_id: 7,
     });
-    let (cursor, older) = read_page(Some(7), 13, 54);
+    let (cursor, older) = read_page(Some(7), 176, 215);
     timeline::merge_history(&mut rows, older);
 
     harness.command(BridgeCommand::DeselectAgent);
@@ -1222,33 +1222,33 @@ async fn older_pages_preserve_the_head_and_current_skips_catch_up() {
         matches!(event, BridgeEvent::AgentTimelineCurrent { agent_id: id } if id == &agent_id)
     });
 
-    // Wait for another read on the control connection before counting requests.
+    // Wait for another read on the timeline connection before counting requests.
     harness.command(BridgeCommand::FetchOlderTimeline {
         agent_id: agent_id.clone(),
         cursor,
         request_id: 8,
     });
-    let (_, earliest) = read_page(Some(8), 1, 12);
-    timeline::merge_history(&mut rows, earliest);
-    assert_eq!(rows.len(), 255);
-    assert_eq!(rows[0].body, "user_message 1");
-    assert_eq!(rows[254].body, "assistant_message 85");
+    let (_, earlier) = read_page(Some(8), 136, 175);
+    timeline::merge_history(&mut rows, earlier);
+    assert_eq!(rows.len(), 120);
+    assert_eq!(rows[0].body, "user_message 46");
+    assert_eq!(rows[119].body, "assistant_message 85");
     harness.relay.edit(|script| {
         let mut reads: Vec<_> = script.timeline_requests.values().cloned().collect();
         reads.sort();
         assert_eq!(
             reads,
             [
-                ("before".to_owned(), Some(("history".to_owned(), 13)), 40),
-                ("before".to_owned(), Some(("history".to_owned(), 55)), 40),
-                ("tail".to_owned(), None, 200),
+                ("before".to_owned(), Some(("history".to_owned(), 176)), 40),
+                ("before".to_owned(), Some(("history".to_owned(), 216)), 40),
+                ("tail".to_owned(), None, 40),
             ]
         );
     });
     harness.shutdown().await;
 }
 
-/// Shows `1..=50` of the host timeline for a new agent, deselects it and lets the host timeline
+/// Shows the newest page of `1..=50` of the host timeline for a new agent, deselects it and lets the host timeline
 /// become `host` meanwhile, then reselects it. Returns the agent id and the timeline events of the
 /// reselection: any reset, then the history.
 async fn reselect_after_host_grew(
@@ -1271,7 +1271,7 @@ async fn reselect_after_host_grew(
     });
     assert_eq!(
         history_seqs(&shown, &agent_id),
-        Some((1..=50).collect::<Vec<_>>())
+        Some((11..=50).collect::<Vec<_>>())
     );
 
     harness.command(BridgeCommand::DeselectAgent);
@@ -1515,7 +1515,7 @@ async fn a_catch_up_longer_than_the_kept_timeline_shows_the_newest_tail_instead(
     assert_eq!(*keep_after, Some(50), "the shown 1..=50 are dropped");
     assert_eq!(
         history_seqs(&events[1], &agent_id),
-        Some((1_801..=2_000).collect::<Vec<_>>())
+        Some((1_961..=2_000).collect::<Vec<_>>())
     );
     let answered = harness
         .relay
@@ -1991,7 +1991,7 @@ async fn an_agent_listed_again_after_leaving_the_directory_reads_its_history_afr
     });
     assert_eq!(
         history_seqs(&shown, &agent_id),
-        Some((1..=50).collect::<Vec<_>>())
+        Some((11..=50).collect::<Vec<_>>())
     );
     harness.command(BridgeCommand::DeselectAgent);
 
@@ -2020,8 +2020,8 @@ async fn an_agent_listed_again_after_leaving_the_directory_reads_its_history_afr
     });
     assert_eq!(
         history_seqs(&shown, &agent_id),
-        Some((1..=50).collect::<Vec<_>>()),
-        "the whole retained history is shown again"
+        Some((11..=50).collect::<Vec<_>>()),
+        "the newest page is shown again"
     );
     let answered = harness
         .relay

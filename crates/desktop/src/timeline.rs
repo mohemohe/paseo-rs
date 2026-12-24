@@ -1956,6 +1956,16 @@ fn is_turn_trigger(row: &TimelineEntry) -> bool {
     }
 }
 
+/// Whether the loaded rows are only the later part of the newest turn.
+pub(crate) fn lacks_newest_prompt(rows: &[TimelineEntry]) -> bool {
+    rows.first()
+        .is_some_and(|row| row.turn_id.is_some() && !is_turn_trigger(row))
+        && rows
+            .windows(2)
+            .rev()
+            .all(|pair| continues_turn(&pair[0], &pair[1]))
+}
+
 /// Upstream `continuesTimelineTurn`: turn ids decide when both rows have one; otherwise a
 /// trigger row starts a new turn.
 fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {

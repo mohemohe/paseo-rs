@@ -348,7 +348,12 @@ pub(super) fn list(
                 .get(visible.clone())
                 .unwrap_or_default()
                 .iter()
-                .find(|row| matches!(&row.content, Content::Item(slot) if !matches!(slot, Slot::Footer(_))))
+                .find(|row| match &row.content {
+                    // An older page can put calls before this group, which renames it.
+                    Content::Item(Slot::Work { run, .. }) => run.start > 0,
+                    Content::Item(slot) => !matches!(slot, Slot::Footer(_)),
+                    Content::LoadGap(_) => false,
+                })
                 .map(|row| row.key.clone());
             // The prompt being read is the last one that starts at or above the viewport's top.
             let above = rows.get(..=visible.start).unwrap_or_default();

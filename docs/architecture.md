@@ -110,7 +110,7 @@ The desktop opts into notifications on the event connection and sends heartbeats
 
 ### Timeline synchronization and navigation
 
-The desktop bridge sends the last applied cursor for each subscribed agent when the host supports freshness checks. A `current` verdict updates the agent from the subscription snapshot and skips catch-up. A `behind` verdict or a host without freshness checks follows the fetch path. The desktop requests whole turns when supported, with limits of 200 for the tail and 40 for older pages.
+The desktop bridge sends the last applied cursor for each subscribed agent when the host supports freshness checks. A `current` verdict updates the agent from the subscription snapshot and skips catch-up. A `behind` verdict or a host without freshness checks follows the fetch path. The desktop reads 40 rows for the tail and for each older page, and does not extend them to whole turns: one turn can hold thousands of rows. While the newest turn lacks its prompt, it keeps reading older pages in the background, up to 960 rows. Timelines are read on a connection of their own, so a provider probe on the control connection does not delay them.
 
 For rewind, the session actor resolves the prompt to its Claude UUID in the active provider segment and settles any running turn. Conversation rewind forks the transcript before the prompt and binds the next launch to the shortened history (a fresh session if nothing remains). File rewind uses Claude's `rewind_files` checkpoint control. In `both` mode Claude must acknowledge file restoration before the fork is persisted. The daemon saves the new handle, retires the SQLite timeline suffix and affected child timelines, then publishes the cut.
 

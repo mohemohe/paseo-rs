@@ -1,4 +1,4 @@
-//! Conversation navigation reads on the control socket.
+//! Conversation navigation reads.
 use super::*;
 use paseo_client::ClientError;
 
@@ -48,7 +48,11 @@ pub(super) async fn fetch_window(
     request: &OlderRequest,
 ) -> Result<TimelineHistory, String> {
     let mut page = client
-        .fetch_agent_timeline_window(&request.agent_id, request.cursor.clone(), OLDER_PAGE_LIMIT)
+        .fetch_agent_timeline_window(
+            &request.agent_id,
+            request.cursor.clone(),
+            TIMELINE_PAGE_LIMIT,
+        )
         .await
         .map_err(|error| client_error_parts(lang.get(), error).1)?;
     if page.agent_id != request.agent_id {

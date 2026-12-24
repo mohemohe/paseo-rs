@@ -2894,7 +2894,7 @@ impl DaemonClient {
             Some(AgentTimelineDirection::Before),
             Some(cursor),
             Some(limit),
-            true,
+            false,
             true,
         )
         .await
@@ -6016,7 +6016,7 @@ mod tests {
             assert_eq!(window["cursor"], json!(cursor));
             assert_eq!(window["direction"], "before");
             assert_eq!(window["limit"], 40);
-            assert_eq!(window.get("wholeTurns"), supported.then_some(&json!(true)));
+            assert_eq!(window.get("wholeTurns"), supported.then_some(&json!(false)));
         }
     }
 

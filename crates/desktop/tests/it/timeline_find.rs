@@ -198,7 +198,9 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
                             assert!(!window.has_older);
                         } else {
                             assert!(window.has_older);
-                            assert!((61..=82).contains(&window.end_cursor.seq));
+                            // Either hit, with half a page after it.
+                            let end = window.end_cursor.seq;
+                            assert!((61..=82).contains(&end) || (240..=261).contains(&end));
                         }
                     }
                     _ => {}
@@ -225,7 +227,6 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!loaded(&rt, 60));
-        assert!(loaded(&rt, 240));
         rt.click("composer");
         rt.key(KeyEvent {
             key: Key::Command('f'),

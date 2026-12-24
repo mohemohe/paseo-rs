@@ -141,9 +141,12 @@ const DIRECTORY_RETRY_MAX: Duration = Duration::from_secs(5);
 /// directory and the manager's events connection while routed).
 const AUXILIARY_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
 const AUXILIARY_RECONNECT_MAX: Duration = Duration::from_secs(5);
-/// Rows read for a selected agent's timeline (upstream CLI `logs` reads at most 200).
+/// Rows a catch-up reads at once.
 const TIMELINE_HISTORY_LIMIT: u64 = 200;
-const OLDER_PAGE_LIMIT: u64 = 40;
+/// Rows read for a selected agent's timeline, and for each page before them (upstream
+/// `TIMELINE_FETCH_PAGE_SIZE`). They are not extended to whole turns: one turn can be tens of
+/// thousands of rows.
+const TIMELINE_PAGE_LIMIT: u64 = 40;
 /// Forward pages a catch-up reads before it gives up on the shown rows: as many rows as the
 /// desktop keeps of a timeline (`TIMELINE_HISTORY_LIMIT` each, 1,000 in all).
 const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
@@ -5021,6 +5024,25 @@ fn agent_failure_event(
     }
 }
 
+/// Reads of agent timelines, run by [`timeline_loop`].
+enum TimelineCommand {
+    Archived(
+        String,
+        Option<AgentTimelineCursor>,
+        ProjectReply<Result<ArchivedTimelinePage, String>>,
+    ),
+    Older(OlderRequest),
+    Window(OlderRequest),
+    Agent {
+        agent_id: String,
+        /// The agent's [`ShownTimelines::generation`] when the fetch was requested.
+        generation: u64,
+        /// Where the shown rows end ([`ShownTimelines::resume_cursor`]); history is read forward
+        /// from it, or as the newest tail when it is `None`.
+        resume: Option<AgentTimelineCursor>,
+    },
+}
+
 pub(crate) enum ControlCommand {
     File(FileRequest),
     Schedule(String, ScheduleRequest),
@@ -5049,13 +5071,6 @@ pub(crate) enum ControlCommand {
         events: RpcEventSink,
         cancel: tokio::sync::oneshot::Receiver<()>,
     },
-    FetchArchivedTimeline(
-        String,
-        Option<AgentTimelineCursor>,
-        ProjectReply<Result<ArchivedTimelinePage, String>>,
-    ),
-    FetchOlder(OlderRequest),
-    FetchWindow(OlderRequest),
     SearchTimeline {
         agent_id: String,
         request_id: u64,
@@ -5065,14 +5080,6 @@ pub(crate) enum ControlCommand {
     ListTimelinePrompts {
         agent_id: String,
         request_id: u64,
-    },
-    FetchAgent {
-        agent_id: String,
-        /// The agent's [`ShownTimelines::generation`] when the fetch was requested.
-        generation: u64,
-        /// Where the shown rows end ([`ShownTimelines::resume_cursor`]); history is read forward
-        /// from it, or as the newest tail when it is `None`.
-        resume: Option<AgentTimelineCursor>,
     },
     FetchProviders {
         generation: u64,
@@ -5989,6 +5996,7 @@ struct ConnectedSession {
     usage_reports: bool,
     events_client: DaemonClient,
     control_client: DaemonClient,
+    timeline_client: DaemonClient,
     /// The composer's long requests (uploads, sends, agent creation, control changes) run on
     /// connections of their own, so an interrupt or a permission answer on the control
     /// connection never waits behind them (upstream's app sends them concurrently on one
@@ -7028,38 +7036,48 @@ async fn establish_session(
             host = Some(requested.to_owned());
         }
     }
-    let (events_connection, control_connection, composer_connection) = match &host {
-        Some(host) => tokio::join!(
-            DaemonClient::connect_routed(
-                &endpoint,
-                &options.home,
-                options.connect_timeout,
-                &identity,
-                host,
+    let (events_connection, control_connection, timeline_connection, composer_connection) =
+        match &host {
+            Some(host) => tokio::join!(
+                DaemonClient::connect_routed(
+                    &endpoint,
+                    &options.home,
+                    options.connect_timeout,
+                    &identity,
+                    host,
+                ),
+                DaemonClient::connect_routed(
+                    &endpoint,
+                    &options.home,
+                    options.connect_timeout,
+                    &identity,
+                    host,
+                ),
+                DaemonClient::connect_routed(
+                    &endpoint,
+                    &options.home,
+                    options.connect_timeout,
+                    &identity,
+                    host,
+                ),
+                DaemonClient::connect_routed(
+                    &endpoint,
+                    &options.home,
+                    options.connect_timeout,
+                    &identity,
+                    host,
+                ),
             ),
-            DaemonClient::connect_routed(
-                &endpoint,
-                &options.home,
-                options.connect_timeout,
-                &identity,
-                host,
+            None => tokio::join!(
+                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
+                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
             ),
-            DaemonClient::connect_routed(
-                &endpoint,
-                &options.home,
-                options.connect_timeout,
-                &identity,
-                host,
-            ),
-        ),
-        None => tokio::join!(
-            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-            DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-        ),
-    };
+        };
     let mut events_client = events_connection.map_err(ConnectFailure::client)?;
     let mut control_client = control_connection.map_err(ConnectFailure::client)?;
+    let timeline_client = timeline_connection.map_err(ConnectFailure::client)?;
     let mut composer_client = composer_connection.map_err(ConnectFailure::client)?;
     tokio::try_join!(
         subscribe_command_activity(&mut control_client),
@@ -7098,6 +7116,7 @@ async fn establish_session(
         usage_reports: options.usage_reports,
         events_client,
         control_client,
+        timeline_client,
         composer_client,
         directory,
     }))
@@ -7822,6 +7841,7 @@ async fn run_connected(
         usage_reports,
         mut events_client,
         control_client,
+        timeline_client,
         composer_client,
         composer_connector,
         mut directory,
@@ -7832,6 +7852,7 @@ async fn run_connected(
     // Nothing of this connection was read yet: the shown rows still end where the last one did.
     directory.shown.begin_catch_up();
     let (control_commands, control_command_receiver) = tokio_mpsc::channel(16);
+    let (timeline_commands, timeline_command_receiver) = tokio_mpsc::channel(16);
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let local = !routed && local_workspace_endpoint(&composer_connector.endpoint);
@@ -7849,10 +7870,16 @@ async fn run_connected(
         control_events.clone(),
         prepared_sends.clone(),
     ));
+    let timeline_task = tokio::spawn(timeline_loop(
+        timeline_client,
+        lang.clone(),
+        home.clone(),
+        timeline_command_receiver,
+        control_events.clone(),
+    ));
     let control_task = tokio::spawn(control_loop(
         control_client,
         checkout_connector.clone(),
-        home.clone(),
         control_command_receiver,
         control_events,
     ));
@@ -8056,6 +8083,7 @@ async fn run_connected(
                 supervisor.shutdown(Duration::from_secs(1));
             }
             control_task.abort();
+            timeline_task.abort();
             composer_task.abort();
             directory.save_projects(&mut cache.projects);
             if let Some(labels) = sidebar.labels {
@@ -8318,7 +8346,7 @@ async fn run_connected(
                                 if let Some(agent_id) = refetch
                                     && !refetch_replaced_timeline(
                                         &mut directory,
-                                        &control_commands,
+                                        &timeline_commands,
                                         &mut live.requested,
                                         agent_id,
                                         events,
@@ -8482,7 +8510,7 @@ async fn run_connected(
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
                                 }
-                                live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                                live.request_visible_history(viewed, &timeline_commands, &mut directory, events, waker);
                                 if directory.ready()
                                     && let Some(supervisor) = &plugin_panels
                                 {
@@ -8543,7 +8571,7 @@ async fn run_connected(
                                 Err(error) => match event_stream_error(&directory, &mut live, error) {
                                     EventStreamError::Ignored => {}
                                     EventStreamError::SubscriptionFallback => {
-                                        live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                                        live.request_visible_history(viewed, &timeline_commands, &mut directory, events, waker);
                                     }
                                     EventStreamError::Rejected {
                                         event,
@@ -8679,7 +8707,7 @@ async fn run_connected(
                                 let older_request = Some(request.request_id);
                                 let event = match result {
                                     Ok(history) if history.reset || history.epoch.as_ref() != Some(&request.cursor.epoch) => {
-                                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
+                                        if !refetch_replaced_timeline(&mut directory, &timeline_commands, &mut live.requested, agent_id, events, waker) {
                                             break 'connected LoopExit::Shutdown;
                                         }
                                         continue 'connected;
@@ -8953,7 +8981,7 @@ async fn run_connected(
                                 }
                             }
                             Some(ControlEvent::RefetchTimeline(agent_id)) => {
-                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
+                                if !refetch_replaced_timeline(&mut directory, &timeline_commands, &mut live.requested, agent_id, events, waker) {
                                     break 'connected LoopExit::Shutdown;
                                 }
                             }
@@ -9239,7 +9267,7 @@ async fn run_connected(
                                     let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
                                     let error = if !request.still_current(&directory.shown) {
                                         "History changed; search again"
-                                    } else if control_commands.try_send(ControlCommand::FetchWindow(request)).is_err() {
+                                    } else if timeline_commands.try_send(TimelineCommand::Window(request)).is_err() {
                                         tr(lang.get(), "デーモンのコマンドキューがいっぱいです")
                                     } else {
                                         continue;
@@ -9271,7 +9299,7 @@ async fn run_connected(
                                     let request = OlderRequest { agent_id: agent_id.clone(), cursor, generation, request_id };
                                     if directory.shown.epochs.get(&agent_id) == Some(&request.cursor.epoch)
                                         && older_reads.get(&agent_id).is_none_or(|read| read.generation != generation)
-                                        && control_commands.try_send(ControlCommand::FetchOlder(request.clone())).is_ok()
+                                        && timeline_commands.try_send(TimelineCommand::Older(request.clone())).is_ok()
                                     {
                                         older_reads.insert(agent_id, request);
                                     } else {
@@ -9282,7 +9310,7 @@ async fn run_connected(
                                     if can_retry_timeline(viewed, &directory, &live, &agent_id) {
                                         live.requested.remove(&agent_id);
                                         live.confirmed.remove(&agent_id);
-                                        request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);
+                                        request_agent_fetch(&timeline_commands, &mut directory, &agent_id, &mut live, events, waker);
                                     } else {
                                         emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
                                     }
@@ -9303,7 +9331,7 @@ async fn run_connected(
                                     {
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
-                                    live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
+                                    live.request_visible_history(viewed, &timeline_commands, &mut directory, events, waker);
                                 }
                                 Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
                                     queue_composer_command(
@@ -9779,8 +9807,8 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::FetchArchivedTimeline { agent_id, before, reply }) => {
-                                    if let Err(error) = control_commands.try_send(ControlCommand::FetchArchivedTimeline(agent_id, before, reply))
-                                        && let ControlCommand::FetchArchivedTimeline(_, _, reply) = error.into_inner() {
+                                    if let Err(error) = timeline_commands.try_send(TimelineCommand::Archived(agent_id, before, reply))
+                                        && let TimelineCommand::Archived(_, _, reply) = error.into_inner() {
                                         reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
                                         waker();
                                     }
@@ -10500,6 +10528,7 @@ async fn run_connected(
         task.abort();
     }
     control_task.abort();
+    timeline_task.abort();
     composer_task.abort();
     *shown_timelines = std::mem::take(&mut directory.shown);
     exit
@@ -10765,7 +10794,7 @@ fn schedule_initial_plugin_list_retry(
 /// for it and read its history again. Returns false when the UI is gone.
 fn refetch_replaced_timeline(
     directory: &mut DirectoryState,
-    control_commands: &tokio_mpsc::Sender<ControlCommand>,
+    timeline_commands: &tokio_mpsc::Sender<TimelineCommand>,
     requested: &mut HashMap<String, u64>,
     agent_id: String,
     events: &Sender<BridgeEvent>,
@@ -10790,8 +10819,8 @@ fn refetch_replaced_timeline(
         // Not listed (e.g. archived): read again only once the directory lists it.
         return true;
     }
-    if control_commands
-        .try_send(ControlCommand::FetchAgent {
+    if timeline_commands
+        .try_send(TimelineCommand::Agent {
             agent_id: agent_id.clone(),
             generation,
             resume: None,
@@ -10831,7 +10860,7 @@ impl LiveSubscriptions {
     fn request_visible_history(
         &mut self,
         viewed: &ViewedAgents,
-        control_commands: &tokio_mpsc::Sender<ControlCommand>,
+        timeline_commands: &tokio_mpsc::Sender<TimelineCommand>,
         directory: &mut DirectoryState,
         events: &Sender<BridgeEvent>,
         waker: &BridgeWaker,
@@ -10839,7 +10868,7 @@ impl LiveSubscriptions {
         if !directory.ready() {
             return;
         }
-        // Give the focused pane the first slot on the control connection.
+        // Give the focused pane the first slot on the timeline connection.
         for id in viewed.focused.iter().chain(
             viewed
                 .visible
@@ -10847,14 +10876,14 @@ impl LiveSubscriptions {
                 .filter(|id| Some(*id) != viewed.focused.as_ref()),
         ) {
             if self.timeline_ready_for(id) {
-                request_agent_fetch(control_commands, directory, id, self, events, waker);
+                request_agent_fetch(timeline_commands, directory, id, self, events, waker);
             }
         }
     }
 }
 
 fn request_agent_fetch(
-    control_commands: &tokio_mpsc::Sender<ControlCommand>,
+    timeline_commands: &tokio_mpsc::Sender<TimelineCommand>,
     directory: &mut DirectoryState,
     agent_id: &str,
     live: &mut LiveSubscriptions,
@@ -10900,8 +10929,8 @@ fn request_agent_fetch(
         );
         return;
     }
-    if control_commands
-        .try_send(ControlCommand::FetchAgent {
+    if timeline_commands
+        .try_send(TimelineCommand::Agent {
             generation,
             resume: resume.clone(),
             agent_id: agent_id.to_owned(),
@@ -11664,10 +11693,81 @@ fn fail_plugin_rpc_control(request: PluginRpcControlRequest, message: String) {
     completion.complete(result);
 }
 
+/// Reads timelines on a connection of their own. The control connection answers one command at a
+/// time, and a provider probe or a plugin install takes seconds.
+async fn timeline_loop(
+    mut client: DaemonClient,
+    lang: LangHandle,
+    home: PathBuf,
+    mut commands: tokio_mpsc::Receiver<TimelineCommand>,
+    events: tokio_mpsc::Sender<ControlEvent>,
+) {
+    loop {
+        let command = tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                command
+            }
+            // It subscribes to nothing: reading only answers pings and notices a lost connection.
+            activity = next_command_activity(&lang, std::slice::from_mut(&mut client), None) => {
+                if activity.is_err() {
+                    let _ = events.send(ControlEvent::ControlClosed).await;
+                    return;
+                }
+                continue;
+            }
+        };
+        let produced: Vec<ControlEvent> = match command {
+            TimelineCommand::Window(request) => {
+                let result = navigation::fetch_window(&lang, &mut client, &request).await;
+                vec![ControlEvent::Window(request, result)]
+            }
+            TimelineCommand::Archived(agent_id, before, reply) => {
+                let result = match before {
+                    Some(cursor) => {
+                        fetch_older_history(&mut client, &home, &agent_id, cursor).await
+                    }
+                    None => fetch_timeline_history(&mut client, &home, &agent_id, None).await,
+                };
+                vec![ControlEvent::ArchivedTimeline(agent_id, reply, result)]
+            }
+            TimelineCommand::Older(request) => {
+                let result = fetch_older_history(
+                    &mut client,
+                    &home,
+                    &request.agent_id,
+                    request.cursor.clone(),
+                )
+                .await;
+                vec![ControlEvent::Older(request, result)]
+            }
+            TimelineCommand::Agent {
+                agent_id,
+                generation,
+                resume,
+            } => fetch_agent_control_event(&mut client, &home, agent_id, generation, resume)
+                .await
+                .map(|event| match event {
+                    ControlEvent::Failed { agent_id, .. } => ControlEvent::FetchFailed {
+                        agent_id,
+                        generation,
+                    },
+                    other => other,
+                })
+                .into_iter()
+                .collect(),
+        };
+        for event in produced {
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
-    home: PathBuf,
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
@@ -11755,10 +11855,6 @@ async fn control_loop(
                 }
                 Vec::new()
             }
-            ControlCommand::FetchWindow(request) => {
-                let result = navigation::fetch_window(lang, &mut client, &request).await;
-                vec![ControlEvent::Window(request, result)]
-            }
             ControlCommand::SearchTimeline {
                 agent_id,
                 request_id,
@@ -11787,40 +11883,6 @@ async fn control_loop(
                     },
                 ))]
             }
-            ControlCommand::FetchArchivedTimeline(agent_id, before, reply) => {
-                let result = match before {
-                    Some(cursor) => {
-                        fetch_older_history(&mut client, &home, &agent_id, cursor).await
-                    }
-                    None => fetch_timeline_history(&mut client, &home, &agent_id, None).await,
-                };
-                vec![ControlEvent::ArchivedTimeline(agent_id, reply, result)]
-            }
-            ControlCommand::FetchOlder(request) => {
-                let result = fetch_older_history(
-                    &mut client,
-                    &home,
-                    &request.agent_id,
-                    request.cursor.clone(),
-                )
-                .await;
-                vec![ControlEvent::Older(request, result)]
-            }
-            ControlCommand::FetchAgent {
-                agent_id,
-                generation,
-                resume,
-            } => fetch_agent_control_event(&mut client, &home, agent_id, generation, resume)
-                .await
-                .map(|event| match event {
-                    ControlEvent::Failed { agent_id, .. } => ControlEvent::FetchFailed {
-                        agent_id,
-                        generation,
-                    },
-                    other => other,
-                })
-                .into_iter()
-                .collect(),
             ControlCommand::ImportSession {
                 generation,
                 options,
@@ -13593,15 +13655,7 @@ async fn fetch_timeline_history(
         return match fetch_timeline_page(client, agent_id, AgentTimelineDirection::Tail, None).await
         {
             Ok(Some(page)) => Ok(timeline_page_history(page, TimelineHistory::default())),
-            Ok(None) => {
-                fetch_agent_history(
-                    home.to_path_buf(),
-                    agent_id.to_owned(),
-                    None,
-                    client.supports_whole_turn_timeline(),
-                )
-                .await
-            }
+            Ok(None) => fetch_agent_history(home.to_path_buf(), agent_id.to_owned(), None).await,
             Err(error) => Err(error),
         };
     };
@@ -13629,14 +13683,9 @@ async fn fetch_timeline_history(
         {
             Some(page) => page,
             None => {
-                return fetch_agent_history(
-                    home.to_path_buf(),
-                    agent_id.to_owned(),
-                    None,
-                    client.supports_whole_turn_timeline(),
-                )
-                .await
-                .map(replaced);
+                return fetch_agent_history(home.to_path_buf(), agent_id.to_owned(), None)
+                    .await
+                    .map(replaced);
             }
         };
         if page.reset || page.epoch != cursor.epoch {
@@ -13672,34 +13721,16 @@ async fn fetch_timeline_history(
             page,
             TimelineHistory::default(),
         ))),
-        None => fetch_agent_history(
-            home.to_path_buf(),
-            agent_id.to_owned(),
-            None,
-            client.supports_whole_turn_timeline(),
-        )
-        .await
-        .map(replaced),
+        None => fetch_agent_history(home.to_path_buf(), agent_id.to_owned(), None)
+            .await
+            .map(replaced),
     }
 }
 
-fn timeline_page_options(direction: AgentTimelineDirection, supported: bool) -> (u64, bool) {
-    let limit = if direction == AgentTimelineDirection::Before {
-        OLDER_PAGE_LIMIT
-    } else {
-        TIMELINE_HISTORY_LIMIT
-    };
-    // A stale After cursor is served as a tail with the same wholeTurns flag.
-    (limit, supported)
-}
-
-#[test]
-fn catch_up_requests_whole_turns_for_reset_tails_on_capable_hosts() {
-    for supported in [false, true] {
-        assert_eq!(
-            timeline_page_options(AgentTimelineDirection::After, supported),
-            (TIMELINE_HISTORY_LIMIT, supported)
-        );
+fn timeline_page_limit(direction: AgentTimelineDirection) -> u64 {
+    match direction {
+        AgentTimelineDirection::After => TIMELINE_HISTORY_LIMIT,
+        AgentTimelineDirection::Tail | AgentTimelineDirection::Before => TIMELINE_PAGE_LIMIT,
     }
 }
 
@@ -13711,10 +13742,9 @@ async fn fetch_timeline_page(
     direction: AgentTimelineDirection,
     cursor: Option<AgentTimelineCursor>,
 ) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
-    let (limit, whole_turns) =
-        timeline_page_options(direction, client.supports_whole_turn_timeline());
+    let limit = timeline_page_limit(direction);
     let result = client
-        .fetch_agent_timeline(agent_id, Some(direction), cursor, Some(limit), whole_turns)
+        .fetch_agent_timeline(agent_id, Some(direction), cursor, Some(limit), false)
         .await;
     timeline_page_result(agent_id, result)
 }
@@ -14051,15 +14081,7 @@ async fn fetch_older_history(
     .await?
     {
         Some(page) => Ok(timeline_page_history(page, TimelineHistory::default())),
-        None => {
-            fetch_agent_history(
-                home.to_path_buf(),
-                agent_id.to_owned(),
-                cursor,
-                client.supports_whole_turn_timeline(),
-            )
-            .await
-        }
+        None => fetch_agent_history(home.to_path_buf(), agent_id.to_owned(), cursor).await,
     }
 }
 
@@ -14067,13 +14089,8 @@ async fn fetch_agent_history(
     home: PathBuf,
     agent_id: String,
     before: Option<AgentTimelineCursor>,
-    whole_turns: bool,
 ) -> Result<TimelineHistory, String> {
-    match tokio::task::spawn_blocking(move || {
-        read_agent_history(home, agent_id, before, whole_turns)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || read_agent_history(home, agent_id, before)).await {
         Ok(result) => result,
         Err(error) => Err(format!("timeline history task failed: {error}")),
     }
@@ -14083,7 +14100,6 @@ fn read_agent_history(
     home: PathBuf,
     agent_id: String,
     before: Option<AgentTimelineCursor>,
-    whole_turns: bool,
 ) -> Result<TimelineHistory, String> {
     let database = open_paseo_database(&home, &[TIMELINE_SCHEMA])
         .map_err(|error| format!("failed to open {}: {error}", home.display()))?;
@@ -14105,17 +14121,13 @@ fn read_agent_history(
                 } else {
                     TimelineFetchDirection::Tail
                 }),
-                limit: Some(if before.is_some() {
-                    OLDER_PAGE_LIMIT
-                } else {
-                    TIMELINE_HISTORY_LIMIT
-                } as i64),
+                limit: Some(TIMELINE_PAGE_LIMIT as i64),
                 cursor: before.map(|cursor| paseo_core::TimelineCursor {
                     epoch: cursor.epoch,
                     seq: cursor.seq as i64,
                     retirement_count: None,
                 }),
-                whole_turns,
+                whole_turns: false,
             },
         )
         .map_err(|error| format!("failed to fetch timeline for agent {agent_id}: {error}"))?;
@@ -15209,6 +15221,11 @@ fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
         provider: provider_label(&snapshot.provider),
         status: agent_status(snapshot),
         turn_open: snapshot.active_turn.as_value().is_some(),
+        turn_started_ms: snapshot
+            .active_turn
+            .as_value()
+            .and_then(|turn| turn.started_at.as_option())
+            .and_then(|at| crate::sidebar_model::iso_millis(at)),
         timeline: Vec::new(),
         pending_permissions: snapshot
             .pending_permissions

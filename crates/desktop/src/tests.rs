@@ -795,10 +795,83 @@ fn timeline_underfill_waits_for_layout_and_failed_older_page_retries_the_same_cu
     assert_eq!(state.timeline_pages[id].status(), TimelineLoad::Idle);
     pos.max[1] = 600.0;
     assert!(TimelineViewport::measured(pos).unwrap().near_top);
-    pos.offset[1] = 96.0;
+    pos.offset[1] = 500.0;
     assert!(TimelineViewport::measured(pos).unwrap().near_top);
-    pos.offset[1] = 97.0;
+    pos.offset[1] = 501.0;
     assert!(!TimelineViewport::measured(pos).unwrap().near_top);
+}
+
+#[test]
+fn a_turn_shown_from_its_middle_is_read_back_to_its_prompt_without_scrolling() {
+    use crate::state::TimelineViewport;
+    let mut state = live_agent_state();
+    let id = "agent-claude";
+    let (commands, sent) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let turn = |seqs: std::ops::RangeInclusive<u64>| {
+        let mut rows = daemon_rows("a", seqs);
+        for row in &mut rows {
+            row.turn_id = Some("t1".into());
+        }
+        rows
+    };
+    let cursor = |seq| {
+        Some(paseo_protocol::AgentTimelineCursor {
+            epoch: "a".into(),
+            seq,
+        })
+    };
+    // At the bottom of a long page: nothing asks for older rows but the turn.
+    let mut bottom = rune::ScrollPos::default();
+    bottom.viewport[1] = 500.0;
+    bottom.max[1] = 5_000.0;
+    bottom.offset[1] = 5_000.0;
+    let viewport = state.timeline_pages[id].viewport.clone();
+    let page = state.timeline_pages.get_mut(id).unwrap();
+    page.finish(None, cursor(41), true);
+    state.merge_live_agent_history(id, turn(41..=80), false);
+    viewport.set(TimelineViewport::measured(bottom));
+    assert!(state.poll_timeline_viewport());
+    let request = state.timeline_pages[id].older_request;
+    assert!(matches!(
+        sent.try_recv(),
+        Ok(BridgeCommand::FetchOlderTimeline { cursor, .. }) if cursor.seq == 41
+    ));
+    let page = state.timeline_pages.get_mut(id).unwrap();
+    // The prompt is loaded now. The page also holds the end of the turn before it, which waits
+    // for the reader.
+    assert!(page.finish(request, cursor(2), true));
+    let mut older = turn(11..=40);
+    older[0].kind = TimelineKind::User;
+    let mut before = turn(2..=10);
+    for row in &mut before {
+        row.turn_id = Some("t0".into());
+    }
+    before.append(&mut older);
+    state.merge_live_agent_history(id, before, true);
+    viewport.set(TimelineViewport::measured(bottom));
+    assert!(!state.poll_timeline_viewport());
+    assert!(sent.try_recv().is_err());
+}
+
+#[test]
+fn an_open_work_group_stays_open_when_an_older_page_adds_calls_to_it() {
+    let mut state = live_agent_state();
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseTurns;
+    let id = "agent-claude";
+    let calls = |seqs: std::ops::RangeInclusive<u64>| {
+        let mut rows = daemon_rows("a", seqs);
+        for row in &mut rows {
+            row.kind = TimelineKind::Tool;
+            row.turn_id = Some("t1".into());
+        }
+        rows
+    };
+    state.merge_live_agent_history(id, calls(11..=20), false);
+    let group = |seq| format!("work-agent-claude-a-{seq}");
+    state.timeline_expanded.insert(group(11));
+    state.merge_live_agent_history(id, calls(1..=10), true);
+    assert!(state.timeline_expanded.contains(&group(1)));
 }
 
 #[test]

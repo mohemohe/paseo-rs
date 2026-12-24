@@ -558,7 +558,12 @@ fn timeline_entries(
                 )),
         );
     }
-    let running = slots.pop_if(|slot| matches!(slot, Slot::Running { .. }));
+    let mut running = slots.pop_if(|slot| matches!(slot, Slot::Running { .. }));
+    if child.is_none()
+        && let Some(Slot::Running { started_ms, .. }) = &mut running
+    {
+        *started_ms = started_ms.or(agent.turn_started_ms);
+    }
     let page = state
         .timeline_pages
         .get(&agent.id)

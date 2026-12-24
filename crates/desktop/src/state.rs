@@ -141,6 +141,8 @@ pub struct AgentSession {
     /// counts only these as running; a lifecycle `running` without an open turn is idle there
     /// (upstream `workspaceAgentStatus`).
     pub turn_open: bool,
+    /// When the turn in progress began (Unix milliseconds): its prompt may not be loaded yet.
+    pub turn_started_ms: Option<i64>,
     /// When the agent last changed (`attentionTimestamp ?? updatedAt`, ISO-8601).
     pub activity_at: String,
     /// A background agent, which does not drive its workspace's sidebar status.
@@ -2014,7 +2016,8 @@ impl TimelineViewport {
         let remaining = pos.max[1] - pos.offset[1];
         (pos.viewport[1] > 0.0).then_some(Self {
             away: remaining > 1.0,
-            near_top: pos.max[1] <= 0.5 || (pos.offset[1] <= 96.0 && remaining > 1.0),
+            // A screen ahead, so the page before is there when the reader arrives.
+            near_top: pos.max[1] <= 0.5 || (pos.offset[1] <= pos.viewport[1] && remaining > 1.0),
         })
     }
 }
@@ -2184,6 +2187,9 @@ fn apply_remote_page_capabilities(
     }
 }
 
+/// Rows a turn is read back to its prompt within, without being scrolled to.
+const TURN_FILL_ROWS: usize = 960;
+
 #[derive(Default)]
 pub(crate) struct TimelinePage {
     pub(crate) active_segment_start_seq: Option<u64>,
@@ -2209,13 +2215,14 @@ pub(crate) struct TimelinePage {
 }
 
 impl TimelinePage {
-    fn poll_viewport(&mut self) -> (bool, bool) {
+    /// `partial` is whether the newest turn still lacks its prompt.
+    fn poll_viewport(&mut self, partial: bool) -> (bool, bool) {
         let Some(view) = self.viewport.get() else {
             return (false, false);
         };
         let moved = self.away != view.away;
         self.away = view.away;
-        let load = view.near_top
+        let load = (view.near_top || partial)
             && self.jump.is_none()
             && self.status() == TimelineLoad::Idle
             && self.oldest().is_some()
@@ -5532,11 +5539,12 @@ impl State {
             && matches!(layout.root, SplitNode::Group { .. })
         {
             for (pane, focused) in layout.panes() {
-                if !focused
-                    && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected
-                    && let Some(page) = self.timeline_pages.get_mut(id)
-                {
-                    let (moved, near_top) = page.poll_viewport();
+                if !focused && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected {
+                    let partial = self.completes_turn(id);
+                    let Some(page) = self.timeline_pages.get_mut(id) else {
+                        continue;
+                    };
+                    let (moved, near_top) = page.poll_viewport(partial);
                     changed |= moved;
                     if connected && near_top {
                         older.push(id.clone());
@@ -5550,15 +5558,24 @@ impl State {
         if self.active_tab != ActiveTab::Agent || self.compose.pending_selection.is_some() {
             return changed;
         }
+        let partial = self.completes_turn(&self.selected_agent);
         let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
             return changed;
         };
-        let (moved, near_top) = page.poll_viewport();
+        let (moved, near_top) = page.poll_viewport(partial);
         changed |= moved;
         if connected && near_top {
             changed |= self.load_older_timeline();
         }
         changed
+    }
+
+    /// Whether to go on reading the newest turn: its prompt tells how long it worked and what to
+    /// fold. The newest page is shown first and may hold only the turn's end.
+    fn completes_turn(&self, agent_id: &str) -> bool {
+        self.agent_by_id(agent_id).is_some_and(|agent| {
+            agent.timeline.len() < TURN_FILL_ROWS && timeline::lacks_newest_prompt(&agent.timeline)
+        })
     }
 
     pub(crate) fn load_older_timeline(&mut self) -> bool {
@@ -5713,6 +5730,12 @@ impl State {
             .get(agent_id)
             .map(|p| p.retention)
             .unwrap_or_default();
+        // A group of work is named by its first call, which an older page can add to.
+        let opened = prepend
+            .then(|| self.agent_by_id(agent_id)?.timeline.first())
+            .flatten()
+            .map(|row| row.id.clone())
+            .filter(|id| self.timeline_expanded.contains(&format!("work-{id}")));
         let Some(rows) = self.agent_timeline_mut(agent_id) else {
             return false;
         };
@@ -5721,7 +5744,25 @@ impl State {
         page.retention = retention;
         page.trimmed(trimmed);
         self.apply_pending_metrics(agent_id);
+        if let Some(group) = opened.and_then(|id| self.work_group_of(agent_id, &id)) {
+            self.timeline_expanded.insert(group);
+        }
         self.selected_agent == agent_id
+    }
+
+    fn work_group_of(&self, agent_id: &str, row: &str) -> Option<String> {
+        let agent = self.agent_by_id(agent_id)?;
+        let at = agent.timeline.iter().position(|entry| entry.id == row)?;
+        timeline::present_slots(
+            &agent.timeline,
+            agent.turn_running(),
+            self.settings.auto_expand_reasoning,
+            self.settings.turn_display_mode,
+            &self.timeline_expanded,
+        )
+        .into_iter()
+        .find(|slot| matches!(slot, timeline::Slot::Work { run, .. } if run.contains(&at)))
+        .map(|slot| slot.key(&agent.timeline))
     }
 
     /// Drops the live timeline rows of an agent whose timeline the daemon
@@ -6607,6 +6648,13 @@ impl State {
         } else if let Some(editor) = self.parked_composers.get_mut(key) {
             editor.replace_text(text);
         }
+    }
+
+    fn agent_by_id(&self, agent_id: &str) -> Option<&AgentSession> {
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.agents)
+            .find(|agent| agent.id == agent_id)
     }
 
     /// The agent with `agent_id` in any workspace.
