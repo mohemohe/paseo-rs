@@ -3206,8 +3206,9 @@ fn request_handler(
             })
             .await;
         }
-        // Only usageSources is advertised by this daemon.
-        SessionInboundMessage::ProviderUsageList { .. } => {}
+        SessionInboundMessage::ProviderUsageList { request_id } => {
+            handle_provider_usage_list(&services, &ctx, request_id).await;
+        }
         SessionInboundMessage::UsageListReports(payload) => {
             handle_usage_list_reports(&services, &ctx, *payload).await;
         }
@@ -3978,6 +3979,64 @@ async fn reply_label(
     }
 }
 
+/// Reads the usage of the host's logins and plugins, and ends `reports` after the last one.
+async fn list_usage_reports(
+    services: &DaemonServices,
+    report_ids: Option<&[String]>,
+    agent: Option<&str>,
+    force: bool,
+    reports: tokio::sync::mpsc::UnboundedSender<paseo_protocol::UsageReportEntry>,
+) -> Result<(), String> {
+    let (outcome, ()) = tokio::join!(
+        services
+            .usage
+            .list_reports(&services.agent, report_ids, agent, force, |report| {
+                let _ = reports.send(report);
+            }),
+        services
+            .plugin_usage
+            .list_reports(report_ids, agent, force, |report| {
+                let _ = reports.send(report);
+            }),
+    );
+    outcome
+}
+
+/// Upstream `UsageSession.handleLegacyList`: the reports as clients read them before usage
+/// sources.
+async fn handle_provider_usage_list(
+    services: &DaemonServices,
+    ctx: &SessionContext,
+    request_id: String,
+) {
+    let (sender, mut resolved) = tokio::sync::mpsc::unbounded_channel();
+    let error = match list_usage_reports(services, None, None, false, sender).await {
+        Ok(()) => {
+            let reports = std::iter::from_fn(|| resolved.try_recv().ok()).collect();
+            let usage = crate::services::plugin::legacy_provider_usage(request_id.clone(), reports);
+            match serde_json::from_value(usage) {
+                Ok(payload) => {
+                    ctx.send_session(SessionOutboundMessage::ProviderUsageListResponse {
+                        payload: Box::new(payload),
+                    })
+                    .await;
+                    return;
+                }
+                Err(error) => format!("Failed to list provider usage: {error}"),
+            }
+        }
+        Err(error) if error == crate::services::usage::USAGE_OFF_MESSAGE => error,
+        Err(error) => format!("Failed to list provider usage: {error}"),
+    };
+    ctx.send_rpc_error(
+        request_id,
+        Some("provider.usage.list.request".into()),
+        error,
+        Some("provider_usage_list_failed".into()),
+    )
+    .await;
+}
+
 /// Upstream `UsageSession.handleListReports`: one `usage.list_reports.update`
 /// per report, then the response (with the failure as `error`).
 async fn handle_usage_list_reports(
@@ -3986,26 +4045,13 @@ async fn handle_usage_list_reports(
     payload: UsageListReportsRequestPayload,
 ) {
     let (reports, mut resolved) = tokio::sync::mpsc::unbounded_channel();
-    let list = async {
-        let agent = payload.agent_id.as_deref();
-        let report_ids = payload.report_ids.as_deref();
-        let force = payload.force_refresh == Some(true);
-        // Dropped with this future, which ends the loop below.
-        let reports = reports;
-        let (outcome, ()) = tokio::join!(
-            services
-                .usage
-                .list_reports(&services.agent, report_ids, agent, force, |report| {
-                    let _ = reports.send(report);
-                }),
-            services
-                .plugin_usage
-                .list_reports(report_ids, agent, force, |report| {
-                    let _ = reports.send(report);
-                }),
-        );
-        outcome
-    };
+    let list = list_usage_reports(
+        services,
+        payload.report_ids.as_deref(),
+        payload.agent_id.as_deref(),
+        payload.force_refresh == Some(true),
+        reports,
+    );
     let send = async {
         while let Some(report) = resolved.recv().await {
             ctx.send_session(SessionOutboundMessage::UsageListReportsUpdate {

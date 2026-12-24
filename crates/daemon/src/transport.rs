@@ -1584,6 +1584,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("agentHistorySearch".to_owned(), Value::Bool(true)),
                 ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
                 ("agentMessageProvenance".to_owned(), Value::Bool(true)),
+                ("agentMessageBatching".to_owned(), Value::Bool(true)),
+                ("providerUsageList".to_owned(), Value::Bool(true)),
                 ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
                 (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
                 (
@@ -2976,7 +2978,7 @@ mod tests {
         assert_eq!(features["agentActiveTurnBehaviors"], Value::Bool(true));
         assert_eq!(features["nonAgentMessageQueue"], Value::Bool(true));
         assert_eq!(features["agentMessageQueue"], Value::Bool(true));
-        assert!(!features.contains_key("agentMessageBatching"));
+        assert_eq!(features["agentMessageBatching"], Value::Bool(true));
 
         for (hello, expected) in [
             ("null", false),

@@ -2619,7 +2619,7 @@ async fn providers_list_usage(backend: &Backend, payload: Value) -> Result<Value
     Ok(legacy_provider_usage(request_id, reports))
 }
 
-fn legacy_provider_usage(request_id: String, reports: Vec<UsageReportEntry>) -> Value {
+pub(crate) fn legacy_provider_usage(request_id: String, reports: Vec<UsageReportEntry>) -> Value {
     let now_ms = crate::router::unix_time_ms();
     let fetched_at = reports
         .iter()

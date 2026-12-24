@@ -61,6 +61,7 @@ use managed_source::{
 };
 mod notifications;
 mod paseo;
+pub(crate) use paseo::legacy_provider_usage;
 mod policy;
 pub(crate) use policy::{MessagePolicyAgent, MessagePolicyRequest, PermissionDecision};
 mod runtime_controller;

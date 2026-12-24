@@ -81,6 +81,7 @@ impl PluginClientHost for SessionHost {
         let features = [
             "agentActiveTurnBehaviors",
             "agentBackgroundWork",
+            "agentMessageBatching",
             "agentMessageProvenance",
             "agentMessageQueue",
             "backgroundAgents",

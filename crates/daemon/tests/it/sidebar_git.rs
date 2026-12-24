@@ -1398,6 +1398,21 @@ async fn usage_reports_map_claude_windows_and_cache_for_fifteen_minutes() {
     let (cached, _) = list_usage(&mut client, "usage-2", false).await;
     assert_eq!(cached[0]["report"]["windows"][0]["usedPct"], 42.0);
     assert_eq!(claude.fetches.load(Ordering::SeqCst), 1);
+    // Older clients read the same report as a list of providers.
+    request(
+        &mut client,
+        json!({"type": "provider.usage.list.request", "requestId": "legacy"}),
+    )
+    .await;
+    let legacy = wait_for_response(&mut client, "provider.usage.list.response", "legacy").await;
+    assert_eq!(legacy["fetchedAt"], cached[0]["fetchedAt"]);
+    let [provider] = legacy["providers"].as_array().unwrap().as_slice() else {
+        panic!("one provider in {legacy}");
+    };
+    assert_eq!(provider["providerId"], cached[0]["sourceId"]);
+    assert_eq!(provider["status"], "available");
+    assert_eq!(provider["windows"], cached[0]["report"]["windows"]);
+    assert_eq!(claude.fetches.load(Ordering::SeqCst), 1);
     let (forced, _) = list_usage(&mut client, "usage-3", true).await;
     assert_eq!(forced[0]["report"]["windows"][0]["usedPct"], 50.0);
     assert_eq!(claude.fetches.load(Ordering::SeqCst), 2);
@@ -1517,6 +1532,14 @@ async fn usage_reports_answer_without_logins_and_honour_usage_off() {
     let (reports, response) = list_usage(&mut client, "off", false).await;
     assert!(reports.is_empty());
     assert_eq!(response["error"], "Usage is off on this host.");
+    request(
+        &mut client,
+        json!({"type": "provider.usage.list.request", "requestId": "legacy-off"}),
+    )
+    .await;
+    let refused = wait_for_response(&mut client, "rpc_error", "legacy-off").await;
+    assert_eq!(refused["error"], "Usage is off on this host.");
+    assert_eq!(refused["code"], "provider_usage_list_failed");
     assert_eq!(claude.fetches.load(Ordering::SeqCst), 0);
     shutdown(handle).await;
 }
