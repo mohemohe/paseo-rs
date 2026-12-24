@@ -375,6 +375,8 @@ pub(crate) struct PluginClientHostState {
     /// The file panels unmounted with their tab, until their cleanup asked.
     pub closed_file_tabs: BTreeSet<u64>,
     pub file_panel_exports: Option<JsObject>,
+    /// What takes the events of each mounted `HtmlFrame`, by the ID it gave itself.
+    pub html_frames: BTreeMap<String, JsFunction>,
     /// What each mounted pill or sidebar item last passed to `openPopover`, by its instance.
     pub item_popovers: BTreeMap<u64, JsFunction>,
     /// Effect cleanups of unmounted components, run by the worker outside any borrow.
@@ -450,6 +452,7 @@ impl PluginClientHostState {
             file_panels: BTreeMap::new(),
             closed_file_tabs: BTreeSet::new(),
             file_panel_exports: None,
+            html_frames: BTreeMap::new(),
             item_popovers: BTreeMap::new(),
             pending_cleanups: Vec::new(),
             pending_operations: BTreeMap::new(),
@@ -2323,9 +2326,8 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
         "WorkspaceRowBadge",
         "Loading",
         "DocumentFrame",
-        "HtmlFrame",
-        "AgentChat",
     ];
+    // `AgentChat` stays undefined, which tells a plugin to fall back to the agent's tab.
     for name in components {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
@@ -2334,6 +2336,8 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
         let control = controls.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), control)?;
     }
+    let html_frame = crate::html_frame::component(context)?;
+    module.set_export(&js_string!("HtmlFrame"), html_frame)?;
     let factory = context.eval(boa_engine::Source::from_bytes(
         r#"((createElement, copyNative, useState, useRef, reportFailure) => {
             // The pending state and error toast around a pill's press.
@@ -3001,7 +3005,7 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
         )?;
     }
     let helpers = context.eval(boa_engine::Source::from_bytes(
-        r#"((Fragment, useReducer, useRef, useEffect) => {
+        r#"((Fragment, useReducer, useRef, useEffect, useLayoutEffect) => {
             function memo(Component, compare) {
                 if (typeof Component !== "function")
                     throw new TypeError("memo expects a component function");
@@ -3032,7 +3036,18 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
                 }, [subscribe]);
                 return value;
             }
-            function useImperativeHandle() {}
+            function useImperativeHandle(ref, create, deps) {
+                useLayoutEffect(() => {
+                    const value = create();
+                    if (typeof ref === "function") {
+                        const cleanup = ref(value);
+                        return typeof cleanup === "function" ? cleanup : () => ref(null);
+                    }
+                    if (!ref) return undefined;
+                    ref.current = value;
+                    return () => { ref.current = null; };
+                }, deps && [...deps, ref]);
+            }
             function useDebugValue() {}
             function useTransition() {
                 return [false, (callback) => { if (typeof callback === "function") callback(); }];
@@ -3072,7 +3087,7 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
     let fragment = JsSymbol::new(Some(js_string!("Paseo JSX Fragment")))
         .ok_or_else(|| type_error("failed to create the JSX fragment symbol"))?;
     let mut arguments = vec![JsValue::from(fragment.clone())];
-    for name in ["useReducer", "useRef", "useEffect"] {
+    for name in ["useReducer", "useRef", "useEffect", "useLayoutEffect"] {
         arguments.push(react.get(JsString::from(name), context)?);
     }
     let helpers = helpers.as_callable().expect("react helpers factory").call(
@@ -8164,7 +8179,7 @@ pub(crate) fn use_effect(
     Ok(JsValue::undefined())
 }
 
-fn use_layout_effect(
+pub(crate) fn use_layout_effect(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,

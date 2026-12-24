@@ -366,8 +366,6 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         | "Image"
         | "FlatList"
         | "Animated.View"
-        | "HtmlFrame"
-        | "AgentChat"
         | "StatusBar"
         | "RefreshControl" => HostComponentKind::View,
         "Text" | "ActivityIndicator" | "Animated.Text" | "StreamedText" | "Loading" => {
@@ -375,6 +373,7 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         }
         "Shortcut" => HostComponentKind::Shortcut,
         "DocumentFrame" => HostComponentKind::DocumentFrame,
+        "HtmlFrame" => HostComponentKind::HtmlFrame,
         "Pressable" | "TouchableOpacity" | "TouchableHighlight" => HostComponentKind::Pressable,
         "TextInput" | "SettingsInput" => HostComponentKind::TextInput,
         "Switch" | "SettingsSwitch" => HostComponentKind::SettingsSwitch,

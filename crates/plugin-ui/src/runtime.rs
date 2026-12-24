@@ -118,6 +118,7 @@ pub(crate) enum WorkerCommand {
     UnmountPanel(u64),
     CloseFilePanel(u64),
     SettingsChanged(String),
+    HtmlFrame(String, crate::HtmlFrameEvent),
     Composers(Arc<crate::PluginComposers>),
     Entities(Arc<crate::PluginEntities>),
     SetLocale {
@@ -458,6 +459,15 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::SettingsChanged(settings_id.to_owned()))
     }
 
+    /// Tells the `HtmlFrame` that calls itself `frame` what became of its page.
+    pub fn html_frame_event(
+        &self,
+        frame: String,
+        event: crate::HtmlFrameEvent,
+    ) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::HtmlFrame(frame, event))
+    }
+
     /// Publishes what `useWorkspaces`, `useAgents` and `useProjects` read. Components that read
     /// it render again; their trees arrive as `PluginUiEvent::PanelRendered`.
     pub fn set_entities(&self, entities: Arc<crate::PluginEntities>) -> Result<(), PluginError> {
@@ -757,6 +767,7 @@ fn worker_main(
                 worker.state.0.borrow_mut().settings_changed(&id);
                 worker.render_dirty_instances(false);
             }
+            WorkerCommand::HtmlFrame(frame, event) => worker.html_frame_event(&frame, event),
             WorkerCommand::Entities(entities) => {
                 worker.state.0.borrow_mut().set_entities(entities);
                 worker.render_dirty_instances(false);
@@ -1675,6 +1686,17 @@ impl ClientWorker {
                     "component has no rendered tree",
                 ))
             })
+    }
+
+    fn html_frame_event(&mut self, frame: &str, event: crate::HtmlFrameEvent) {
+        const NAME: &str = "HtmlFrame event";
+        let called = crate::html_frame::dispatch(frame, event, &mut self.context)
+            .map_err(|error| js_error_as_plugin(NAME, &error, |m| PluginError::job(NAME, m)));
+        let result = called.and(pump_jobs(&mut self.context, &self.executor, NAME));
+        if let Err(error) = result {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, NAME, &error);
+        }
+        self.render_dirty_instances(false);
     }
 
     fn select_command_center_item(

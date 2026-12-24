@@ -1484,6 +1484,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.focus_sidebar_host(&server_id);
                 }
             }
+            BridgeEvent::PluginHtmlFramePost {
+                plugin_id,
+                frame,
+                text,
+            } => state.post_to_html_frame(&plugin_id, &frame, &text),
             BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
             BridgeEvent::OpenPluginScreen(route) => state.open_plugin_screen(route),
             BridgeEvent::PluginActionDeclined(run_id) => {

@@ -1114,6 +1114,12 @@ pub enum BridgeCommand {
         pill_key: String,
         path: Vec<String>,
     },
+    /// What became of the page of a plugin's `HtmlFrame`.
+    PluginHtmlFrame {
+        plugin_id: String,
+        frame: String,
+        event: paseo_plugin_ui::HtmlFrameEvent,
+    },
     /// The composer plugins draw pills above.
     PluginComposer(crate::plugin_composer::ComposerMount),
     /// The plugin panel's tab was closed in the Explorer.
@@ -1492,6 +1498,10 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("ClosePluginSidebarPopover")
                 .field(plugin_id)
                 .finish(),
+            Self::PluginHtmlFrame { plugin_id, .. } => formatter
+                .debug_struct("PluginHtmlFrame")
+                .field("plugin_id", plugin_id)
+                .finish_non_exhaustive(),
             Self::PluginComposer(mount) => formatter
                 .debug_tuple("PluginComposer")
                 .field(mount)
@@ -3336,6 +3346,12 @@ pub enum BridgeEvent {
         screen_id: String,
     },
     OpenPluginUrl(String),
+    /// A message, as JSON, for the page of a plugin's `HtmlFrame`.
+    PluginHtmlFramePost {
+        plugin_id: String,
+        frame: String,
+        text: String,
+    },
     /// Every handler of the action the user asked for passed it on, and it has no `run`.
     PluginActionDeclined(u64),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
@@ -6912,6 +6928,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::RunPluginAction { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
+            | Ok(BridgeCommand::PluginHtmlFrame { .. })
             | Ok(BridgeCommand::PluginComposer(_))
             | Ok(BridgeCommand::ClosePluginSidebarPopover(_))
             | Ok(BridgeCommand::PluginPanelTabClosed { .. })
@@ -9864,6 +9881,11 @@ async fn run_connected(
                                     if let Some(supervisor) = &plugin_panels {
                                         let command = PluginPanelCommand::CloseSidebarPopover { plugin_id };
                                         supervisor.send(command);
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginHtmlFrame { plugin_id, frame, event }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::HtmlFrame { plugin_id, frame, event });
                                     }
                                 }
                                 Ok(BridgeCommand::PluginComposer(mount)) => {

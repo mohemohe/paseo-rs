@@ -3,6 +3,7 @@ use super::{
     ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec, native_macos,
 };
 use objc2::rc::Retained;
+use std::cell::Cell;
 use wry::{
     NewWindowResponse, PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder,
     WebViewBuilderExtDarwin, WebViewExtMacOS,
@@ -107,6 +108,7 @@ impl BrowserWebviewFactory for WryWebviewFactory {
         let dialogs = native_macos::DialogProxy::install(&view.webview(), events.clone());
         Ok(Box::new(WryBrowserWebview {
             view,
+            clip: None,
             dialogs,
             events,
         }))
@@ -117,14 +119,23 @@ impl BrowserWebviewFactory for WryWebviewFactory {
         _: &str,
         document: &Document,
         rect: [f32; 4],
+        events: Option<WebviewEventSink>,
     ) -> Result<Box<dyn BrowserWebview>, String> {
-        let loaded = std::cell::Cell::new(false);
+        let loaded = Cell::new(false);
         let view = self
             .window
             .with_raw_handle(|handle| {
                 let mut builder = WebViewBuilder::new();
                 if !document.scripts {
                     builder = builder.with_javascript_disabled();
+                }
+                if let Some(events) = events {
+                    // Like a frame on the web, it has only the background it gives itself.
+                    builder = builder
+                        .with_background_color((0, 0, 0, 0))
+                        .with_ipc_handler(move |request| {
+                            events(WebviewEvent::Ipc(request.into_body()));
+                        });
                 }
                 builder
                     .with_bounds(bounds(rect))
@@ -142,14 +153,18 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                     .build_as_child(&handle)
             })?
             .map_err(|e| e.to_string())?;
+        let clip = native_macos::Clip::around(&view.webview())?;
         native_macos::load_document(&view.webview(), document, DOCUMENT_URL)?;
         let events: WebviewEventSink = std::sync::Arc::new(|_| {});
         let dialogs = native_macos::DialogProxy::install(&view.webview(), events.clone());
-        Ok(Box::new(WryBrowserWebview {
+        let view = WryBrowserWebview {
             view,
+            clip: Some((clip, Cell::new([0., 0., rect[2], rect[3]]))),
             dialogs,
             events,
-        }))
+        };
+        view.set_bounds(rect)?;
+        Ok(Box::new(view))
     }
 }
 
@@ -157,6 +172,8 @@ const DOCUMENT_URL: &str = "about:blank";
 
 struct WryBrowserWebview {
     view: WebView,
+    /// What shows of a document, and where all of it is from there.
+    clip: Option<(native_macos::Clip, Cell<[f32; 4]>)>,
     // WKWebView holds its delegate weakly. Drop the view first.
     dialogs: Retained<native_macos::DialogProxy>,
     events: WebviewEventSink,
@@ -179,11 +196,28 @@ impl BrowserWebview for WryBrowserWebview {
         self.view.evaluate_script(script).map_err(|e| e.to_string())
     }
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String> {
+        let mut rect = rect;
+        if let Some((clip, whole)) = &self.clip {
+            clip.set_bounds(rect);
+            // AppKit keeps the distance to the bottom.
+            rect = whole.get();
+        }
+        self.view
+            .set_bounds(bounds(rect))
+            .map_err(|e| e.to_string())
+    }
+    fn set_whole(&self, rect: [f32; 4]) -> Result<(), String> {
+        if let Some((_, whole)) = &self.clip {
+            whole.set(rect);
+        }
         self.view
             .set_bounds(bounds(rect))
             .map_err(|e| e.to_string())
     }
     fn set_visible(&self, visible: bool) -> Result<(), String> {
+        if let Some((clip, _)) = &self.clip {
+            clip.set_visible(visible);
+        }
         self.view.set_visible(visible).map_err(|e| e.to_string())
     }
     fn focus(&self) -> Result<(), String> {

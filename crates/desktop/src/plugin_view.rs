@@ -1654,6 +1654,9 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             style_string(props, "url").unwrap_or_default(),
             &palette.theme,
         ),
+        HostComponentKind::HtmlFrame => {
+            crate::document_frame::html_frame(context.state, tree, plugin_id, props, &palette.theme)
+        }
         HostComponentKind::ComposerPill => {
             let label = style_string(props, "label")
                 .or_else(|| style_string(props, "title"))
@@ -1760,6 +1763,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             | HostComponentKind::WorkspaceRowBadge => element.role("text"),
             HostComponentKind::View
             | HostComponentKind::DocumentFrame
+            | HostComponentKind::HtmlFrame
             | HostComponentKind::TextInput
             | HostComponentKind::Modal
             | HostComponentKind::SettingsSection

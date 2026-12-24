@@ -508,6 +508,8 @@ pub enum HostComponentKind {
     Shortcut,
     /// The local document its `url` prop has the bytes of.
     DocumentFrame,
+    /// The page of its `html`, which the frame named `frame` exchanges messages with.
+    HtmlFrame,
     ExternalLink,
     SettingsSection,
     SettingsCard,
@@ -521,6 +523,17 @@ pub enum HostComponentKind {
     /// `Toggle`, `Select`, `Combobox` or `Action`, as its `control` prop says.
     ComposerControl,
     WorkspaceRowBadge,
+}
+
+/// What became of the page of an `HtmlFrame`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HtmlFrameEvent {
+    /// The text the page posted.
+    Message(String),
+    /// The page posted more than a message may hold.
+    Oversize,
+    /// The view of the page is gone. The frame gets another one when it is on screen again.
+    Unloaded,
 }
 
 /// The event of a view with `PanResponder` handlers. It takes `{gesture, x, y, localX, localY}`.
@@ -684,6 +697,11 @@ pub enum PluginUiEvent {
     },
     PanelRendered {
         tree: NeutralUiTree,
+    },
+    /// A message, as JSON, for the page of an `HtmlFrame`.
+    HtmlFramePost {
+        frame: String,
+        text: String,
     },
     TabChanged {
         tab: PluginPanelTab,

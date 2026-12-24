@@ -17,6 +17,7 @@ use objc2_app_kit::{
     NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSEndFunctionKey, NSEvent, NSEventModifierFlags,
     NSEventType, NSGraphicsContext, NSHomeFunctionKey, NSImage, NSLeftArrowFunctionKey,
     NSPageDownFunctionKey, NSPageUpFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey,
+    NSView,
 };
 use objc2_foundation::{
     NSData, NSDictionary, NSError, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
@@ -36,6 +37,49 @@ fn decode_string(value: &NSString) -> String {
         .map(|i| value.characterAtIndex(i))
         .collect();
     String::from_utf16_lossy(&units)
+}
+
+/// A view that cuts off the one inside of it.
+pub(super) struct Clip(Retained<NSView>);
+
+impl Clip {
+    /// Puts itself where the view is, with the view inside.
+    pub(super) fn around(webview: &WKWebView) -> Result<Self, String> {
+        // SAFETY: Reading the hierarchy of a live view on the main thread.
+        let parent = unsafe { webview.superview() }.ok_or("The document has no window")?;
+        let view = NSView::initWithFrame(NSView::alloc(webview.mtm()), webview.frame());
+        view.setClipsToBounds(true);
+        view.setHidden(true);
+        parent.addSubview(&view);
+        view.addSubview(webview);
+        Ok(Self(view))
+    }
+
+    /// Window-local logical points from the top left.
+    pub(super) fn set_bounds(&self, [x, y, width, height]: [f32; 4]) {
+        // SAFETY: As above.
+        let Some(parent) = (unsafe { self.0.superview() }) else {
+            return;
+        };
+        let y = if parent.isFlipped() {
+            f64::from(y)
+        } else {
+            parent.frame().size.height - f64::from(y) - f64::from(height)
+        };
+        let size = NSSize::new(width.into(), height.into());
+        let frame = NSRect::new(NSPoint::new(x.into(), y), size);
+        self.0.setFrame(frame);
+    }
+
+    pub(super) fn set_visible(&self, visible: bool) {
+        self.0.setHidden(!visible);
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        self.0.removeFromSuperview();
+    }
 }
 
 pub(super) fn load_document(

@@ -188,6 +188,49 @@ fn a_popover_pill_mounts_its_content_and_closes_on_request() {
 }
 
 #[test]
+fn a_page_in_a_popover_loads_before_it_has_a_height_and_shows_over_the_app() {
+    let pill = contribution("countdown", ComposerPillBehavior::Popover);
+    let (mut rt, _rx) = runtime(snapshot(vec![pill]));
+    rt.update(|state, _| {
+        state.browser_webview_available = true;
+        state.browser_window_visible = true;
+    });
+    rt.click(POPOVER_PILL);
+    settle(&mut rt);
+    let mut frame = |height: u32| {
+        let page = NeutralNode::Element {
+            component: HostComponentKind::HtmlFrame,
+            key: None,
+            props: BTreeMap::from([("frame".into(), "f".into())]),
+            style: BTreeMap::from([("height".into(), height.into())]),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        };
+        rt.update(move |state, _| {
+            let surface = ComposerSurface::PillPopover {
+                key: "key-countdown".into(),
+                path: vec![],
+            };
+            let surfaces = &mut state.plugin_runtime_snapshots[0].composer.surfaces;
+            surfaces.insert(surface, Ok(tree(2, page)));
+        });
+        settle(&mut rt);
+        assert!(rt.state.browser_webviews_obscured());
+        crate::document_frame::frames(&rt).remove(0)
+    };
+    let empty = frame(0);
+    assert_eq!(empty.rect, None);
+    let [_, _, width, height] = empty.loads_hidden().unwrap();
+    assert!(width > 100. && height == 0., "{width} {height}");
+    assert_eq!(frame(120).rect.unwrap()[3], 120.);
+
+    rt.update(|state, _| state.browser_window_visible = false);
+    assert_eq!(crate::document_frame::frames(&rt)[0].rect, None);
+}
+
+#[test]
 fn a_menu_pill_runs_items_and_swaps_to_an_items_popover() {
     let item = |id: &str, disabled, behavior| ComposerPillMenuEntry::Item {
         id: id.into(),

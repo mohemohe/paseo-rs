@@ -2,7 +2,7 @@
 //! State can issue commands synchronously, even when Rune skips an unchanged frame.
 //! Only geometry and tab lifetime depend on the presented frame. Native callbacks
 //! enqueue AppHandle updates, so they never re-enter a borrowed controller.
-use crate::document_frame::{Content, Frame};
+use crate::document_frame::{Content, Frame, overflow};
 use crate::{
     State,
     browser_webview::{
@@ -11,6 +11,7 @@ use crate::{
     },
     view::pane_key,
 };
+use paseo_plugin_ui::HtmlFrameEvent;
 use rune::{App, AppHandle, Runtime};
 use std::{
     cell::RefCell,
@@ -69,6 +70,38 @@ impl Live {
     }
 }
 
+/// What a document frame shows.
+struct DocumentView {
+    content: Content,
+    scrolls: bool,
+    /// Where all of the document is, from what shows of it.
+    whole: [f32; 4],
+    /// None when no view of it could be made.
+    live: Option<Live>,
+}
+
+impl DocumentView {
+    fn show(&mut self, frame: &Frame) -> Result<(), String> {
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
+        live.display(frame.rect, None)?;
+        let moved = self.whole.iter().zip(frame.whole);
+        if frame.rect.is_some() && moved.into_iter().any(|(a, b)| (a - b).abs() > 0.5) {
+            live.view.set_whole(frame.whole)?;
+            self.whole = frame.whole;
+        }
+        if self.scrolls != frame.scrolls {
+            live.view.evaluate(&format!(
+                "document.documentElement.style.overflow=\"{}\";",
+                overflow(frame.scrolls)
+            ))?;
+            self.scrolls = frame.scrolls;
+        }
+        Ok(())
+    }
+}
+
 const HIDDEN_BOUNDS: [f32; 4] = [0., 0., 1280., 800.];
 const MAX_IPC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_IPC: usize = 256;
@@ -82,6 +115,15 @@ impl Drop for IpcSlot {
     }
 }
 
+fn ipc_slot(pending: &Arc<AtomicUsize>) -> Option<IpcSlot> {
+    pending
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < MAX_PENDING_IPC).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| IpcSlot(pending.clone()))
+}
+
 fn queue_event(
     pending: &Arc<AtomicUsize>,
     event: WebviewEvent,
@@ -91,15 +133,10 @@ fn queue_event(
         if body.len() > MAX_IPC_BYTES || !body.starts_with(r#"{"paseo"#) {
             return;
         }
-        if pending
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_PENDING_IPC).then_some(n + 1)
-            })
-            .is_err()
-        {
+        let Some(slot) = ipc_slot(pending) else {
             return;
-        }
-        Some(IpcSlot(pending.clone()))
+        };
+        Some(slot)
     } else {
         None
     };
@@ -123,8 +160,7 @@ pub(crate) struct BrowserTabs {
     pending_ipc: Arc<AtomicUsize>,
     /// Proxy routes by host server id. Each host keeps its own route and live views.
     proxies: BTreeMap<String, BrowserProxyRoute>,
-    /// The document frames with what they show; no view when it could not be made.
-    documents: BTreeMap<String, (Content, Option<Live>)>,
+    documents: BTreeMap<String, DocumentView>,
     /// The host each live or failed webview was created for.
     hosts: BTreeMap<String, String>,
 }
@@ -226,8 +262,9 @@ impl BrowserTabs {
         for (id, live) in &mut self.live {
             let _ = live.display(None, self.fixed_sizes.get(id).copied());
         }
-        for (_, live) in self.documents.values_mut() {
-            let _ = live.as_mut().map(|live| live.display(None, None));
+        for document in self.documents.values_mut() {
+            let live = document.live.as_mut();
+            let _ = live.map(|live| live.display(None, None));
         }
     }
 
@@ -238,20 +275,24 @@ impl BrowserTabs {
             frames.any(|frame| frame.id == *id && frame.content.is(content))
         };
         self.documents
-            .retain(|id, (content, _)| current(id, content));
+            .retain(|id, document| current(id, &document.content));
         let Some(factory) = &self.factory else {
             return Ok(());
         };
         let mut result = Ok(());
         for frame in frames {
-            if let Some(rect) = frame.rect
+            if let Some(rect) = frame.rect.or_else(|| frame.loads_hidden())
                 && !self.documents.contains_key(&frame.id)
             {
                 let view = frame
                     .content
-                    .document()
+                    .document(frame.scrolls)
                     .ok_or_else(|| "Invalid document URL".to_owned())
-                    .and_then(|document| factory.create_document(&frame.id, &document, rect));
+                    .and_then(|document| {
+                        let talks = frame.content.talks();
+                        let events = talks.then(|| self.document_sink(&frame.id));
+                        factory.create_document(&frame.id, &document, rect, events)
+                    });
                 let live = match view {
                     Ok(view) => Some(Live {
                         view,
@@ -264,14 +305,59 @@ impl BrowserTabs {
                         None
                     }
                 };
-                let document = (frame.content.clone(), live);
+                let document = DocumentView {
+                    content: frame.content.clone(),
+                    scrolls: frame.scrolls,
+                    whole: [0., 0., rect[2], rect[3]],
+                    live,
+                };
                 self.documents.insert(frame.id.clone(), document);
             }
-            if let Some((_, Some(live))) = self.documents.get_mut(&frame.id) {
-                result = result.and(live.display(frame.rect, None));
+            if let Some(document) = self.documents.get_mut(&frame.id) {
+                result = result.and(document.show(frame));
             }
         }
         result
+    }
+
+    /// Runs a script in the page of a document frame, if it has a view.
+    pub fn run_in_document(&self, id: &str, script: &str) {
+        let document = self.documents.get(id);
+        if let Some(live) = document.and_then(|document| document.live.as_ref())
+            && let Err(error) = live.view.evaluate(script)
+        {
+            eprintln!("paseo-desktop: cannot reach a document: {error}");
+        }
+    }
+
+    /// Takes the messages of the page of a document frame.
+    fn document_sink(&self, id: &str) -> WebviewEventSink {
+        let handle = self.handle.clone();
+        let pending = self.pending_ipc.clone();
+        let id = id.to_owned();
+        // As in `sinks`: a successor does not get what its predecessor queued.
+        let lifetime = Arc::new(());
+        Arc::new(move |event| {
+            let (Some(handle), WebviewEvent::Ipc(body)) = (&handle, event) else {
+                return;
+            };
+            let Some(slot) = ipc_slot(&pending) else {
+                return;
+            };
+            let event = if body.len() > MAX_IPC_BYTES {
+                HtmlFrameEvent::Oversize
+            } else {
+                HtmlFrameEvent::Message(body)
+            };
+            let id = id.clone();
+            let source = Arc::downgrade(&lifetime);
+            handle.update(move |state, _| {
+                if source.upgrade().is_some() {
+                    state.html_frame_event(&id, event);
+                }
+                drop(slot);
+            });
+        })
     }
 
     pub fn ensure(

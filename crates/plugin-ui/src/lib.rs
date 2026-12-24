@@ -21,6 +21,9 @@ mod file_panel;
 #[cfg(test)]
 mod file_panel_tests;
 mod host;
+mod html_frame;
+#[cfg(test)]
+mod html_frame_tests;
 mod loader;
 mod render;
 mod runtime;
@@ -41,8 +44,8 @@ pub use types::{
     ActionContribution, AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, CommandTarget, ComposerPillBehavior, ComposerPillContribution,
     ComposerPillMenuEntry, ComposerSurface, ConsoleStream, FilePanelInput, HostCallError,
-    HostCompletion, HostComponentKind, KeybindingContribution, NeutralNode, NeutralUiTree,
-    PAN_GESTURE_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginAgent,
+    HostCompletion, HostComponentKind, HtmlFrameEvent, KeybindingContribution, NeutralNode,
+    NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginAgent,
     PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost, PluginComposerCommand,
     PluginComposerPillItem, PluginComposerRequest, PluginComposers, PluginContributions,
     PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget, PluginIcon,

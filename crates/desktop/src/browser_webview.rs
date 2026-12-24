@@ -174,6 +174,10 @@ pub trait BrowserWebview {
     fn evaluate(&self, script: &str) -> Result<(), String>;
     /// Window-local logical points `[x, y, width, height]`, origin at the top-left of the window content.
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String>;
+    /// Where all of a document is, from its bounds, which cut it off.
+    fn set_whole(&self, _rect: [f32; 4]) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
     fn set_visible(&self, visible: bool) -> Result<(), String>;
     fn focus(&self) -> Result<(), String>;
     /// Start a viewport or full-document PNG capture at native resolution.
@@ -202,12 +206,13 @@ pub trait BrowserWebviewFactory {
         events: WebviewEventSink,
     ) -> Result<Box<dyn BrowserWebview>, String>;
     /// A view of one local document: without storage or navigation, and with scripts only when
-    /// the document is to run its own.
+    /// the document is to run its own. What its page posts goes to `events`.
     fn create_document(
         &self,
         id: &str,
         document: &Document,
         bounds: [f32; 4],
+        events: Option<WebviewEventSink>,
     ) -> Result<Box<dyn BrowserWebview>, String>;
     fn native_capabilities(&self) -> NativeCapabilities {
         NativeCapabilities::default()
@@ -230,6 +235,7 @@ pub mod fake {
         Reload,
         Evaluate(String),
         SetBounds([f32; 4]),
+        SetWhole([f32; 4]),
         SetVisible(bool),
         Focus,
         /// Records the requested CSS size for full documents, None for the viewport.
@@ -325,12 +331,16 @@ pub mod fake {
             id: &str,
             document: &Document,
             _: [f32; 4],
+            events: Option<WebviewEventSink>,
         ) -> Result<Box<dyn BrowserWebview>, String> {
             let mut state = self.0.borrow_mut();
             let call = FakeCall::CreateDocument(document.clone());
             state.calls.push((id.into(), call));
             if let Some(error) = state.failure.take() {
                 return Err(error);
+            }
+            if let Some(events) = events {
+                state.live.insert(id.into(), events);
             }
             Ok(Box::new(View {
                 id: id.into(),
@@ -400,6 +410,10 @@ pub mod fake {
         }
         fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String> {
             self.record(FakeCall::SetBounds(rect));
+            Ok(())
+        }
+        fn set_whole(&self, rect: [f32; 4]) -> Result<(), String> {
+            self.record(FakeCall::SetWhole(rect));
             Ok(())
         }
         fn set_visible(&self, visible: bool) -> Result<(), String> {

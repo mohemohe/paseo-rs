@@ -204,6 +204,12 @@ pub(crate) enum PluginPanelCommand {
         pill_key: String,
         path: Vec<String>,
     },
+    /// What became of the page of an `HtmlFrame`.
+    HtmlFrame {
+        plugin_id: String,
+        frame: String,
+        event: paseo_plugin_ui::HtmlFrameEvent,
+    },
     /// The visible composer, or the popover open over it, changed.
     ComposerChanged(ComposerMount),
     /// A panel's tab was closed in the Explorer, which hides the others without closing them.
@@ -937,6 +943,16 @@ impl SupervisorState {
                 pill_key,
                 path,
             } => self.press_composer_pill(&plugin_id, &pill_key, &path),
+            PluginPanelCommand::HtmlFrame {
+                plugin_id,
+                frame,
+                event,
+            } => {
+                let entry = self.entries.get(&plugin_id);
+                if let Some(runtime) = entry.and_then(|entry| entry.runtime.as_ref()) {
+                    let _ = runtime.html_frame_event(frame, event);
+                }
+            }
             PluginPanelCommand::ComposerChanged(mount) => {
                 if self.composer != mount {
                     let moved = (&self.composer.workspace_id, &self.composer.agent_id)
@@ -2211,6 +2227,15 @@ impl SupervisorState {
                                 screen_id,
                             },
                         );
+                    }
+                    PluginUiEvent::HtmlFramePost { frame, text } => {
+                        let plugin_id = plugin_id.clone();
+                        let event = BridgeEvent::PluginHtmlFramePost {
+                            plugin_id,
+                            frame,
+                            text,
+                        };
+                        let _ = emit(&self.events, &self.waker, event);
                     }
                     PluginUiEvent::OpenExternalUrlRequested { url } => {
                         let _ = emit(&self.events, &self.waker, BridgeEvent::OpenPluginUrl(url));

@@ -363,6 +363,155 @@ fn a_document_frame_keeps_its_view_while_its_tab_is_hidden() {
     }
 }
 
+#[test]
+fn an_html_frame_lives_as_long_as_its_component_and_talks_to_its_plugin() {
+    use crate::browser_webview::fake::{FakeCall, FakeWebviews};
+    use paseo_plugin_ui::{HostComponentKind, HtmlFrameEvent};
+    use serde_json::json;
+
+    let (mut rt, rx) = runtime();
+    open(&mut rt, "a.memo", FileKind::Text);
+    rt.update(|state, _| state.file_panel_mut("a.memo").unwrap().picker.set(false));
+    let mount = mounts(&rx).unwrap().remove(0);
+    let page = move |revision, token: &str, scroll: bool| {
+        let mut plugin = drawn(&mount, "");
+        let props = json!({
+            "frame": "f",
+            "token": token,
+            "html": "<p>Hi</p>",
+            "resourceSources": ["https://cdn.example.com", "x; script-src *", "\"><b>"],
+            "connectSources": ["https://api.example.com"],
+            "scroll": scroll,
+        });
+        let element = |component, props, style, children| NeutralNode::Element {
+            component,
+            key: None,
+            props: serde_json::from_value(props).unwrap(),
+            style: serde_json::from_value(style).unwrap(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children,
+        };
+        let frame = json!({"height": 5000});
+        let frame = element(HostComponentKind::HtmlFrame, props, frame, Vec::new());
+        let list = json!({"flex": 1});
+        let root = element(
+            HostComponentKind::View,
+            json!({"scrollEnabled": true}),
+            list,
+            vec![frame],
+        );
+        let tree = NeutralUiTree {
+            panel_id: "file:notes:tab".into(),
+            instance_id: 1,
+            revision,
+            root,
+            shortcuts: Default::default(),
+        };
+        let trees = &mut plugin.file_panels.trees;
+        trees.insert(mount.key(), Ok(Arc::new(tree)));
+        vec![plugin]
+    };
+    let shown = page(1, "one", true);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = shown);
+    settle(&mut rt);
+    assert!(shows(&rt, "HTML ファイルはこのデバイスでは表示できません"));
+
+    let fake = FakeWebviews::new();
+    let factory = fake.factory();
+    rt.update(move |state, _| {
+        state.browser_webview_available = true;
+        state.browser_window_visible = true;
+        state.browser_tabs.borrow_mut().set_factory(Some(factory));
+    });
+    let draw = |rt: &mut Runtime<State>| {
+        settle(rt);
+        let frames = crate::document_frame::frames(rt);
+        let mut tabs = rt.state.browser_tabs.borrow_mut();
+        tabs.reconcile_documents(&frames).unwrap();
+        let calls = fake.take_calls().into_iter();
+        calls.map(|(_, call)| call).collect::<Vec<_>>()
+    };
+    let calls = draw(&mut rt);
+    let [
+        FakeCall::CreateDocument(document),
+        FakeCall::SetVisible(true),
+        FakeCall::SetWhole([0., 0., _, 5000.]),
+    ] = calls.as_slice()
+    else {
+        panic!("{calls:?}");
+    };
+    let html = String::from_utf8(document.bytes.clone()).unwrap();
+    assert!(document.scripts);
+    let policy = "script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdn.example.com; ";
+    assert!(html.contains(policy), "{html}");
+    assert!(html.contains("; connect-src https://api.example.com; "));
+    assert!(!html.contains("script-src *") && !html.contains("<b>"));
+    assert!(html.contains("overflow:auto") && html.contains("var TOKEN = \"one\";"));
+    assert!(html.ends_with("</script><p>Hi</p>"));
+
+    let events = |rx: &Receiver<BridgeCommand>| {
+        let events = rx.try_iter().filter_map(|command| match command {
+            BridgeCommand::PluginHtmlFrame { frame, event, .. } => Some((frame, event)),
+            _ => None,
+        });
+        events.collect::<Vec<_>>()
+    };
+    let id = "html-frame:local-notes:f";
+    let message = HtmlFrameEvent::Message("{}".into());
+    rt.state.html_frame_event(id, message.clone());
+    assert_eq!(events(&rx), [("f".to_owned(), message)]);
+    rt.state.post_to_html_frame(PLUGIN, "f", "{\"a\":1}");
+    let calls = fake.take_calls();
+    let [(_, FakeCall::Evaluate(script))] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert!(script.ends_with("(\"{\\\"a\\\":1}\");"), "{script}");
+
+    // Its plugin draws again all the time, also while another tab hides it.
+    let next = page(2, "one", false);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = next);
+    let calls = draw(&mut rt);
+    assert!(
+        matches!(calls.as_slice(), [FakeCall::Evaluate(script)] if script.contains("\"hidden\"")),
+        "{calls:?}"
+    );
+    open(&mut rt, "b.txt", FileKind::Text);
+    let next = page(3, "one", false);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = next);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(false)]);
+    open(&mut rt, "a.memo", FileKind::Text);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(true)]);
+    assert_eq!(events(&rx), []);
+
+    // Another document replaces it, also a hidden one.
+    open(&mut rt, "b.txt", FileKind::Text);
+    let next = page(4, "two", false);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = next);
+    assert_eq!(draw(&mut rt), [FakeCall::Drop]);
+    assert_eq!(events(&rx), [("f".to_owned(), HtmlFrameEvent::Unloaded)]);
+    open(&mut rt, "a.memo", FileKind::Text);
+    let calls = draw(&mut rt);
+    assert!(
+        matches!(calls.as_slice(), [FakeCall::CreateDocument(_), ..]),
+        "{calls:?}"
+    );
+    let next = page(5, "three", false);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = next);
+    let calls = draw(&mut rt);
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [FakeCall::Drop, FakeCall::CreateDocument(_), ..]
+        ),
+        "{calls:?}"
+    );
+    rt.update(|state, _| state.plugin_runtime_snapshots = snapshot_only());
+    assert_eq!(draw(&mut rt), [FakeCall::Drop]);
+    assert_eq!(events(&rx), [("f".to_owned(), HtmlFrameEvent::Unloaded)]);
+}
+
 fn snapshot_only() -> Vec<PluginRuntimeSnapshot> {
     vec![snapshot(vec![panel("notes", &["memo"], &["Dockerfile"])])]
 }
