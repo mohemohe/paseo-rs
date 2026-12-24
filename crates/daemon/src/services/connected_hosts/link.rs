@@ -16,7 +16,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
-    net::TcpStream,
     process::{Child, ChildStdout, Command},
     sync::{mpsc, oneshot, watch},
     task::{JoinError, JoinHandle},
@@ -613,7 +612,7 @@ impl ConnectedHostsService {
                     .uri()
                     .port_u16()
                     .unwrap_or(if target.tls { 443 } else { 80 });
-                let tcp = TcpStream::connect(format!("{host}:{port}"))
+                let tcp = paseo_relay::reach(host, port, target.tls)
                     .await
                     .map_err(|_| offline())?;
                 let stream: Box<dyn Stream> = if target.tls {
@@ -635,7 +634,7 @@ impl ConnectedHostsService {
                             .map_err(tls_error)?,
                     )
                 } else {
-                    Box::new(tcp)
+                    tcp
                 };
                 (stream, None)
             };

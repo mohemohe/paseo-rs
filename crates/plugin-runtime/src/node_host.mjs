@@ -7,6 +7,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import childProcess from "node:child_process";
+import http from "node:http";
 import util from "node:util";
 import { pathToFileURL } from "node:url";
 
@@ -49,6 +50,38 @@ process.stdout.write = (chunk, encoding, callback) => {
   else if (typeof callback === "function") callback();
   return true;
 };
+
+/** The plugin's requests go through the proxies of the environment (upstream `server/network`). */
+function useEnvironmentProxy(env) {
+  const invalid = [];
+  const proxy = (name) => {
+    const value = env[name];
+    if (!value?.trim()) return undefined;
+    try {
+      const url = new URL(value.includes("://") ? value : `http://${value}`);
+      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("not HTTP");
+      decodeURIComponent(url.username);
+      decodeURIComponent(url.password);
+      return url.href;
+    } catch {
+      invalid.push(name);
+      return undefined;
+    }
+  };
+  const http_proxy = proxy("http_proxy") ?? proxy("HTTP_PROXY");
+  const https_proxy = proxy("https_proxy") ?? proxy("HTTPS_PROXY") ?? http_proxy;
+  if (invalid.length > 0) {
+    emitLog("stderr", `Ignoring invalid proxy settings of the environment: ${invalid.join(", ")}`);
+  }
+  const bypass = env.no_proxy ?? env.NO_PROXY ?? "";
+  if (!https_proxy || bypass.split(/[,\s]+/).includes("*")) return;
+  // Node.js has this since 24.14. Without it the plugin connects directly.
+  http.setGlobalProxyFromEnv?.({
+    ...(http_proxy && { http_proxy }),
+    https_proxy,
+    no_proxy: `${bypass},localhost,127.0.0.1,[::1],::1`,
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Minimal Zod-compatible schema runtime
@@ -2572,6 +2605,7 @@ async function handleInitialize(command) {
     typeof command.settings_directory === "string" ? command.settings_directory : null;
   settingsStore = settingsDirectory ? createSettingsStore(settingsDirectory) : null;
   paseoApi = createPaseo();
+  useEnvironmentProxy(process.env);
   const server = createServerContext();
   await loadAndEvaluate();
   const contribution = entryModule.namespace.default;

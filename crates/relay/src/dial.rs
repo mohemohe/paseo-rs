@@ -28,6 +28,27 @@ pub async fn dial(
     dial_through(&proxy::ENVIRONMENT, url, tls, config).await
 }
 
+/// Connects to a host for a `ws://` or, if `secure`, a `wss://` address, by a proxy of the
+/// environment if there is one for it. TLS is left to the caller.
+pub async fn reach(host: &str, port: u16, secure: bool) -> Result<Box<dyn Io>, String> {
+    reach_through(&proxy::ENVIRONMENT, host, port, secure).await
+}
+
+async fn reach_through(
+    proxies: &Proxies,
+    host: &str,
+    port: u16,
+    secure: bool,
+) -> Result<Box<dyn Io>, String> {
+    let address = format!("{host}:{port}");
+    match proxies.proxy_for(secure, host, port) {
+        Some(proxy) => open_through(proxy, &address)
+            .await
+            .map_err(|error| format!("{address} by proxy: {error}")),
+        None => Ok(Box::new(open(host, port).await?)),
+    }
+}
+
 async fn open(host: &str, port: u16) -> Result<TcpStream, String> {
     let address = format!("{host}:{port}");
     let tcp = TcpStream::connect(&address)
@@ -81,15 +102,9 @@ async fn dial_through(
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let connect = async {
         let address = format!("{host}:{port}");
-        let mut stream: Box<dyn Io> = match proxies.proxy_for(secure, &host, port) {
-            Some(proxy) => open_through(proxy, &address)
-                .await
-                .map_err(|error| format!("cannot reach relay at {address} by proxy: {error}"))?,
-            None => {
-                let tcp = open(&host, port).await;
-                Box::new(tcp.map_err(|error| format!("cannot connect to relay at {error}"))?)
-            }
-        };
+        let mut stream = reach_through(proxies, &host, port, secure)
+            .await
+            .map_err(|error| format!("cannot connect to relay at {error}"))?;
         if secure {
             stream = encrypt(&host, stream, tls).await?;
         }

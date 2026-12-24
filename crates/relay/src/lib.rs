@@ -15,7 +15,7 @@ mod proxy;
 mod settings;
 mod socket;
 
-pub use dial::{Io, WebSocket, dial};
+pub use dial::{Io, WebSocket, dial, reach};
 pub use keys::DaemonKeyPair;
 pub use offer::{DEFAULT_RELAY_ENDPOINT, Offer, Relay, daemon_url, relay_endpoint};
 pub use settings::{Overrides, Settings, saved_enabled, terminal_qr};

@@ -2761,6 +2761,10 @@ mod lifecycle;
 
 /// Start the files as a plugin in the Node host and return what `method` answers.
 fn run_in_node_host(files: &[(&str, &str)], method: &str) -> Value {
+    run_in_node_host_with(files, method, &[])
+}
+
+fn run_in_node_host_with(files: &[(&str, &str)], method: &str, env: &[(&str, &str)]) -> Value {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
         directory.path().join("paseo-plugin.json"),
@@ -2775,7 +2779,12 @@ fn run_in_node_host(files: &[(&str, &str)], method: &str) -> Value {
     let compiled = compile_directory(directory.path(), None).unwrap();
     let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
     assert!(bundle.requires_node);
-    let mut child = Command::new(plugin_host())
+    let mut command = Command::new(plugin_host());
+    for name in ["http_proxy", "https_proxy", "no_proxy"] {
+        command.env_remove(name).env_remove(name.to_uppercase());
+    }
+    let mut child = command
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2846,6 +2855,66 @@ fn node_host_runs_npm_packages_and_commonjs() {
         "describe",
     );
     assert_eq!(output, json!(["optional 0 1", "local", "function"]));
+}
+
+#[test]
+fn node_host_sends_requests_through_the_proxy_of_the_environment() {
+    let supported = Command::new("node")
+        .args(["-p", "typeof require('http').setGlobalProxyFromEnv"])
+        .output()
+        .unwrap();
+    if supported.stdout.trim_ascii() != b"function" {
+        eprintln!("skipped: this Node.js cannot use the proxies of the environment");
+        return;
+    }
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("me%40work:secret@{}", proxy.local_addr().unwrap());
+    let served = thread::spawn(move || {
+        let (mut stream, _) = proxy.accept().unwrap();
+        let mut request = String::new();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        while !request.ends_with("\r\n\r\n") {
+            assert!(lines.read_line(&mut request).unwrap() > 0);
+        }
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nby proxy\n";
+        stream.write_all(answer.as_bytes()).unwrap();
+        request
+    });
+    let output = run_in_node_host_with(
+        &[(
+            "index.server.ts",
+            r#"
+            import { createServer } from "node:http";
+            import { defineRpc } from "@getpaseo/plugin";
+            import { z } from "zod";
+            const rpc = defineRpc({ name: "ask", input: z.object({}), output: z.array(z.string()) });
+            export default function contribute(server) {
+              server.handle(rpc, async () => {
+                const own = createServer((_, response) => response.end("direct"));
+                await new Promise((resolve) => own.listen(0, "127.0.0.1", resolve));
+                const text = async (url) => (await fetch(url)).text();
+                const answers = [
+                  await text("http://paseo.invalid/a"),
+                  await text(`http://127.0.0.1:${own.address().port}/`),
+                ];
+                own.closeAllConnections();
+                own.close();
+                return answers;
+              });
+              return () => {};
+            }
+            "#,
+        )],
+        "ask",
+        &[("http_proxy", &address), ("no_proxy", "other.invalid")],
+    );
+    assert_eq!(output, json!(["by proxy\n", "direct"]));
+    let request = served.join().unwrap();
+    assert!(
+        request.starts_with("GET http://paseo.invalid/a "),
+        "{request}"
+    );
+    assert!(request.contains("Basic bWVAd29yazpzZWNyZXQ="), "{request}");
 }
 
 #[test]
