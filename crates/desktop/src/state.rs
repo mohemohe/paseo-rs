@@ -2663,6 +2663,8 @@ pub struct State {
     pub(crate) initial_project: Option<ProjectWindowTarget>,
     pub(crate) pending_agent_link: Option<crate::internal_link::AgentLink>,
     pub(crate) directory_loaded: bool,
+    /// Set until the host has listed its own workspaces.
+    pub(crate) saved_directory: Option<navigation::SavedDirectory>,
     pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
@@ -3146,6 +3148,7 @@ impl Default for State {
             initial_project: None,
             pending_agent_link: None,
             directory_loaded: false,
+            saved_directory: None,
             attention: Default::default(),
             tracks: Default::default(),
             forge_search: false,
@@ -3274,6 +3277,7 @@ impl State {
         self.agent_usage.clear();
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
+        self.flush_saved_timelines();
         for page in self.timeline_pages.values_mut() {
             page.history_ready = false;
             page.jump = None;
@@ -4482,12 +4486,13 @@ impl State {
         });
         self.workspaces = workspaces;
         self.directory_loaded = true;
+        let saved = self.saved_directory.take();
         if self.projects_loaded {
             self.sync_sidebar_order();
         }
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
-        let restoring = self.restore_layout();
+        let restoring = self.restore_layout(saved.map(|saved| saved.workspaces));
         self.ensure_file_tabs();
         if let Some(target) = &self.initial_project
             && let Some(id) = target
@@ -8563,7 +8568,15 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
     // The first manager handshake confirms the displayed host rather than switching away from
     // one; a new window's initial project target must survive until its directory arrives.
     let keep_initial_project = display_changed && previous_displayed.is_none() && !routed;
-    if display_changed {
+    // What was saved of this very host stays until its directory arrives.
+    let saved = previous_displayed.is_none()
+        && displayed_host(state).is_some_and(|host| {
+            state
+                .saved_directory
+                .as_ref()
+                .is_some_and(|saved| saved.server_id == host)
+        });
+    if display_changed && !saved {
         let initial_project = keep_initial_project
             .then(|| state.initial_project.take())
             .flatten();

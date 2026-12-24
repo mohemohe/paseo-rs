@@ -117,6 +117,7 @@ pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
 mod passwords;
 mod project_sync;
+mod saved_directory;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
 mod terminals;
@@ -3208,6 +3209,14 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Option<AgentTimelineListPromptsResponsePayload>,
     },
+    /// The lists an earlier run of the app saved, shown until the host sends its own.
+    SavedDirectory {
+        server_id: String,
+        /// Where the timelines of these agents are saved.
+        timelines: PathBuf,
+        workspaces: Vec<Workspace>,
+        projects: Vec<ProjectInfo>,
+    },
     /// The rows an earlier run of the app saved, shown until the host's are read.
     AgentTimelineSaved(Box<SavedTimeline>),
     AgentTimelineLoading {
@@ -3934,6 +3943,8 @@ struct DirectoryState {
     shown_projects: Option<Vec<ProjectInfo>>,
     /// Where the timelines last shown of this host are kept.
     saved_timelines: Option<PathBuf>,
+    /// Set while these lists are the ones to show at the next start.
+    saving: Option<saved_directory::Saving>,
 }
 
 impl DirectoryState {
@@ -4013,6 +4024,7 @@ impl DirectoryState {
             project_baseline_needed: false,
             shown_projects: None,
             saved_timelines: None,
+            saving: None,
         }
     }
 
@@ -5794,6 +5806,9 @@ async fn run_bridge(
         ..Default::default()
     };
     let prepared_sends = SharedPreparedSends::default();
+    if let Some(saved) = saved_directory::load(&options.home, &lang) {
+        emit(&events, &waker, saved);
+    }
 
     loop {
         if drain_disconnected_commands(
@@ -8051,6 +8066,8 @@ async fn run_connected(
         .and_then(|caps| caps.pull_request_writes.clone());
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
     directory.saved_timelines = Some(timeline_cache::directory(&home, &directory.server_id));
+    directory.saving = (!routed && cache.role == crate::live::WindowRole::Primary)
+        .then(|| saved_directory::Saving::new(&home));
     let _ = emit(
         events,
         waker,
@@ -8171,6 +8188,7 @@ async fn run_connected(
     let mut control_events_open = true;
     let mut file_events: Option<ProjectReply<FileBridgeEvent>> = None;
     let exit = 'connected: loop {
+        directory.save_due();
         if schedule_directory_requested && directory.agents_loaded {
             schedule_directory_requested = false;
             if directory.schedule_agent_tail.is_none()
@@ -10576,6 +10594,9 @@ async fn run_connected(
         cache
             .provider_icon_hashes
             .insert(directory.server_id.clone(), hash);
+    }
+    if let Some(write) = directory.save() {
+        write();
     }
     directory.save_projects(&mut cache.projects);
     if let Some(labels) = sidebar.labels {
@@ -14978,6 +14999,21 @@ fn publish_headers(directory: &mut DirectoryState, waker: &BridgeWaker) {
     }
 }
 
+fn listed_projects<'a>(
+    directory: &'a DirectoryState,
+    rows: impl IntoIterator<Item = &'a paseo_protocol::workspace::WorkspaceProjectDescriptor>,
+) -> Vec<ProjectInfo> {
+    project_infos(
+        &directory.server_id,
+        rows,
+        // Background-only projects are derived locally when their rows are shown.
+        directory
+            .workspaces
+            .values()
+            .filter(|w| w.background != Some(true)),
+    )
+}
+
 fn emit_projects(
     directory: &mut DirectoryState,
     events: &Sender<BridgeEvent>,
@@ -14987,18 +15023,11 @@ fn emit_projects(
         return true;
     }
     publish_headers(directory, waker);
-    let projects = project_infos(
-        &directory.server_id,
-        directory.projects.rows.values(),
-        // Background-only projects are derived locally when their rows are shown.
-        directory
-            .workspaces
-            .values()
-            .filter(|w| w.background != Some(true)),
-    );
+    let projects = listed_projects(directory, directory.projects.rows.values());
     if directory.shown_projects.as_ref() == Some(&projects) {
         return true;
     }
+    directory.changed();
     directory.shown_projects = Some(projects.clone());
     emit(events, waker, BridgeEvent::Projects { projects })
 }
@@ -15008,6 +15037,7 @@ fn emit_directory(
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
+    directory.changed();
     directory.prs.observe(&directory.workspaces);
     let workspaces = directory_snapshot(directory);
     // The UI drops the timeline of an agent that leaves the list (e.g. archived); forget what

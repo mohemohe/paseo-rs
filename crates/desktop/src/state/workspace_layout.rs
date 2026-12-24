@@ -345,12 +345,14 @@ impl State {
 
     // The bridge gates Directory on both lists being loaded. Do not consume
     // startup state on an empty placeholder or before connection.
-    pub(super) fn restore_layout(&mut self) -> bool {
+    // `shown` are the workspaces whose layout was restored for the saved directory, which this
+    // one replaces: what the user did to them since stays.
+    pub(super) fn restore_layout(&mut self, shown: Option<BTreeSet<String>>) -> bool {
         if self
             .layout
             .store
             .as_ref()
-            .is_none_or(|store| store.restored)
+            .is_none_or(|store| store.restored && shown.is_none())
             || self.workspaces.is_empty()
         {
             return false;
@@ -361,8 +363,10 @@ impl State {
             return false;
         };
         let server = &store.server;
+        let shown = shown.filter(|_| store.restored);
         store.restored = true;
         if !self.layout.explicit
+            && shown.is_none()
             && let Some(last) = &store.saved.last_workspace
             && last.server_key == *server
             && self.workspaces.iter().any(|w| {
@@ -372,6 +376,9 @@ impl State {
             self.selected_workspace = last.workspace_id.clone();
         }
         for ws in &self.workspaces {
+            if shown.as_ref().is_some_and(|shown| shown.contains(&ws.id)) {
+                continue;
+            }
             let Some(saved) = store.saved.workspaces.get(&format!("{server}:{}", ws.id)) else {
                 continue;
             };
@@ -505,7 +512,7 @@ impl State {
         }
         // A pending host that is already online still needs its features fetched.
         self.retry_pending_browser_proxies();
-        !self.layout.explicit
+        !self.layout.explicit && shown.is_none()
     }
 
     /// Adds a tab for the selected workspace's pull request the first time it is found, without
@@ -586,7 +593,7 @@ impl State {
         }
         // A host switch clears the displayed directory before the next host's arrives. Never
         // overwrite the previous host's saved layouts with that empty placeholder.
-        if !self.directory_loaded {
+        if !self.directory_loaded || self.saved_directory.is_some() {
             return;
         }
         self.layout.dirty = false;
@@ -1629,6 +1636,89 @@ mod tests {
             stale.visible_agent_ids().collect::<Vec<_>>(),
             ["agent-review"]
         );
+    }
+
+    #[test]
+    fn saved_workspaces_show_with_their_layout_until_the_host_lists_its_own() {
+        use crate::timeline_cache::{self, SavedTimeline};
+        use PaneDirection::Right;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let mut s = State::default();
+        let listed = s.workspaces.clone();
+        let (last, first) = (listed[1].id.clone(), listed[0].id.clone());
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local");
+        s.replace_live_workspaces(listed.clone());
+        for id in [&first, &last] {
+            select_workspace(&mut s, id);
+            s.split_pane(Right);
+            s.open_browser_tab(Some("https://example.org/".into()));
+        }
+        select_agent(&mut s, &first, "agent-claude");
+        s.flush_layout();
+        let before = fs::read(&path).unwrap();
+        let rows = s.agent_by_id("agent-claude").unwrap().timeline.clone();
+        let mut row = rows[0].clone();
+        row.position = Some(Box::new(crate::timeline::TimelinePosition {
+            epoch: "a".into(),
+            seq: 7,
+            seq_end: 7,
+            covers: Vec::new(),
+        }));
+        let start = paseo_protocol::AgentTimelineCursor {
+            epoch: "a".into(),
+            seq: 7,
+        };
+        let timelines = timeline_cache::directory(dir.path(), "srv");
+        let saved = SavedTimeline::new("agent-claude", &[row], &start, true);
+        timeline_cache::save(&timelines, &saved);
+
+        let mut s = State::default();
+        s.enter_live_mode();
+        s.set_layout_store_path(&path);
+        let bare = |own: &Workspace| {
+            let mut own = own.clone();
+            own.agents.iter_mut().for_each(|a| a.timeline.clear());
+            own
+        };
+        let cached = vec![bare(&listed[0])];
+        s.show_saved_directory("srv", timelines.clone(), cached, Vec::new());
+        assert_eq!(s.selected_agent, "agent-claude");
+        assert_eq!(s.workspace_tabs[&first].panes().count(), 2);
+        assert!(s.poll_saved_directory());
+        assert!(!s.poll_saved_directory(), "each file is read once");
+        assert_eq!(s.selected_agent().unwrap().timeline.len(), 1);
+        // The layout of a workspace that the saved list lacks is not lost.
+        s.split_pane(Right);
+        s.flush_layout();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        s.connect_layout("srv", "local");
+        let info = |id: &str| ServerInfoView {
+            server_id: id.into(),
+            ..Default::default()
+        };
+        crate::state::apply_server_info(&mut s, info("srv"), ServerInfoRole::Manager);
+        s.replace_live_workspaces(listed.iter().map(bare).collect());
+        assert!(s.saved_directory.is_none());
+        assert_eq!(s.agent_by_id("agent-claude").unwrap().timeline.len(), 1);
+        assert_eq!(s.workspace_tabs[&first].panes().count(), 3);
+        assert_eq!(s.workspace_tabs[&last].panes().count(), 2);
+        s.flush_layout();
+        assert_ne!(fs::read(&path).unwrap(), before);
+
+        // What the host listed is never replaced with what was saved.
+        let cached = vec![bare(&listed[0])];
+        s.show_saved_directory("srv", timelines.clone(), cached.clone(), Vec::new());
+        assert_eq!(s.workspaces.len(), listed.len());
+
+        // Another daemon answers at the same place.
+        let mut s = State::default();
+        s.enter_live_mode();
+        s.show_saved_directory("srv", timelines, cached, Vec::new());
+        crate::state::apply_server_info(&mut s, info("other"), ServerInfoRole::Manager);
+        assert!(s.workspaces.is_empty() && s.saved_directory.is_none());
     }
 
     #[test]

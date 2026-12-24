@@ -102,7 +102,7 @@ pub(crate) fn resolve(state: &mut State) {
         crate::sidebar_archive::toast(state, message);
         return;
     }
-    if !state.directory_loaded {
+    if !state.directory_loaded || state.saved_directory.is_some() {
         return;
     }
     if let Some(workspace) = state

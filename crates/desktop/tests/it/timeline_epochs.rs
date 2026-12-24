@@ -1354,11 +1354,27 @@ async fn saved_rows_are_shown_after_a_restart_while_the_newer_ones_are_read() {
         script.answered.clear();
     });
     harness.bridge = spawn_bridge(harness._bridge_home.path(), Duration::from_secs(2));
-    harness.wait_for("the agent in the directory", |event| {
-        matches!(event, BridgeEvent::Directory { workspaces } if workspaces
-            .iter()
-            .any(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id)))
-    });
+    let lists_agent = |workspaces: &[paseo_desktop::state::Workspace]| {
+        let mut agents = workspaces.iter().flat_map(|own| &own.agents);
+        agents.any(|agent| agent.id == agent_id)
+    };
+    let first = harness.bridge.events.recv_timeout(TEST_TIMEOUT).unwrap();
+    let BridgeEvent::SavedDirectory {
+        timelines,
+        workspaces,
+        projects,
+        ..
+    } = first
+    else {
+        panic!("the saved lists come before the connection, not {first:?}")
+    };
+    assert_eq!(timelines, folder);
+    assert!(lists_agent(&workspaces));
+    assert_eq!(projects.len(), 1);
+    harness.wait_for(
+        "the agent in the directory",
+        |event| matches!(event, BridgeEvent::Directory { workspaces } if lists_agent(workspaces)),
+    );
     harness.command(select);
     let drawn = harness.wait_for("the saved rows", |event| {
         assert!(history_ids(event, &agent_id).is_none());

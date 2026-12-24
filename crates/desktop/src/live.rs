@@ -1204,6 +1204,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.finish_prompts(&agent_id, request_id, result);
             }
+            BridgeEvent::SavedDirectory {
+                server_id,
+                timelines,
+                workspaces,
+                projects,
+            } => state.show_saved_directory(&server_id, timelines, workspaces, projects),
             BridgeEvent::AgentTimelineSaved(saved) => {
                 let server_id = crate::state::displayed_host(state).map(str::to_owned);
                 composer::load_message_thumbnails(state, server_id.as_deref(), &saved.entries);
@@ -1724,6 +1730,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= sidebar_actions::poll_history(state, tx);
     // Rune's stick_bottom follows only while pinned. Sending and the down button
     // explicitly re-arm it; incoming history or live chunks never force a jump.
+    changed |= state.poll_saved_directory();
     changed |= state.poll_navigation(tx);
     state.poll_saved_timelines(tx);
     changed |= state.poll_timeline_viewport();
@@ -1880,6 +1887,7 @@ pub(crate) fn disconnect_bridge(state: &mut State, _tx: &mut Tx) {
 pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx) {
     state.flush_composer();
     state.flush_layout();
+    state.flush_saved_timelines();
     disconnect_bridge(state, tx);
     let bridge = state.bridge_done.take();
     let update = crate::updates::flow::unfinished(state);

@@ -1,20 +1,34 @@
 //! Detached history windows are retained alongside the contiguous subscription tail.
 //! Only a page reaching the tail's left edge can move its backward paging cursor.
 
-use super::{ActiveTab, ConnectionStatus, Page, State, TimelineKind, TimelineLoad, TimelinePage};
+use super::{
+    ActiveTab, ConnectionStatus, Page, ProjectInfo, State, TimelineKind, TimelineLoad,
+    TimelinePage, Workspace,
+};
 use crate::bridge::{BridgeCommand, TimelineWindow};
 use crate::i18n::tr;
 use crate::timeline::Slot;
-use crate::timeline_cache::SavedTimeline;
+use crate::timeline_cache::{self, SavedTimeline};
 use crate::{composer, timeline};
 use paseo_protocol::{
     AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload, AgentTimelinePrompt,
 };
 use rune::Tx;
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
 
 /// How long after a change a timeline is saved.
 const SAVE_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 const SAVE_RUNNING: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The workspaces of an earlier run of the app are the ones that show.
+pub(crate) struct SavedDirectory {
+    pub(super) server_id: String,
+    timelines: PathBuf,
+    pub(super) workspaces: BTreeSet<String>,
+    /// The agents whose saved rows were looked for.
+    read: HashSet<String>,
+}
 
 #[derive(Debug)]
 pub(super) struct Window {
@@ -240,17 +254,10 @@ impl State {
             }
             page.unsaved = false;
             page.save_at = None;
-            let page = &self.timeline_pages[&id];
             if let Some(commands) = &self.bridge_commands
                 && let Some(server_id) = crate::state::displayed_host(self)
-                && let Some(start) = &page.start_cursor
-                && let Some(agent) = self.agent_by_id(&id)
+                && let Some(timeline) = self.saved_timeline(&id)
             {
-                let older = page.has_older || !page.retained.is_empty();
-                let timeline = SavedTimeline {
-                    active_segment_start_seq: page.active_segment_start_seq,
-                    ..SavedTimeline::new(&id, &agent.timeline, start, older)
-                };
                 let _ = commands.send(BridgeCommand::SaveTimeline {
                     server_id: server_id.to_owned(),
                     timeline: Box::new(timeline),
@@ -260,6 +267,100 @@ impl State {
         if let Some(at) = wake {
             tx.wake_after(at - now);
         }
+    }
+
+    fn saved_timeline(&self, id: &str) -> Option<SavedTimeline> {
+        let page = self.timeline_pages.get(id)?;
+        let start = page.start_cursor.as_ref()?;
+        let agent = self.agent_by_id(id)?;
+        let older = page.has_older || !page.retained.is_empty();
+        Some(SavedTimeline {
+            active_segment_start_seq: page.active_segment_start_seq,
+            ..SavedTimeline::new(id, &agent.timeline, start, older)
+        })
+    }
+
+    /// Saves what [`Self::poll_saved_timelines`] still waits with, before the app quits or the
+    /// rows may miss some of the host's.
+    pub(crate) fn flush_saved_timelines(&mut self) {
+        let home = &self.support.home;
+        let live = self.live_mode && !home.as_os_str().is_empty();
+        let Some(server_id) = crate::state::displayed_host(self).filter(|_| live) else {
+            return;
+        };
+        let folder = timeline_cache::directory(home, server_id);
+        let ready = |page: &TimelinePage| {
+            page.unsaved && page.history_ready && page.load == TimelineLoad::Idle
+        };
+        for (id, page) in &self.timeline_pages {
+            if ready(page)
+                && let Some(timeline) = self.saved_timeline(id)
+            {
+                timeline_cache::save(&folder, &timeline);
+            }
+        }
+        for page in self.timeline_pages.values_mut().filter(|page| ready(page)) {
+            page.unsaved = false;
+            page.save_at = None;
+        }
+    }
+
+    /// Shows the workspaces an earlier run of the app saved, until the host lists its own.
+    pub(crate) fn show_saved_directory(
+        &mut self,
+        server_id: &str,
+        timelines: PathBuf,
+        workspaces: Vec<Workspace>,
+        projects: Vec<ProjectInfo>,
+    ) {
+        // The window of a workspace that is not saved waits for the host.
+        let missing = self.initial_project.as_ref().is_some_and(|target| {
+            !workspaces.iter().any(|own| {
+                crate::sidebar_model::project_key(own) == target.project_id
+                    && target.workspace_id.as_ref().is_none_or(|id| *id == own.id)
+            })
+        });
+        if self.directory_loaded || self.active_host.is_some() || missing {
+            return;
+        }
+        self.connect_drafts(server_id, "");
+        self.connect_layout(server_id, "");
+        self.projects = projects;
+        self.projects_loaded = true;
+        let listed = workspaces.iter().map(|own| own.id.clone()).collect();
+        let selected = self.replace_live_workspaces(workspaces);
+        self.saved_directory = Some(SavedDirectory {
+            server_id: server_id.to_owned(),
+            timelines,
+            workspaces: listed,
+            read: HashSet::new(),
+        });
+        if selected {
+            self.notify_selected_agent();
+        }
+        crate::sidebar_rows::reconcile(self);
+    }
+
+    /// Reads the saved rows of the agents in view while only the saved workspaces show.
+    pub(crate) fn poll_saved_directory(&mut self) -> bool {
+        if self.saved_directory.is_none() {
+            return false;
+        }
+        let mut ids: Vec<String> = self.visible_agent_ids().map(str::to_owned).collect();
+        ids.push(self.selected_agent.clone());
+        let mut changed = false;
+        for id in ids {
+            let Some(shown) = &mut self.saved_directory else {
+                break;
+            };
+            if shown.read.insert(id.clone())
+                && let Some(saved) = timeline_cache::load(&shown.timelines, &id)
+            {
+                self.show_saved_timeline(saved);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(crate) fn next_navigation_request(&mut self) -> u64 {
@@ -304,12 +405,16 @@ impl State {
     }
 
     pub(crate) fn timeline_epoch(&self) -> Option<&str> {
+        self.timeline_epoch_of(&self.selected_agent)
+    }
+
+    fn timeline_epoch_of(&self, agent_id: &str) -> Option<&str> {
         self.timeline_pages
-            .get(&self.selected_agent)
+            .get(agent_id)
             .and_then(|page| page.start_cursor.as_ref())
             .map(|cursor| cursor.epoch.as_str())
             .or_else(|| {
-                self.selected_agent()?
+                self.agent_by_id(agent_id)?
                     .timeline
                     .iter()
                     .rev()
@@ -330,26 +435,44 @@ impl State {
     }
 
     pub(crate) fn poll_navigation(&mut self, tx: &mut Tx) -> bool {
+        self.request_prompts();
         if !self.timeline_active() {
             self.cancel_inactive_navigation();
             return false;
         }
-        if matches!(self.connection, ConnectionStatus::Connected { .. })
-            && self
-                .timeline_pages
-                .get(&self.selected_agent)
-                .is_some_and(|page| {
-                    page.prompt_request.is_none() && page.load == TimelineLoad::Idle
-                })
-            && self.timeline_epoch().is_some()
-            // Also what the turns at the edges of the loaded rows began with.
-            && (self.settings.chat_outline_enabled
-                || self
-                    .selected_agent()
-                    .is_some_and(|agent| timeline::lacks_prompt(&agent.timeline)))
-        {
+        self.poll_find(tx)
+    }
+
+    /// Whether a pane shows the timeline of the agent.
+    fn shows_timeline(&self, agent_id: &str) -> bool {
+        self.page == Page::Workspace
+            && (self.selected_agent == agent_id && self.timeline_active()
+                || self.visible_agent_ids().any(|id| id == agent_id))
+    }
+
+    /// Asks the host for the prompts of the agents in view that need them.
+    fn request_prompts(&mut self) {
+        if !matches!(self.connection, ConnectionStatus::Connected { .. }) {
+            return;
+        }
+        let wanted: Vec<String> = self
+            .timeline_pages
+            .iter()
+            .filter(|(id, page)| {
+                page.prompt_request.is_none()
+                    && page.load == TimelineLoad::Idle
+                    && self.shows_timeline(id)
+                    && self.timeline_epoch_of(id).is_some()
+                    // Also what the turns at the edges of the loaded rows began with.
+                    && (self.settings.chat_outline_enabled && self.selected_agent == **id
+                        || self
+                            .agent_by_id(id)
+                            .is_some_and(|agent| timeline::lacks_prompt(&agent.timeline)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for agent_id in wanted {
             let request_id = self.next_navigation_request();
-            let agent_id = self.selected_agent.clone();
             if self.bridge_commands.as_ref().is_some_and(|commands| {
                 commands
                     .send(BridgeCommand::ListTimelinePrompts {
@@ -364,7 +487,6 @@ impl State {
                     .prompt_request = Some(request_id);
             }
         }
-        self.poll_find(tx)
     }
 
     pub(crate) fn finish_prompts(
@@ -373,7 +495,7 @@ impl State {
         request: u64,
         result: Option<AgentTimelineListPromptsResponsePayload>,
     ) {
-        if self.selected_agent != agent_id {
+        if !self.shows_timeline(agent_id) {
             if let Some(page) = self.timeline_pages.get_mut(agent_id)
                 && page.prompt_request == Some(request)
             {
@@ -382,7 +504,7 @@ impl State {
             return;
         }
         let Some(index) = result else { return };
-        if self.timeline_epoch() != Some(index.epoch.as_str()) {
+        if self.timeline_epoch_of(agent_id) != Some(index.epoch.as_str()) {
             return;
         }
         let Some(page) = self.timeline_pages.get_mut(agent_id) else {
