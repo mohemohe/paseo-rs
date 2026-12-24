@@ -310,14 +310,17 @@ pub(crate) struct Admission {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Refusal {
+    /// The HTTP status: whether signing in would help.
+    pub(crate) status: u16,
     pub(crate) reason: String,
     pub(crate) message: Option<String>,
-    pub(crate) action: Option<Value>,
+    pub(crate) action: Option<Box<Value>>,
 }
 
 impl Refusal {
     fn new(reason: &str, message: impl Into<String>) -> Self {
         Self {
+            status: 401,
             reason: reason.to_owned(),
             message: Some(message.into()),
             action: None,
@@ -337,9 +340,10 @@ impl Refusal {
             return Err("the refusal is too long".to_owned());
         }
         Ok(Self {
+            status: if default == AUTH_REQUIRED { 401 } else { 403 },
             reason: reason.unwrap_or_else(|| default.to_owned()),
             message,
-            action: action.and_then(Action::safe),
+            action: action.and_then(Action::safe).map(Box::new),
         })
     }
 }
@@ -402,10 +406,22 @@ impl Admission {
     }
 }
 
-async fn transport(network: &Network, endpoint: Option<SocketAddr>) -> &'static str {
-    match endpoint {
-        Some(endpoint) if network.is_tailscale(endpoint).await => "tailscale",
-        _ => "direct",
+/// What a client reaches the daemon with.
+pub(crate) enum Via<'a> {
+    /// A session, and the address it came in on.
+    Session(&'a Network, Option<SocketAddr>),
+    Http,
+}
+
+impl Via<'_> {
+    async fn transport(&self) -> &'static str {
+        match self {
+            Self::Session(network, Some(endpoint)) if network.is_tailscale(*endpoint).await => {
+                "tailscale"
+            }
+            Self::Session(..) => "direct",
+            Self::Http => "http",
+        }
     }
 }
 
@@ -414,8 +430,7 @@ impl PluginService {
     /// `connection` lacks only the transport.
     pub(crate) async fn authenticate(
         &self,
-        network: &Network,
-        endpoint: Option<SocketAddr>,
+        via: Via<'_>,
         mut connection: Value,
     ) -> Result<Option<(Identity, Limits)>, Refusal> {
         let call = WorktreeCall::Authenticate;
@@ -427,7 +442,7 @@ impl PluginService {
             .ready()
             .await
             .map_err(|error| Refusal::new(AUTH_REQUIRED, error))?;
-        connection["transport"] = json!(transport(network, endpoint).await);
+        connection["transport"] = json!(via.transport().await);
         for (id, worker) in self.runtime.workers_for(call) {
             for authenticator in worker.capabilities().access_authenticators {
                 let payload = json!({"authenticatorId": authenticator, "connection": connection});
@@ -466,11 +481,10 @@ impl PluginService {
     }
 
     /// Asks the plugins whether an authenticated connection may have a session, and with what
-    /// limits. `endpoint` is the address it came in on, and `admission` what it has so far.
+    /// limits. `admission` is what it has so far.
     pub(crate) async fn admit(
         &self,
-        network: &Network,
-        endpoint: Option<SocketAddr>,
+        via: Via<'_>,
         connecting: Connecting,
         mut admission: Admission,
     ) -> Result<Admission, Refusal> {
@@ -488,7 +502,7 @@ impl PluginService {
             .ready()
             .await
             .map_err(|error| Refusal::new(AUTH_REQUIRED, error))?;
-        let transport = transport(network, endpoint).await;
+        let transport = via.transport().await;
         let caller = match &session_id {
             Some(session_id) => account.in_session(session_id),
             None => account,
@@ -679,9 +693,12 @@ mod tests {
             refuse(json!({"type": "deny", "message": "Sign in first",
                 "action": {"type": "open_url", "url": " https://example.com/in ", "label": " "}})),
             Refusal {
+                status: 403,
                 reason: "access_denied".into(),
                 message: Some("Sign in first".into()),
-                action: Some(json!({"type": "open_url", "url": "https://example.com/in"})),
+                action: Some(Box::new(
+                    json!({"type": "open_url", "url": "https://example.com/in"}),
+                )),
             }
         );
         for url in [

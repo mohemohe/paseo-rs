@@ -1,7 +1,7 @@
 //! What a session may reach (upstream `session-scope` and `session-scope-guard`).
 //!
 //! The checks read messages as JSON: hundreds of kinds name the same few things.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -107,7 +107,7 @@ fn outermost(mut prefixes: Vec<String>) -> Vec<String> {
 }
 
 fn unique(mut ids: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
     ids
 }
@@ -840,6 +840,16 @@ impl Guard {
             agents.insert(id, Instant::now());
         }
         Some(allowed)
+    }
+
+    /// Those of the paths that the session reaches.
+    pub(crate) async fn reached(&self, mut paths: HashSet<String>) -> HashSet<String> {
+        self.look(move |own| {
+            paths.retain(|path| own.reach.path(path));
+            paths
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// `root` is the directory that was searched, if not the home directory.

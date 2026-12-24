@@ -2,6 +2,7 @@
 use super::import::SessionStores;
 use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
+use crate::services::access::scope::Guard;
 use crate::services::workspace::iso8601_to_unix_ms;
 use paseo_agent::providers::{
     ImportListOptions, ImportableSession, bare_session_id, find_builtin_def,
@@ -49,7 +50,8 @@ impl AgentService {
 
     pub(super) async fn handle_recent(&self, ctx: &SessionContext, request: Request) {
         let request_id = request.request_id.clone();
-        match self.list_recent(request).await {
+        let scope = ctx.scope().filter(|guard| guard.limits());
+        match self.list_recent(request, scope).await {
             Ok(payload) => {
                 ctx.send_session(
                     SessionOutboundMessage::FetchRecentProviderSessionsResponse {
@@ -70,7 +72,11 @@ impl AgentService {
         }
     }
 
-    async fn list_recent(&self, request: Request) -> Result<Response, (&'static str, String)> {
+    async fn list_recent(
+        &self,
+        request: Request,
+        scope: Option<&Guard>,
+    ) -> Result<Response, (&'static str, String)> {
         let mut options = request.options;
         let failed = |error| ("fetch_recent_provider_sessions_failed", error);
         let since = match options.since.take().filter(|s| !s.is_empty()) {
@@ -189,6 +195,11 @@ impl AgentService {
         let mut sessions = tokio::task::spawn_blocking(filter)
             .await
             .map_err(|error| failed(error.to_string()))?;
+        if let Some(scope) = scope {
+            let directories = sessions.iter().map(|entry| entry.session.cwd.clone());
+            let reached = scope.reached(directories.collect()).await;
+            sessions.retain(|entry| reached.contains(&entry.session.cwd));
+        }
         let before = sessions.len();
         sessions.retain(|entry| {
             let store = stores.representative(&entry.provider);

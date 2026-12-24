@@ -14,8 +14,9 @@ use paseo_plugin_runtime::{
     LifecycleCapabilities, LifecycleReply, PluginError, PluginHostCommand, PluginHostEvent,
     PluginLogSink, PluginLogStream, PluginOutput, PluginProviderMetadata,
     PluginTunnelProviderMetadata, PluginUsageSourceMetadata, RpcMethodDescriptor,
-    RuntimePluginBundle,
+    RuntimePluginBundle, default_permissions,
 };
+use paseo_protocol::DaemonPermission;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, Command};
@@ -154,6 +155,18 @@ pub(super) fn test_host(test_name: &str) -> Option<PathBuf> {
 pub(super) fn next_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a caller of `method` needs. Only who manages the daemon hears that there is no such method.
+pub(super) fn needed(
+    methods: &[RpcMethodDescriptor],
+    method: &str,
+    subscription: bool,
+) -> Vec<DaemonPermission> {
+    methods
+        .iter()
+        .find(|own| own.name == method && own.subscription == subscription)
+        .map_or_else(default_permissions, |own| own.permissions.clone())
 }
 
 enum Phase {
@@ -802,6 +815,19 @@ impl Process {
                 .map_err(|_| format!("Plugin is not available: {id}"))?;
         }
         Ok(response)
+    }
+
+    /// See [`super::runtime_controller::PluginRuntimeController::call_permissions`].
+    pub(super) fn call_permissions(
+        &self,
+        method: &str,
+        subscription: bool,
+    ) -> Option<Vec<DaemonPermission>> {
+        let phase = self.phase.borrow();
+        let Phase::Ready { methods, .. } = &*phase else {
+            return None;
+        };
+        Some(needed(methods, method, subscription))
     }
 
     pub(super) async fn invoke(

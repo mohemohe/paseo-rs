@@ -118,13 +118,13 @@ pub(crate) struct PasswordStore {
     pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
 }
 
-pub(super) struct HttpRejection(
+pub(crate) struct HttpRejection(
     pub tokio_tungstenite::tungstenite::http::StatusCode,
     pub &'static str,
 );
 
 impl PasswordStore {
-    pub(super) async fn authorize_http(
+    pub(crate) async fn authorize_http(
         &self,
         header: Option<&str>,
         bypass: impl FnOnce(&str) -> bool,

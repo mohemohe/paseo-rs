@@ -1545,7 +1545,6 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::DaemonUpdate { .. }
         | SessionInboundMessage::PluginRegistryList(_)
         | SessionInboundMessage::PluginRegistryGet(_)
-        | SessionInboundMessage::PluginCatalogGet(_)
         | SessionInboundMessage::PluginList(_)
         | SessionInboundMessage::PluginLogsGet(_)
         | SessionInboundMessage::PluginDirectoryInstall(_)
@@ -1553,14 +1552,21 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginSourceInstall(_)
         | SessionInboundMessage::PluginSourceUpdatePreview(_)
         | SessionInboundMessage::PluginSourceUpdateApply(_)
-        | SessionInboundMessage::PluginRpcInvoke(_)
-        | SessionInboundMessage::PluginRpcSubscribe(_)
         | SessionInboundMessage::PluginReload(_)
         | SessionInboundMessage::PluginEnable(_)
         | SessionInboundMessage::PluginSetRequired(_)
         | SessionInboundMessage::PluginDisable(_)
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
+        }
+        SessionInboundMessage::PluginCatalogGet(_) => InboundPermissionRequirement::Any(&[
+            DaemonPermission::DaemonRead,
+            DaemonPermission::DaemonManage,
+        ]),
+        // The plugin says what a call needs.
+        SessionInboundMessage::PluginRpcInvoke(_)
+        | SessionInboundMessage::PluginRpcSubscribe(_) => {
+            InboundPermissionRequirement::Any(ACCOUNT_PERMISSIONS)
         }
         SessionInboundMessage::WorkspaceRecoveryRestore(_)
         | SessionInboundMessage::WorkspaceTitleSet { .. }

@@ -36,12 +36,13 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use super::access::Requirement;
 use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
 use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
 mod access;
-pub(crate) use access::{Admission, Connecting, Identity, Limits, Refusal, session_closed};
+pub(crate) use access::{Admission, Connecting, Identity, Limits, Refusal, Via, session_closed};
 #[allow(dead_code)]
 mod agent_tools;
 mod archive_checks;
@@ -604,9 +605,13 @@ impl PluginService {
             }
             PluginRequest::RpcInvoke(payload) => {
                 let request_id = payload.request_id.clone();
+                const TYPE: &str = "plugin.rpc.invoke.request";
+                let call = (payload.plugin_id.as_str(), payload.method.as_str(), false);
+                if !self.may_call(ctx, TYPE, &request_id, call).await {
+                    return;
+                }
                 if let Err(error) = self.invoke_plugin_rpc(ctx, *payload).await {
-                    send_operation_error(ctx, "plugin.rpc.invoke.request", &request_id, error)
-                        .await;
+                    send_operation_error(ctx, TYPE, &request_id, error).await;
                 }
             }
             PluginRequest::CatalogGet(payload) => match self.catalog_plugins(&payload) {
@@ -631,9 +636,13 @@ impl PluginService {
             },
             PluginRequest::RpcSubscribe(payload) => {
                 let request_id = payload.request_id.clone();
+                const TYPE: &str = "plugin.rpc.subscribe.request";
+                let call = (payload.plugin_id.as_str(), payload.method.as_str(), true);
+                if !self.may_call(ctx, TYPE, &request_id, call).await {
+                    return;
+                }
                 if let Err(error) = self.subscribe_plugin_rpc(ctx, *payload).await {
-                    send_operation_error(ctx, "plugin.rpc.subscribe.request", &request_id, error)
-                        .await;
+                    send_operation_error(ctx, TYPE, &request_id, error).await;
                 }
             }
         }
@@ -1747,6 +1756,37 @@ impl PluginService {
             .plugin_applied(plugin_id, Some(&source))
             .await;
         Ok(item)
+    }
+
+    /// Whether the session holds a permission that the method asks for. Refuses the request if not.
+    async fn may_call(
+        &self,
+        ctx: &SessionContext,
+        request_type: &'static str,
+        request_id: &str,
+        (plugin_id, method, subscription): (&str, &str, bool),
+    ) -> bool {
+        let Some(permissions) = self
+            .runtime
+            .call_permissions(plugin_id, method, subscription)
+        else {
+            return true;
+        };
+        if ctx.has_any_permission(&permissions) {
+            return true;
+        }
+        let call = format!("{plugin_id}.{method}");
+        let reason = format!("Session is not authorized for plugin RPC {call}");
+        let requirement = Requirement::Any(permissions).to_json();
+        self.denied(ctx, &format!("plugin.rpc:{call}"), requirement, &reason);
+        ctx.send_rpc_error(
+            request_id.to_owned(),
+            Some(request_type.to_owned()),
+            reason,
+            Some("access_denied".to_owned()),
+        )
+        .await;
+        false
     }
 
     async fn invoke_plugin_rpc(

@@ -2,6 +2,7 @@ use crate::{PluginError, PluginSchemaShape};
 use paseo_plugin_compiler::{
     CompiledPlugin, ContentHash, ModuleGraph, ModuleSpecifier, emit_server_bundle,
 };
+use paseo_protocol::DaemonPermission;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -226,6 +227,14 @@ pub struct RpcMethodDescriptor {
     pub output: PluginSchemaShape,
     #[serde(default)]
     pub subscription: bool,
+    /// A caller needs one of them.
+    #[serde(default = "default_permissions")]
+    pub permissions: Vec<DaemonPermission>,
+}
+
+/// What a caller needs when the contract names no permission.
+pub fn default_permissions() -> Vec<DaemonPermission> {
+    vec![DaemonPermission::DaemonManage]
 }
 
 fn is_node_host_specifier(specifier: &str) -> bool {

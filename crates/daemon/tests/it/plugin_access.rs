@@ -756,3 +756,199 @@ async fn rule_on_access_changes(source: &str) {
     assert_eq!(changed["invitationId"], created["invitation"]["id"]);
     f.shutdown().await;
 }
+
+const CONTRACTS: &str = r#"
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+const rpc = (name, permissions) => defineRpc({ name, permissions, input: z.string(), output: z.string() });
+const inspect = rpc("inspect", ["workspace.read", "workspace.read"]);
+const manage = defineRpc({ name: "manage", input: z.string(), output: z.string() });
+const subscription = (name, permissions) =>
+    defineSubscription({ name, permissions, input: z.string(), event: z.string() });
+export default function contribute(server) {
+    const events = [];
+    const refused = [
+        () => rpc("none", []),
+        () => rpc("odd", ["daemon.read", "root"]),
+        () => subscription("odd", "root"),
+    ].map((define) => { try { define(); } catch (error) { return error.message; } });
+    server.handle(inspect, () => JSON.stringify({ events, refused }));
+    server.handle(manage, () => "managed");
+    for (const contract of [subscription("read", "daemon.read"), subscription("write", "workspace.write")])
+        server.handle(contract, async (_, { push }) => { await push("seen"); return () => {}; });
+    // The one who installed it is already in.
+    server.addHook("access.admit.before", () =>
+        ({ type: "allow", permissions: ["daemon.read", "workspace.read"] }));
+    server.addHook("access.denied.after", (event) => { events.push(event); });
+    return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugin_calls_need_what_their_contract_asks_for() {
+    call_with_permissions(CONTRACTS).await;
+}
+
+#[tokio::test]
+async fn node_plugin_calls_need_what_their_contract_asks_for() {
+    call_with_permissions(&format!(
+        "import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{CONTRACTS}"
+    ))
+    .await;
+}
+
+async fn call_with_permissions(source: &str) {
+    let mut f = Fixture::new(source).await;
+    let (mut guest, _) = f.connect("guest").await;
+    let call = |kind: &str, method: &str| {
+        json!({"type":format!("plugin.rpc.{kind}.request"),"pluginId":"access-test",
+            "method":method,"input":""})
+    };
+    let catalog = json!({"type":"plugin.catalog.get.request"});
+    let catalog = guest.request(catalog, "plugin.catalog.get.response").await;
+    assert_eq!(catalog["plugins"][0]["id"], "access-test", "{catalog}");
+    let seen = inspect(&mut guest, "").await;
+    assert_eq!(
+        seen["refused"],
+        json!([
+            "Invalid plugin RPC method permissions for none: expected at least one permission",
+            "Invalid plugin RPC method permission for odd: root",
+            "Invalid plugin subscription permission for odd: root",
+        ])
+    );
+    let subscribed = guest
+        .request(call("subscribe", "read"), "plugin.rpc.subscribe.response")
+        .await;
+    assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
+
+    for (kind, method, needed) in [
+        ("invoke", "manage", "daemon.manage"),
+        ("invoke", "unknown", "daemon.manage"),
+        ("subscribe", "write", "workspace.write"),
+    ] {
+        let denied = guest.request(call(kind, method), "rpc_error").await;
+        let reason = format!("Session is not authorized for plugin RPC access-test.{method}");
+        assert_eq!(
+            (&denied["code"], &denied["error"]),
+            (&json!("access_denied"), &json!(reason))
+        );
+        let operation = format!("plugin.rpc:access-test.{method}");
+        let told = f.event(|event| event["operation"] == operation).await;
+        assert_eq!(
+            told["requirement"],
+            json!({"kind":"any_permission","permissions":[needed]}),
+            "{told}"
+        );
+    }
+    let managed = f
+        .client
+        .request(call("invoke", "manage"), "plugin.rpc.invoke.response")
+        .await;
+    assert_eq!(managed["output"], "managed", "{managed}");
+    let unknown = f
+        .client
+        .request(call("invoke", "unknown"), "rpc_error")
+        .await;
+    assert_eq!(
+        unknown["error"],
+        "Request failed: Plugin access-test does not contribute RPC unknown"
+    );
+    f.shutdown().await;
+}
+
+const HTTP: &str = r#"
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const inspect = defineRpc({ name: "inspect", input: z.string(), output: z.string() });
+export default function contribute(server) {
+    const events = [];
+    server.handle(inspect, () => JSON.stringify({ events }));
+    server.registerAccessAuthenticator({
+        id: "proxy",
+        authenticate(connection) {
+            if (connection.transport !== "http") return { type: "abstain" };
+            events.push({ name: "authenticate", connection });
+            const user = connection.headers["x-user"];
+            const action = { type: "open_url", url: "https://example.com/sign-in" };
+            if (!user) return { type: "abstain" };
+            if (user === "new") return { type: "challenge", message: "Sign in first", action };
+            if (user === "bad") return { type: "rejected" };
+            return { type: "authenticated", permissions: ["daemon.read"],
+                identity: { type: "external", provider: "proxy", subject: user, label: user,
+                    permissions: ["daemon.read", "workspace.read"] } };
+        },
+    });
+    server.addHook("access.admit.before", ({ request }, { account, origin }) => {
+        if (request.transport !== "http") return;
+        events.push({ name: "admit", request, account: account.label, origin });
+        if (account.label === "blocked") return { type: "deny", message: "Not today" };
+    });
+    return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugins_decide_on_http_requests() {
+    decide_on_http(HTTP).await;
+}
+
+#[tokio::test]
+async fn node_plugins_decide_on_http_requests() {
+    decide_on_http(&format!(
+        "import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{HTTP}"
+    ))
+    .await;
+}
+
+async fn decide_on_http(source: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut f = Fixture::new(source).await;
+    let address = f.daemon.local_addr();
+    let status = async |header: &str| {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!("GET /api/status HTTP/1.1\r\nHost: {address}\r\n{header}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (code, serde_json::from_str::<Value>(body).unwrap())
+    };
+    let (code, body) = status("X-User: new\r\n").await;
+    let action = json!({"type":"open_url","url":"https://example.com/sign-in"});
+    assert_eq!(
+        (code, body),
+        (401, json!({"error":"Sign in first","action":action}))
+    );
+    let refused = (403, json!({"error":"access_denied"}));
+    assert_eq!(status("X-User: bad\r\n").await, refused);
+    let refused = (403, json!({"error":"Not today"}));
+    assert_eq!(status("X-User: blocked\r\n").await, refused);
+    for header in ["X-User: alice\r\n", ""] {
+        let (code, body) = status(header).await;
+        assert_eq!((code, &body["status"]), (200, &json!("server_info")));
+    }
+
+    let told = f
+        .event(|event| event["connection"]["headers"]["x-user"] == "alice")
+        .await;
+    let connection = &told["connection"];
+    assert_eq!(connection["peer"], "loopback", "{told}");
+    assert_eq!(connection["host"], address.to_string());
+    assert_eq!(connection.get("clientId"), None);
+    let told = f.event(|event| event["account"] == "alice").await;
+    assert_eq!(told["request"]["authMethod"], "plugin", "{told}");
+    assert_eq!(told["request"]["permissions"], json!(["daemon.read"]));
+    assert_eq!(told["origin"]["transport"], "direct");
+    f.event(|event| event["request"]["authMethod"] == "unprotected")
+        .await;
+
+    // The plugins rule on this computer's own credential too.
+    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
+    for (user, code) in [("X-User: bad\r\n", 403), ("", 200)] {
+        let own = format!("{user}Authorization: Bearer {token}\r\n");
+        assert_eq!(status(&own).await.0, code);
+    }
+    f.shutdown().await;
+}

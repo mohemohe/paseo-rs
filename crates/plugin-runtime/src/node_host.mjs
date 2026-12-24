@@ -1948,11 +1948,10 @@ function createServerContext() {
         throw new Error(`Duplicate plugin RPC method: ${name}`);
       if (typeof handler !== "function")
         throw new Error(`Plugin ${"event" in contract ? "subscription" : "RPC"} ${name} must provide a handler`);
-      if ("event" in contract) {
-        subscriptions.set(name, { contract: { ...contract, name }, handler });
-      } else {
-        handlers.set(name, { contract: { ...contract, name }, handler });
-      }
+      const kind = "event" in contract ? "subscription" : "RPC method";
+      const permissions = contractPermissions(kind, name, contract.permissions);
+      const registered = { contract: { ...contract, name }, permissions, handler };
+      ("event" in contract ? subscriptions : handlers).set(name, registered);
     },
     subscribe(contract, handler) {
       server.handle(contract, handler);
@@ -2004,11 +2003,45 @@ function findSvgIconProblem(svg) {
   return null;
 }
 
-function defineRpc(definition) {
+const DAEMON_PERMISSIONS = [
+  "daemon.read",
+  "daemon.manage",
+  "tunnel.manage",
+  "access.manage",
+  "workspace.read",
+  "workspace.write",
+  "workspace.manage",
+  "automation.manage",
+  "hub.execute",
+];
+
+/** The permissions a contract names, or the default. */
+function contractPermissions(kind, name, permissions) {
+  if (permissions === undefined) return ["daemon.manage"];
+  const list = Array.isArray(permissions) ? permissions : [permissions];
+  if (list.length === 0)
+    throw new Error(`Invalid plugin ${kind} permissions for ${name}: expected at least one permission`);
+  for (const permission of list) {
+    if (!DAEMON_PERMISSIONS.includes(permission))
+      throw new Error(`Invalid plugin ${kind} permission for ${name}: ${String(permission)}`);
+  }
+  return [...new Set(list)];
+}
+
+function defineContract(kind, definition) {
   if (!definition || typeof definition !== "object") throw new Error("defineRpc expects a definition object");
   const name = typeof definition.name === "string" ? definition.name.trim() : "";
-  if (!RPC_NAME.test(name)) throw new Error(`Invalid plugin RPC method: ${definition.name}`);
+  if (!RPC_NAME.test(name)) throw new Error(`Invalid plugin ${kind}: ${definition.name}`);
+  contractPermissions(kind, name, definition.permissions);
   return { ...definition, name };
+}
+
+function defineRpc(definition) {
+  return defineContract("RPC method", definition);
+}
+
+function defineSubscription(definition) {
+  return defineContract("subscription", definition);
 }
 
 function defineSettings(definition) {
@@ -2361,7 +2394,7 @@ function isWrapperLaunch({ launch, expectedBinary, isolatingFlags }) {
 function makeHostModules() {
   const pluginModule = {
     defineRpc,
-    defineSubscription: defineRpc,
+    defineSubscription,
     defineSettings,
     settingsRpc,
     defineAttachmentSource: (value) => value,
@@ -2556,13 +2589,15 @@ async function handleInitialize(command) {
       input: { type: "unknown" },
       output: { type: "unknown" },
       subscription: false,
+      permissions: registered.permissions,
     }))
     .concat(
-      [...subscriptions.entries()].map(([name]) => ({
+      [...subscriptions.entries()].map(([name, registered]) => ({
         name,
         input: { type: "unknown" },
         output: { type: "unknown" },
         subscription: true,
+        permissions: registered.permissions,
       })),
     )
     .sort((a, b) => a.name.localeCompare(b.name));

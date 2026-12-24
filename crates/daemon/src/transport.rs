@@ -43,7 +43,7 @@ use crate::services::access::{Device, Principal};
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
 use crate::services::plugin::caller::Caller;
-use crate::services::plugin::{Admission, Connecting, Limits, Refusal};
+use crate::services::plugin::{Admission, Connecting, Limits, Refusal, Via};
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use crate::services::{DaemonServices, ExtraListener};
@@ -1301,7 +1301,10 @@ impl HelloRejections {
                 reason: NonEmptyString::new(reason.clone()).expect("a refusal has a reason"),
                 accepts: Some(accepts.collect()),
                 message: refusal.message.filter(|_| self.evolvable),
-                action: refusal.action.filter(|_| self.evolvable),
+                action: refusal
+                    .action
+                    .filter(|_| self.evolvable)
+                    .map(|action| *action),
             };
             if !send_outbound(outbound, &rejection).await {
                 return;
@@ -1624,7 +1627,7 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
         .max_frame_size(Some(max_websocket_bytes))
 }
 
-mod admission;
+pub(crate) mod admission;
 use admission::{Challenge, Denied, Offer};
 
 async fn accept_loop(
@@ -2277,6 +2280,7 @@ async fn receive_hello(
     };
     if protocol_version < WS_PROTOCOL_VERSION {
         let refusal = Refusal {
+            status: 401,
             reason: "incompatible_protocol".to_owned(),
             message: None,
             action: None,
@@ -2438,6 +2442,7 @@ async fn receive_hello(
             _ => "auth_required",
         };
         let refusal = Refusal {
+            status: 401,
             reason: reason.to_owned(),
             message: None,
             action: None,
@@ -2466,8 +2471,7 @@ async fn receive_hello(
             access.credential(&principal.account_id, &device.public_key_b64)
         });
         let admitted = services.plugin.admit(
-            &services.network,
-            ctx.local_endpoint,
+            Via::Session(&services.network, ctx.local_endpoint),
             Connecting {
                 account: Caller::account(account.clone()),
                 method,

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use paseo_core::auth::random_bytes;
@@ -8,14 +8,16 @@ use paseo_protocol::{
     ClientType, HelloDevice, InviteToken, WSInboundMessage, WSOutboundMessage,
     device_auth_transcript,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 
 use super::{
-    AuthMethod, DaemonServices, HandshakeRequest, HeaderValue, HelloAuth, Limits, Refusal,
-    SessionAdmission,
+    Admission, AuthMethod, Connecting, DaemonServices, HandshakeRequest, HeaderValue, HelloAuth,
+    Limits, Refusal, SessionAdmission, Via,
 };
 use crate::services::access::session::{check, publish, run};
 use crate::services::access::{Access, AccessError, Device, Principal, SignIn};
+use crate::services::password::HttpRejection;
 use crate::services::plugin::caller::Caller;
 
 pub(super) const THROTTLED: (u16, &str) = (1013, "Too many password attempts");
@@ -72,6 +74,7 @@ pub(super) enum Denied {
 impl Denied {
     pub(super) fn refused(reason: &str, message: impl Into<String>, offered: &'static str) -> Self {
         let refusal = Box::new(Refusal {
+            status: 403,
             reason: reason.to_owned(),
             message: Some(message.into()),
             action: None,
@@ -111,54 +114,117 @@ pub(super) fn headers(request: &HandshakeRequest) -> BTreeMap<String, String> {
     headers
 }
 
-/// Asks the plugins who a connection is (upstream `tryPluginAccessAuthenticator`). `None` leaves
-/// it to the ways to sign in of the host.
-pub(super) async fn authenticate(
-    services: &Arc<DaemonServices>,
-    connection: &SessionAdmission,
-    endpoint: Option<SocketAddr>,
-    (client_id, client_type): (&str, ClientType),
-    auth: Option<&HelloAuth>,
-) -> Result<Option<(Admitted, Limits)>, Denied> {
-    let mut asked = json!({
-        "peer": match connection.peer_ip {
+/// What the plugins read about a connection.
+fn describe(peer: Option<IpAddr>, headers: &BTreeMap<String, String>) -> Value {
+    let mut connection = json!({
+        "peer": match peer {
             None => "local_ipc",
             Some(ip) if ip.is_loopback() => "loopback",
             Some(_) => "external",
         },
-        "headers": connection.headers,
-        "clientId": client_id,
-        "clientType": client_type,
+        "headers": headers,
     });
-    if let Some(ip) = connection.peer_ip {
-        asked["remoteAddress"] = json!(ip);
+    if let Some(ip) = peer {
+        connection["remoteAddress"] = json!(ip);
     }
     for (name, header) in [
         ("host", "host"),
         ("origin", "origin"),
         ("userAgent", "user-agent"),
     ] {
-        if let Some(value) = connection.headers.get(header) {
-            asked[name] = json!(value);
+        if let Some(value) = headers.get(header) {
+            connection[name] = json!(value);
         }
     }
-    let explicit = matches!(auth, Some(HelloAuth::Plugin { .. }));
-    if explicit {
-        asked["auth"] = json!(auth);
+    connection
+}
+
+/// Whether an HTTP request over the network may go on (upstream
+/// `createRequireBearerMiddleware`). The error is the reply.
+pub(crate) async fn http(
+    services: &DaemonServices,
+    peer: IpAddr,
+    head: &[u8],
+) -> Result<(), (StatusCode, Value)> {
+    let mut headers = BTreeMap::<String, String>::new();
+    for line in head.split(|byte| *byte == b'\n').skip(1) {
+        // Node reads headers as Latin-1.
+        let line: String = line.iter().map(|byte| *byte as char).collect();
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            headers
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|own| *own = format!("{own}, {value}"))
+                .or_insert_with(|| value.to_owned());
+        }
     }
+    let header = headers.get("authorization").map(String::as_str);
+    let refused = |status: u16, refusal: Refusal| {
+        let mut body = json!({"error": refusal.message.unwrap_or(refusal.reason)});
+        if let Some(action) = refusal.action {
+            body["action"] = *action;
+        }
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+        (status, body)
+    };
+    let failed = || {
+        let body = json!({"error": "Internal server error"});
+        (StatusCode::INTERNAL_SERVER_ERROR, body)
+    };
+    let known = identify(services, Via::Http, describe(Some(peer), &headers))
+        .await
+        .map_err(|denied| match denied {
+            Denied::Refused { refusal, .. } => refused(refusal.status, *refusal),
+            Denied::Throttled | Denied::Failed => failed(),
+        })?;
+    let (method, account_id, limits) = match known {
+        Some((admitted, limits)) => (admitted.method, admitted.principal.account_id, limits),
+        None => {
+            let password = &services.password;
+            password
+                .authorize_http(header, |token| services.matches_local_credential(token))
+                .await
+                .map_err(|HttpRejection(status, error)| (status, json!({"error": error})))?;
+            let method = if password.configured() || password.access.is_protected() {
+                AuthMethod::HeaderBearer
+            } else {
+                AuthMethod::Unprotected
+            };
+            let owner = Principal::owner(None).account_id;
+            (method, owner, Limits::default())
+        }
+    };
+    let account = services.password.access.account(&account_id);
+    let account = account.ok_or_else(failed)?;
+    let admission = Admission::unlimited(account.permissions.clone()).resume(limits);
+    let connecting = Connecting {
+        account: Caller::account(account),
+        method,
+        credential_id: None,
+        session_id: None,
+    };
+    let admitted = services
+        .plugin
+        .admit(Via::Http, connecting, admission)
+        .await;
+    admitted.map(drop).map_err(|refusal| refused(403, refusal))
+}
+
+/// Asks the plugins who a connection is.
+async fn identify(
+    services: &DaemonServices,
+    via: Via<'_>,
+    connection: Value,
+) -> Result<Option<(Admitted, Limits)>, Denied> {
     let answer = services
         .plugin
-        .authenticate(&services.network, endpoint, asked)
+        .authenticate(via, connection)
         .await
         .map_err(|refusal| Denied::Refused {
             refusal: Box::new(refusal),
             offered: "plugin",
         })?;
     let Some((identity, limits)) = answer else {
-        if explicit {
-            let message = "No authenticator accepted plugin credentials";
-            return Err(Denied::refused("auth_required", message, "plugin"));
-        }
         return Ok(None);
     };
     let access = &services.password.access;
@@ -178,6 +244,31 @@ pub(super) async fn authenticate(
         hash: None,
     };
     Ok(Some((admitted, limits)))
+}
+
+/// Asks the plugins who a session is (upstream `tryPluginAccessAuthenticator`). `None` leaves
+/// it to the ways to sign in of the host.
+pub(super) async fn authenticate(
+    services: &Arc<DaemonServices>,
+    connection: &SessionAdmission,
+    endpoint: Option<SocketAddr>,
+    (client_id, client_type): (&str, ClientType),
+    auth: Option<&HelloAuth>,
+) -> Result<Option<(Admitted, Limits)>, Denied> {
+    let mut asked = describe(connection.peer_ip, &connection.headers);
+    asked["clientId"] = json!(client_id);
+    asked["clientType"] = json!(client_type);
+    let explicit = matches!(auth, Some(HelloAuth::Plugin { .. }));
+    if explicit {
+        asked["auth"] = json!(auth);
+    }
+    let via = Via::Session(&services.network, endpoint);
+    let known = identify(services, via, asked).await?;
+    if known.is_none() && explicit {
+        let message = "No authenticator accepted plugin credentials";
+        return Err(Denied::refused("auth_required", message, "plugin"));
+    }
+    Ok(known)
 }
 
 /// Upstream `resolveHello`. `device` proved its key.

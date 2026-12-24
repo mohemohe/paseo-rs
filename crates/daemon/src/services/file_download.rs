@@ -252,20 +252,20 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             writer.write_all(response.as_bytes()).await?;
             return Ok(None);
         }
-        if let Err(super::password::HttpRejection(status, error)) = services
-            .password
-            .authorize_http(header("Authorization"), |token| {
-                services.matches_local_credential(token)
-            })
-            .await
-        {
-            send_json(
-                &mut writer,
-                &status.to_string(),
-                &cors,
-                serde_json::json!({"error": error}),
-            )
-            .await?;
+        let allowed = match peer {
+            Some(peer) => Box::pin(crate::transport::admission::http(services, peer, &head)).await,
+            None => services
+                .password
+                .authorize_http(header("Authorization"), |token| {
+                    services.matches_local_credential(token)
+                })
+                .await
+                .map_err(|super::password::HttpRejection(status, error)| {
+                    (status, serde_json::json!({"error": error}))
+                }),
+        };
+        if let Err((status, body)) = allowed {
+            send_json(&mut writer, &status.to_string(), &cors, body).await?;
             return Ok(None);
         }
         let info = services.server_info();

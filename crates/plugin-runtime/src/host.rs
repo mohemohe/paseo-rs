@@ -7,6 +7,7 @@ use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue,
     NativeFunction, Trace, js_string,
 };
+use paseo_protocol::DaemonPermission;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub(crate) struct RegisteredRpc {
     pub input: PluginSchemaShape,
     pub output: PluginSchemaShape,
     pub subscription: bool,
+    pub permissions: Vec<DaemonPermission>,
     pub handler: JsFunction,
 }
 
@@ -111,6 +113,7 @@ impl PluginHostState {
                 input: registration.input.clone(),
                 output: registration.output.clone(),
                 subscription: registration.subscription,
+                permissions: registration.permissions.clone(),
             })
             .collect()
     }
@@ -121,6 +124,7 @@ impl PluginHostState {
         input: PluginSchemaShape,
         output: PluginSchemaShape,
         subscription: bool,
+        permissions: Vec<DaemonPermission>,
         handler: JsFunction,
     ) -> Result<(), String> {
         if self.registrations.contains_key(&name) {
@@ -132,6 +136,7 @@ impl PluginHostState {
                 input,
                 output,
                 subscription,
+                permissions,
                 handler,
             },
         );
@@ -216,9 +221,19 @@ fn create_synthetic_module(
 }
 
 fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-    let define_rpc = NativeFunction::from_copy_closure(define_rpc).to_js_function(context.realm());
-    module.set_export(&js_string!("defineRpc"), define_rpc.clone().into())?;
-    module.set_export(&js_string!("defineSubscription"), define_rpc.into())?;
+    let define_rpc = NativeFunction::from_copy_closure(|_, args, context| {
+        define_contract("RPC method", args, context)
+    })
+    .to_js_function(context.realm());
+    module.set_export(&js_string!("defineRpc"), define_rpc.into())?;
+    let define_subscription = NativeFunction::from_copy_closure(|_, args, context| {
+        define_contract("subscription", args, context)
+    })
+    .to_js_function(context.realm());
+    module.set_export(
+        &js_string!("defineSubscription"),
+        define_subscription.into(),
+    )?;
     let define_settings =
         NativeFunction::from_copy_closure(define_settings).to_js_function(context.realm());
     module.set_export(&js_string!("defineSettings"), define_settings.into())?;
@@ -1529,7 +1544,56 @@ pub(crate) fn schema_shape_from_value(value: &JsValue) -> Result<PluginSchemaSha
         .ok_or_else(|| "schema object was not created by the supported zod subset".to_owned())
 }
 
-fn define_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+/// The permissions a contract names, or the default.
+fn contract_permissions(
+    kind: &str,
+    name: &str,
+    contract: &JsObject,
+    context: &mut Context,
+) -> JsResult<Vec<DaemonPermission>> {
+    let named = contract.get(js_string!("permissions"), context)?;
+    if named.is_undefined() {
+        return Ok(crate::bundle::default_permissions());
+    }
+    let array = named
+        .as_object()
+        .and_then(|object| JsArray::from_object(object).ok());
+    let named = match array {
+        Some(array) => {
+            let mut named = Vec::new();
+            for index in 0..array.length(context)? {
+                named.push(array.get(index, context)?);
+            }
+            named
+        }
+        None => vec![named],
+    };
+    if named.is_empty() {
+        return Err(type_error(format!(
+            "Invalid plugin {kind} permissions for {name}: expected at least one permission"
+        )));
+    }
+    let mut permissions = Vec::new();
+    for value in named {
+        let permission = value
+            .as_string()
+            .map(|text| serde_json::Value::String(text.to_std_string_escaped()))
+            .and_then(|text| serde_json::from_value(text).ok());
+        let Some(permission) = permission else {
+            let value = value.to_string(context)?.to_std_string_escaped();
+            return Err(type_error(format!(
+                "Invalid plugin {kind} permission for {name}: {value}"
+            )));
+        };
+        if !permissions.contains(&permission) {
+            permissions.push(permission);
+        }
+    }
+    Ok(permissions)
+}
+
+/// `kind` is `RPC method` or `subscription`.
+fn define_contract(kind: &str, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let definition = args.first().cloned().unwrap_or_else(JsValue::undefined);
     let Some(definition_object) = definition.as_object() else {
         return Err(type_error("defineRpc expects a definition object"));
@@ -1542,9 +1606,10 @@ fn define_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     let normalized_name = original_name.trim().to_owned();
     if !valid_rpc_name(&normalized_name) {
         return Err(type_error(format!(
-            "Invalid plugin RPC method: {original_name}"
+            "Invalid plugin {kind}: {original_name}"
         )));
     }
+    contract_permissions(kind, &normalized_name, &definition_object, context)?;
 
     let result = JsObject::with_object_proto(context.intrinsics());
     for (key, property_name) in own_string_keys(&definition_object, context)? {
@@ -1582,6 +1647,12 @@ fn server_handle(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         )));
     }
 
+    let kind = if subscription {
+        "subscription"
+    } else {
+        "RPC method"
+    };
+    let permissions = contract_permissions(kind, &normalized_name, &contract_object, context)?;
     let input_value = contract_object.get(js_string!("input"), context)?;
     let (schema_name, output_value) = if subscription {
         ("event", event)
@@ -1617,7 +1688,14 @@ fn server_handle(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     state
         .0
         .borrow_mut()
-        .register_rpc(normalized_name, input, output, subscription, handler)
+        .register_rpc(
+            normalized_name,
+            input,
+            output,
+            subscription,
+            permissions,
+            handler,
+        )
         .map_err(type_error)?;
     Ok(JsValue::undefined())
 }
@@ -1790,6 +1868,7 @@ fn server_register_settings(
                 input,
                 PluginSchemaShape::Unknown,
                 false,
+                crate::bundle::default_permissions(),
                 handler,
             )
             .map_err(type_error)?;

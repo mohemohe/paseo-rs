@@ -27,7 +27,7 @@ mod settings;
 
 pub use bundle::{
     RpcMethodDescriptor, RuntimeCompiledModule, RuntimeModuleGraph, RuntimeModuleSpecifier,
-    RuntimePluginBundle,
+    RuntimePluginBundle, default_permissions,
 };
 #[doc(hidden)]
 pub use dispatcher::{

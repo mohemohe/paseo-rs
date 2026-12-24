@@ -13,6 +13,7 @@ use paseo_plugin_runtime::{
     PluginOutput, PluginProviderMetadata, PluginRuntime, PluginTunnelProviderMetadata,
     RuntimePluginBundle,
 };
+use paseo_protocol::DaemonPermission;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -22,7 +23,7 @@ use tokio::time::Instant;
 
 use super::paseo::PaseoDelivery;
 use super::subscriptions::Events;
-use super::supervisor::{Host, InstallationCall, Process};
+use super::supervisor::{Host, InstallationCall, Process, needed};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 use crate::router::SessionContext;
 use crate::services::usage::plugin_sources::PluginUsageSource;
@@ -1067,6 +1068,19 @@ impl PluginRuntimeController {
         process
             .usage_fetch(plugin_id, source_id, input, self.rpc_timeout)
             .await
+    }
+
+    /// A caller of `method` needs one of these. `None` when the plugin does not run.
+    pub(super) fn call_permissions(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        subscription: bool,
+    ) -> Option<Vec<DaemonPermission>> {
+        match self.worker(plugin_id, "RPC", method).ok()? {
+            Worker::Process(process) => process.call_permissions(method, subscription),
+            Worker::Thread(runtime, _) => Some(needed(&runtime.methods(), method, subscription)),
+        }
     }
 
     fn worker(&self, plugin_id: &str, kind: &str, method: &str) -> Result<Worker, String> {
