@@ -35,9 +35,9 @@ pub use types::{
     HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
     PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
     PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginIcon,
-    PluginLegacySidebarItem, PluginScreen, PluginSidebarHeaderItem, PluginUiDiagnostic,
-    PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink,
-    RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    PluginLegacySidebarItem, PluginScreen, PluginSidebarFooterItem, PluginSidebarHeaderItem,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
     TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
 };
 

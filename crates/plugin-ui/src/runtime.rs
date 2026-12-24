@@ -53,6 +53,7 @@ pub(crate) enum RenderTarget {
     SidebarHeaderItem {
         item_id: String,
     },
+    SidebarFooterItem(String),
     WorkspaceRowBadgeItem(String),
     SettingsScreen(String),
     Composer(ComposerSurface),
@@ -286,6 +287,14 @@ impl PluginUiRuntime {
         )
     }
 
+    pub fn render_sidebar_footer_item(
+        &self,
+        item_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(RenderTarget::SidebarFooterItem(item_id.to_owned()), input)
+    }
+
     /// One instance per workspace: `input.workspace_id` names the row the item is drawn on.
     pub fn render_workspace_row_badge_item(
         &self,
@@ -312,7 +321,7 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::UnmountPanel(instance_id))
     }
 
-    pub fn unmount_sidebar_header_item(&self, instance_id: u64) -> Result<(), PluginError> {
+    pub fn unmount_sidebar_item(&self, instance_id: u64) -> Result<(), PluginError> {
         self.send_control(WorkerCommand::UnmountPanel(instance_id))
     }
 
@@ -874,7 +883,9 @@ impl ClientWorker {
         let mut input = input;
         let surface = matches!(
             target,
-            RenderTarget::Screen { .. } | RenderTarget::SidebarHeaderItem { .. }
+            RenderTarget::Screen { .. }
+                | RenderTarget::SidebarHeaderItem { .. }
+                | RenderTarget::SidebarFooterItem(_)
         );
         let (panel_id, registration_id, component, timeline, existing) = {
             let state = self.state.0.borrow();
@@ -948,6 +959,21 @@ impl ClientWorker {
                         })?;
                     (
                         item_id.clone(),
+                        item.registration_id,
+                        item.component.clone(),
+                        None,
+                    )
+                }
+                RenderTarget::SidebarFooterItem(id) => {
+                    let item = state
+                        .sidebar_footer_items
+                        .values()
+                        .find(|item| item.metadata.id == *id)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown sidebar footer item {id:?}"),
+                        })?;
+                    (
+                        id.clone(),
                         item.registration_id,
                         item.component.clone(),
                         None,
@@ -2290,8 +2316,14 @@ fn create_panel_props(
             )
             .build());
     }
-    if let Some(RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem) = kind {
-        let sidebar = kind == Some(RegistrationKind::SidebarHeaderItem);
+    if let Some(
+        RegistrationKind::Screen
+        | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::SidebarFooterItem
+        | RegistrationKind::SidebarFooterIcon,
+    ) = kind
+    {
+        let sidebar = kind != Some(RegistrationKind::Screen);
         let route = match &input.current_screen {
             Some((id, params)) if sidebar => serde_json::json!({"screenId":id,"params":params}),
             Some((_, params)) => serde_json::json!(params),

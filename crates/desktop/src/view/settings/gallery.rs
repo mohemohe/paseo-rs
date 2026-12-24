@@ -640,8 +640,16 @@ fn filters(
 ) -> El {
     let lang = state.settings.lang();
     let shown = &state.plugin_browse;
-    let categories: std::collections::BTreeSet<_> =
-        entries.iter().flat_map(|entry| &entry.categories).collect();
+    // In the registry's order.
+    let categories: std::collections::BTreeSet<_> = entries
+        .iter()
+        .flat_map(|entry| {
+            let ranks = entry.category_ranks.iter().copied();
+            ranks
+                .chain(std::iter::repeat(usize::MAX))
+                .zip(&entry.categories)
+        })
+        .collect();
     let category = |label: &str, category: Option<String>| {
         let browse = PluginBrowse {
             category,
@@ -651,7 +659,11 @@ fn filters(
         (label.to_owned(), browse)
     };
     let categories = std::iter::once(category(tr(lang, "すべてのカテゴリ"), None))
-        .chain(categories.into_iter().map(|c| category(c, Some(c.clone()))))
+        .chain(
+            categories
+                .into_iter()
+                .map(|(_, c)| category(c, Some(c.clone()))),
+        )
         .collect();
     let sorts = [
         ("インストール数順", PluginSort::Popular),

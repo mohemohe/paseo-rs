@@ -1,4 +1,5 @@
-//! Agent timelines read and streamed by client plugins (`paseo.agents.ref(id).timeline`).
+//! Agent timelines read and streamed by client plugins (`paseo.agents.ref(id).timeline`), and the
+//! host's terminals (`useTerminals`).
 //!
 //! A plugin may watch every agent, so all of them share one connection to the displayed host,
 //! opened on first use, with one subscription per watched agent. Like the SDK, a stream survives
@@ -26,6 +27,8 @@ pub(crate) enum PluginTimelineCommand {
         options: Value,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     },
+    /// Reports the host's terminals from now on.
+    ObserveTerminals(Sender<PluginPanelCommand>),
 }
 
 struct Stream {
@@ -49,6 +52,9 @@ struct Timelines {
     subscribed: BTreeMap<String, Option<String>>,
     /// A connection with live streams was lost, so their next one is a restoration.
     restoring: bool,
+    terminals: Option<Sender<PluginPanelCommand>>,
+    /// This connection's terminal subscription, with its host-assigned id on an owned one.
+    terminals_subscription: Option<Option<String>>,
 }
 
 pub(super) fn spawn(
@@ -62,6 +68,8 @@ pub(super) fn spawn(
             streams: BTreeMap::new(),
             subscribed: BTreeMap::new(),
             restoring: false,
+            terminals: None,
+            terminals_subscription: None,
         }
         .run(commands),
     );
@@ -71,7 +79,8 @@ pub(super) fn spawn(
 impl Timelines {
     async fn run(mut self, mut commands: tokio_mpsc::UnboundedReceiver<PluginTimelineCommand>) {
         loop {
-            let waiting = self.client.is_none() && !self.streams.is_empty();
+            let waiting =
+                self.client.is_none() && (!self.streams.is_empty() || self.terminals.is_some());
             tokio::select! {
                 biased;
                 command = commands.recv() => match command {
@@ -113,6 +122,12 @@ impl Timelines {
                     self.subscribe_missing().await;
                 }
             }
+            PluginTimelineCommand::ObserveTerminals(commands) => {
+                self.terminals = Some(commands);
+                if self.client.is_some() || self.connect().await.is_ok() {
+                    self.subscribe_missing().await;
+                }
+            }
             PluginTimelineCommand::Cancel { operation_id } => {
                 let Some(stream) = self.streams.remove(&operation_id) else {
                     return;
@@ -142,6 +157,7 @@ impl Timelines {
             .await
             .map_err(|error| client_error_parts(Lang::En, error).1)?;
         self.subscribed.clear();
+        self.terminals_subscription = None;
         self.client = Some(client);
         Ok(())
     }
@@ -149,12 +165,16 @@ impl Timelines {
     fn disconnect(&mut self) {
         self.client = None;
         self.subscribed.clear();
+        self.terminals_subscription = None;
         self.restoring = true;
     }
 
     /// Subscribes the watched agents this connection does not stream yet, then reports each of
     /// their streams as ready, or as restored after a lost connection.
     async fn subscribe_missing(&mut self) {
+        if self.observe_terminals().await.is_err() {
+            return self.disconnect();
+        }
         let mut missing: Vec<String> = self
             .streams
             .values()
@@ -213,6 +233,29 @@ impl Timelines {
             .observe_timeline(agents)
             .await?
             .and_then(|observed| observed.subscription_id))
+    }
+
+    /// Only a broken connection is an error; a host that cannot list its terminals is reported.
+    async fn observe_terminals(&mut self) -> Result<(), ClientError> {
+        let (Some(client), Some(commands), None) = (
+            &mut self.client,
+            &self.terminals,
+            &self.terminals_subscription,
+        ) else {
+            return Ok(());
+        };
+        let (subscription, terminals) = match client.observe_terminals(None, None).await {
+            Ok(observed) => {
+                let host = client.server_info().server_id.as_str().to_owned();
+                let terminals = terminal_entities(&host, observed.snapshot.terminals);
+                (observed.subscription_id, Ok(terminals))
+            }
+            Err(ClientError::Rpc { message, .. }) => (None, Err(message)),
+            Err(error) => return Err(error),
+        };
+        let _ = commands.send(PluginPanelCommand::TerminalsChanged(terminals));
+        self.terminals_subscription = Some(subscription);
+        Ok(())
     }
 
     async fn unsubscribe_unwatched(&mut self, agent_id: &str) {
@@ -277,6 +320,17 @@ impl Timelines {
     }
 
     fn deliver(&self, message: SessionOutboundMessage) {
+        if let SessionOutboundMessage::TerminalsChanged { payload } = message {
+            if let (Some(client), Some(commands), Some(current)) =
+                (&self.client, &self.terminals, &self.terminals_subscription)
+                && payload.subscription_id == *current
+            {
+                let host = client.server_info().server_id.as_str().to_owned();
+                let terminals = Ok(terminal_entities(&host, payload.terminals));
+                let _ = commands.send(PluginPanelCommand::TerminalsChanged(terminals));
+            }
+            return;
+        }
         let Some((agent_id, subscription, payload)) = timeline_update(message) else {
             return;
         };
@@ -292,6 +346,25 @@ impl Timelines {
             }
         }
     }
+}
+
+/// Upstream `PluginTerminalSnapshot`s, without the terminals no workspace owns.
+fn terminal_entities(host: &str, terminals: Vec<paseo_protocol::TerminalListItem>) -> Vec<String> {
+    terminals
+        .into_iter()
+        .filter_map(|terminal| {
+            let workspace = terminal.workspace_id.filter(|id| !id.is_empty())?;
+            let entity = json!({
+                "ref": ["terminal", host, terminal.id],
+                "hostId": host,
+                "workspace": ["workspace", host, workspace],
+                "title": terminal.title.unwrap_or(terminal.name),
+                "createdAt": terminal.created_at.as_value(),
+                "isScript": terminal.is_script == Some(true),
+            });
+            Some(entity.to_string())
+        })
+        .collect()
 }
 
 async fn next_message(
@@ -364,6 +437,31 @@ mod tests {
         assert_eq!(request.whole_turns, Some(true));
         assert!(timeline_request("r1", "agent-1", Value::Null, true).is_ok());
         assert!(timeline_request("r1", "agent-1", json!("tail"), true).is_err());
+    }
+
+    #[test]
+    fn owned_terminals_become_entities() {
+        let item = |value| serde_json::from_value(value).unwrap();
+        let entities = terminal_entities(
+            "host",
+            vec![
+                item(
+                    json!({"id": "t1", "name": "zsh", "title": "build", "workspaceId": "w1",
+                    "createdAt": "2026-12-24T00:00:00.000Z"}),
+                ),
+                item(json!({"id": "t2", "name": "legacy"})),
+            ],
+        );
+        let entities: Vec<Value> = entities
+            .iter()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .collect();
+        assert_eq!(
+            entities,
+            [json!({"ref": ["terminal", "host", "t1"], "hostId": "host",
+                "workspace": ["workspace", "host", "w1"], "title": "build",
+                "createdAt": "2026-12-24T00:00:00.000Z", "isScript": false})]
+        );
     }
 
     #[test]

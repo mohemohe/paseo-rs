@@ -1966,6 +1966,12 @@ pub(crate) fn toggle_help_menu(state: &mut State) {
     state.open_menu = (!open).then_some(ShellMenu::Help);
 }
 
+/// The footer's plugin icons without room on the icon line.
+pub(crate) fn toggle_footer_more_menu(state: &mut State) {
+    let open = state.open_menu == Some(ShellMenu::FooterMore);
+    state.open_menu = (!open).then_some(ShellMenu::FooterMore);
+}
+
 /// A help menu link: closes the menu and opens `url` in the browser (upstream
 /// `openExternalUrl`). Mock mode records the intent.
 pub(crate) fn open_help_link(state: &mut State, url: &str) {

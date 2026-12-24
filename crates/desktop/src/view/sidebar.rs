@@ -234,7 +234,7 @@ pub(crate) fn nav_row_with_icon(
         )
 }
 
-/// A plugin's row above the workspace list.
+/// A sidebar item the user can move or hide: a plugin's, or the footer's usage row.
 pub(super) struct NavItem<'a> {
     /// The key upstream stores the row's order and visibility under.
     pub key: String,
@@ -245,6 +245,7 @@ pub(super) struct NavItem<'a> {
 }
 
 enum NavSource<'a> {
+    Usage,
     Legacy(&'a paseo_plugin_ui::PluginLegacySidebarItem),
     Panel(&'a crate::state::PluginWorkspacePanelSnapshot),
 }
@@ -273,9 +274,66 @@ pub(super) fn nav_items(state: &State) -> Vec<NavItem<'_>> {
                 source,
             )
         });
-    let stored = &state.settings.sidebar_nav_items;
-    let mut items: Vec<_> = legacy
-        .chain(panels)
+    arrange(
+        state,
+        &state.settings.sidebar_nav_items,
+        legacy.chain(panels),
+    )
+}
+
+/// The footer's usage row, plugin rows and plugin icons in display order, hidden ones included.
+pub(super) fn footer_items(state: &State) -> Vec<NavItem<'_>> {
+    let panels = state
+        .plugin_surfaces
+        .iter()
+        .filter(|panel| {
+            matches!(
+                panel.location.as_str(),
+                "sidebarFooter" | "sidebarFooterIcon"
+            )
+        })
+        .map(|panel| {
+            let source = NavSource::Panel(panel);
+            (
+                panel.plugin_id.as_str(),
+                &panel.panel_id,
+                &panel.title,
+                source,
+            )
+        });
+    let stored = &state.settings.sidebar_footer_items;
+    let mut items = arrange(state, stored, panels);
+    let usage = NavItem {
+        key: "usage".into(),
+        title: tr(state.settings.lang(), "使用状況"),
+        visible: state.settings.usage_in_sidebar(),
+        plugin_id: "",
+        source: NavSource::Usage,
+    };
+    // Built-in rows without a stored place lead the plugins' (upstream `resolveSidebarNavItems`).
+    let place = |key: &str| {
+        let place = stored.iter().position(|stored| stored.key == key);
+        place.unwrap_or(usize::MAX)
+    };
+    let usage_place = place("usage");
+    let at = items.partition_point(|item| place(&item.key) < usage_place);
+    items.insert(at, usage);
+    items
+}
+
+impl NavItem<'_> {
+    /// Drawn on the footer's icon line rather than as a row.
+    pub(super) fn is_icon(&self) -> bool {
+        matches!(self.source, NavSource::Panel(panel) if panel.location == "sidebarFooterIcon")
+    }
+}
+
+fn arrange<'a>(
+    state: &State,
+    stored: &[crate::preferences::SidebarFooterItem],
+    items: impl Iterator<Item = (&'a str, &'a String, &'a String, NavSource<'a>)>,
+) -> Vec<NavItem<'a>> {
+    let mut items: Vec<_> = items
         .map(|(plugin_id, id, title, source)| {
             let key = format!("plugin:{plugin_id}:{id}");
             let visible = stored
@@ -312,6 +370,7 @@ fn nav_rows(state: &State, t: &Theme) -> Option<El> {
                 t,
             )),
             NavSource::Panel(panel) => crate::plugin_view::sidebar_item(state, panel, t),
+            NavSource::Usage => None,
         })
         .collect();
     (!rows.is_empty()).then(|| {
@@ -2695,8 +2754,42 @@ fn footer_button(key: &str, glyph: &'static Icon, label: &str, size: f32, t: &Th
         )
 }
 
-/// The footer: the usage row, then upstream's icon line (add project, hosts, schedules and
-/// archived on the left; help and settings on the right).
+/// The fixed buttons on the footer's icon line.
+const FOOTER_BUTTONS: usize = 6;
+
+fn footer_more_menu(
+    state: &State,
+    icons: &[crate::plugin_view::FooterIcon<'_>],
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let label = tr(state.settings.lang(), "その他のアクション");
+    let open = state.open_menu == Some(ShellMenu::FooterMore);
+    let trigger = footer_button(
+        "sidebar-footer-more",
+        &icons::CHEVRON_UP,
+        label,
+        metrics::ICON_MD,
+        t,
+    )
+    .expanded(open)
+    .on_press(sidebar_actions::toggle_footer_more_menu);
+    let mut menu = Menu::new("sidebar-footer-more-menu")
+        .label(label)
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopEnd)
+        .min_width(200.0);
+    for icon in icons {
+        menu = menu.item(icon.menu_item(state, t));
+    }
+    menu.on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
+}
+
+/// The footer: the usage and plugin rows, then upstream's icon line (add project, hosts, schedules and
+/// archived and plugin icons on the left; help and settings on the right).
 fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let add_project = footer_button(
@@ -2730,7 +2823,32 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             .is_some_and(|center| center.tab == CommandTab::Archived),
     )
     .on_press_tx(command_center::open_archived);
-    let usage = usage_item(state, t, kit, layer);
+    let mut item_rows = Vec::new();
+    let mut plugin_icons = Vec::new();
+    for item in footer_items(state).into_iter().filter(|item| item.visible) {
+        match item.source {
+            NavSource::Usage => item_rows.extend(usage_item(state, t, kit, layer)),
+            NavSource::Panel(panel) if item.is_icon() => {
+                plugin_icons.extend(crate::plugin_view::FooterIcon::of(panel));
+            }
+            NavSource::Panel(panel) => {
+                item_rows.extend(crate::plugin_view::sidebar_item(state, panel, t));
+            }
+            NavSource::Legacy(_) => {}
+        }
+    }
+    // Icons that do not fit move behind a caret, the last one first (upstream
+    // `resolveSidebarFooterLayout`).
+    let gap = 2.0;
+    let slots =
+        ((state.visible_sidebar_width() - 16.0 + gap) / (metrics::TOOLBAR_BUTTON + gap)) as usize;
+    let free = slots.saturating_sub(FOOTER_BUTTONS);
+    let hidden = if plugin_icons.len() > free {
+        plugin_icons.split_off(free.saturating_sub(1))
+    } else {
+        Vec::new()
+    };
+    let more = (!hidden.is_empty()).then(|| footer_more_menu(state, &hidden, t, kit, layer));
     let help = help_menu(state, t, kit, layer);
     let icons_line = row()
         .key("sidebar-footer-icons")
@@ -2738,14 +2856,16 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(40.0)
         .px(8.0)
         .py(6.0)
-        .gap(2.0)
+        .gap(gap)
         .center_y()
         .child(add_project)
         .child(host_picker(state, t, kit, layer))
         .child(schedules)
         .child(archived)
+        .children(plugin_icons.iter().map(|icon| icon.button(state, t)))
         .child(spacer())
         .child(help)
+        .children(more)
         .child(
             footer_button(
                 "sidebar-settings",
@@ -2757,15 +2877,18 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             .on_press(open_settings),
         );
     let mut footer = col().key("sidebar-footer").w_full().pt(1.0);
-    let rows = |key: &str, child: El| col().key(key).w_full().px(8.0).py(6.0).mb(1.0).child(child);
+    let rows = |key: &str, children: Vec<El>| {
+        let rows = col().key(key).w_full().px(8.0).py(6.0).mb(1.0).gap(4.0);
+        rows.children(children)
+    };
     if let Some(callout) = super::update::callout(state, t) {
         footer.push_child(callout);
     }
-    if let Some(usage) = usage {
-        footer.push_child(rows("sidebar-footer-rows", usage));
+    if !item_rows.is_empty() {
+        footer.push_child(rows("sidebar-footer-rows", item_rows));
     }
     if let Some(update_row) = super::update::release_row(state, t) {
-        footer.push_child(rows("sidebar-footer-update", update_row));
+        footer.push_child(rows("sidebar-footer-update", vec![update_row]));
     }
     footer.child(icons_line)
 }

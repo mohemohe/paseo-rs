@@ -111,6 +111,8 @@ pub(crate) enum RegistrationKind {
     WorkspacePanel,
     Screen,
     SidebarHeaderItem,
+    SidebarFooterItem,
+    SidebarFooterIcon,
     LegacySidebarItem,
     WorkspaceRowBadgeItem,
     SettingsScreen,
@@ -342,6 +344,7 @@ pub(crate) struct PluginClientHostState {
     pub warned_popover: bool,
     pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
     pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
+    pub sidebar_footer_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarFooterItem>>,
     pub legacy_sidebar_items: BTreeMap<u64, crate::PluginLegacySidebarItem>,
     pub workspace_row_badge_items:
         BTreeMap<u64, ComponentRegistration<crate::PluginWorkspaceRowBadgeItem>>,
@@ -371,6 +374,7 @@ pub(crate) struct PluginClientHostState {
     /// The mounted components that read it, and the kinds they read.
     pub entity_readers: BTreeMap<u64, BTreeSet<&'static str>>,
     pub find_entity: Option<JsFunction>,
+    pub terminals_observed: bool,
     pub workspace_layouts: BTreeMap<String, JsObject>,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
     pub settings_generations: BTreeMap<String, u64>,
@@ -401,6 +405,7 @@ impl PluginClientHostState {
             warned_popover: false,
             screens: BTreeMap::new(),
             sidebar_header_items: BTreeMap::new(),
+            sidebar_footer_items: BTreeMap::new(),
             legacy_sidebar_items: BTreeMap::new(),
             workspace_row_badge_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
@@ -423,6 +428,7 @@ impl PluginClientHostState {
             client_paseo: None,
             entities: Arc::default(),
             entities_revision: 0,
+            terminals_observed: false,
             entity_readers: BTreeMap::new(),
             find_entity: None,
             workspace_layouts: BTreeMap::new(),
@@ -455,6 +461,11 @@ impl PluginClientHostState {
             screens: self.screens.values().map(|r| r.metadata.clone()).collect(),
             sidebar_header_items: self
                 .sidebar_header_items
+                .values()
+                .map(|r| r.metadata.clone())
+                .collect(),
+            sidebar_footer_items: self
+                .sidebar_footer_items
                 .values()
                 .map(|r| r.metadata.clone())
                 .collect(),
@@ -546,6 +557,10 @@ impl PluginClientHostState {
         let changed = |kind: &&str| match *kind {
             "workspaces" => old.workspaces != self.entities.workspaces,
             "agents" => old.agents != self.entities.agents,
+            "terminals" => {
+                old.terminals != self.entities.terminals
+                    || old.terminals_error != self.entities.terminals_error
+            }
             _ => old.projects != self.entities.projects,
         };
         let readers = self.entity_readers.iter();
@@ -577,6 +592,7 @@ impl PluginClientHostState {
         self.workspace_panels.clear();
         self.screens.clear();
         self.sidebar_header_items.clear();
+        self.sidebar_footer_items.clear();
         self.legacy_sidebar_items.clear();
         self.workspace_row_badge_items.clear();
         self.settings_screens.clear();
@@ -2048,9 +2064,8 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useRpc", use_rpc as NativeCallback),
         ("useSubscription", use_subscription as NativeCallback),
         ("useAgent", use_agent),
-        ("useTerminals", client_stub_hooks),
         ("useProject", use_project),
-        ("useTerminal", client_stub_hook),
+        ("useTerminal", use_terminal),
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
         ("useComposers", client_stub_hooks),
@@ -2090,6 +2105,7 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         "useWorkspaces",
         "useAgents",
         "useProjects",
+        "useTerminals",
         "useHosts",
         "useComposer",
         "useNewWorkspace",
@@ -2123,6 +2139,7 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
 const CLIENT_UI_COMPONENTS: &[&str] = &[
     "Markdown",
     "SidebarRow",
+    "SidebarFooterIcon",
     "SidebarSeparator",
     "ExternalLink",
     "SettingsSection",
@@ -2189,6 +2206,7 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
     let components = [
         "Markdown",
         "SidebarRow",
+        "SidebarFooterIcon",
         "SidebarSeparator",
         "ExternalLink",
         "SettingsSection",
@@ -4704,6 +4722,9 @@ fn register_surface(
     let kind = *kind;
     let name = match kind {
         RegistrationKind::SidebarHeaderItem => "sidebar header item",
+        RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => {
+            "sidebar footer item"
+        }
         RegistrationKind::WorkspaceRowBadgeItem => "workspace row badge item",
         RegistrationKind::ComposerPillItem => "composer pill item",
         _ => "screen",
@@ -4753,6 +4774,20 @@ fn register_surface(
                     metadata: crate::PluginSidebarHeaderItem {
                         id,
                         title: title.expect("validated sidebar title"),
+                    },
+                    component,
+                },
+            );
+        }
+        RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => {
+            state.sidebar_footer_items.insert(
+                registration_id,
+                ComponentRegistration {
+                    registration_id,
+                    metadata: crate::PluginSidebarFooterItem {
+                        id,
+                        title: title.expect("validated sidebar title"),
+                        icon: kind == RegistrationKind::SidebarFooterIcon,
                     },
                     component,
                 },
@@ -5269,6 +5304,12 @@ fn use_project(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     select_entity(hook, project, args, context)
 }
 
+fn use_terminal(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let hook = next_hook(context)?;
+    let terminal = find_entity("terminals", args.first(), context)?;
+    select_entity(hook, terminal, args, context)
+}
+
 /// The id in a ref, or the string id older plugins pass.
 fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option<String>> {
     let id = match target {
@@ -5358,7 +5399,7 @@ fn select_entity(
 fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let kind = args.first().and_then(JsValue::as_string);
     let kind = kind.map(|kind| kind.to_std_string_escaped());
-    let kinds = ["workspaces", "agents", "projects"];
+    let kinds = ["workspaces", "agents", "projects", "terminals"];
     let state = HostStateHandle::get(context)?;
     let mut state = state.0.borrow_mut();
     if let Some(id) = state.rendering.as_ref().map(|r| r.instance_id)
@@ -5367,6 +5408,9 @@ fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             .find(|known| kind.as_deref() == Some(known))
     {
         state.entity_readers.entry(id).or_default().insert(kind);
+        if kind == "terminals" && !std::mem::replace(&mut state.terminals_observed, true) {
+            crate::types::emit_event(&state.shared, PluginUiEvent::TerminalsObserved);
+        }
     }
     Ok(JsValue::from(state.entities_revision as f64))
 }
@@ -5378,6 +5422,7 @@ fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
         ("workspaces", &entities.workspaces),
         ("agents", &entities.agents),
         ("projects", &entities.projects),
+        ("terminals", &entities.terminals),
     ] {
         let texts = texts
             .iter()
@@ -5385,7 +5430,9 @@ fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
         let texts = JsArray::from_iter(texts, context);
         object.set(JsString::from(kind), texts, true, context)?;
     }
-    Ok(object.into())
+    let error = entities.terminals_error.as_deref().map(JsString::from);
+    let error = error.map_or_else(JsValue::null, JsValue::from);
+    Ok(JsArray::from_iter([object.into(), error], context).into())
 }
 
 /// The id and label of the host this component shows.
@@ -5602,7 +5649,6 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addSlashCommand", add_slash_command),
         ("addChatFooterItem", add_component_contribution),
         ("addSidebarView", add_component_contribution),
-        ("addSidebarFooterItem", add_component_contribution),
         ("addComposerItem", add_component_contribution),
         ("addNewWorkspaceItem", add_component_contribution),
         ("addFilePanel", add_component_contribution),
@@ -5653,6 +5699,8 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
     for (name, kind) in [
         ("addScreen", RegistrationKind::Screen),
         ("addSidebarHeaderItem", RegistrationKind::SidebarHeaderItem),
+        ("addSidebarFooterItem", RegistrationKind::SidebarFooterItem),
+        ("addSidebarFooterIcon", RegistrationKind::SidebarFooterIcon),
         (
             "addWorkspaceRowBadgeItem",
             RegistrationKind::WorkspaceRowBadgeItem,
@@ -5839,6 +5887,10 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             }
             RegistrationKind::SidebarHeaderItem => {
                 let item = state.sidebar_header_items.get_mut(&id);
+                item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => {
+                let item = state.sidebar_footer_items.get_mut(&id);
                 item.map(|item| &mut item.metadata.title)
             }
             RegistrationKind::LegacySidebarItem => {
@@ -6660,6 +6712,11 @@ fn ensure_unique_contribution(
                 .any(|r| r.metadata.id == id)
                 || state.legacy_sidebar_items.values().any(|r| r.id == id)
         }
+        // Rows and icons share the footer's ids.
+        RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => state
+            .sidebar_footer_items
+            .values()
+            .any(|r| r.metadata.id == id),
         RegistrationKind::WorkspaceRowBadgeItem => state
             .workspace_row_badge_items
             .values()
@@ -7034,6 +7091,8 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::TimelineRenderer
         | RegistrationKind::Screen
         | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::SidebarFooterItem
+        | RegistrationKind::SidebarFooterIcon
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
@@ -7041,6 +7100,7 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
             state.screens.remove(&id);
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
+            state.sidebar_footer_items.remove(&id);
             state.legacy_sidebar_items.remove(&id);
             state.workspace_row_badge_items.remove(&id);
             state
@@ -7195,6 +7255,8 @@ fn registration_update(
         }
         RegistrationKind::Screen
         | RegistrationKind::SidebarHeaderItem
+        | RegistrationKind::SidebarFooterItem
+        | RegistrationKind::SidebarFooterIcon
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem => {

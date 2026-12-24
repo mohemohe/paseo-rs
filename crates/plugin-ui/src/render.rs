@@ -384,6 +384,7 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "Modal" => HostComponentKind::Modal,
         "Markdown" => HostComponentKind::Markdown,
         "SidebarRow" => HostComponentKind::SidebarRow,
+        "SidebarFooterIcon" => HostComponentKind::SidebarFooterIcon,
         "ExternalLink" => HostComponentKind::ExternalLink,
         "SettingsSection" | "SettingsGroup" => HostComponentKind::SettingsSection,
         "SettingsCard" => HostComponentKind::SettingsCard,
@@ -444,6 +445,157 @@ fn neutralize_row_badge(
     })
 }
 
+/// Puts a declared `icon` into `props`; one that is a component becomes the returned children.
+#[allow(clippy::too_many_arguments)]
+fn component_icon(
+    source: &JsObject,
+    props: &mut BTreeMap<String, Value>,
+    size: i32,
+    instance_id: u64,
+    context: &mut Context,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<Vec<NeutralNode>, JsError> {
+    let mut children = Vec::new();
+    if let Some(icon) = crate::host::parse_component_icon(source, context)? {
+        props.insert("icon".to_owned(), serde_json::json!(icon));
+    } else {
+        let icon = source.get(js_string!("icon"), context)?;
+        if crate::host::component_function(&icon, context)?.is_some() {
+            let color = {
+                let handle = HostStateHandle::get(context)?;
+                let state = handle.0.borrow();
+                state
+                    .instances
+                    .get(&instance_id)
+                    .and_then(|instance| instance.input.theme.colors.get("foregroundMuted"))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let attribute = boa_engine::property::Attribute::all();
+            let icon_props = ObjectInitializer::new(context)
+                .property(js_string!("size"), size, attribute)
+                .property(
+                    js_string!("color"),
+                    boa_engine::JsString::from(color),
+                    attribute,
+                )
+                .build();
+            let element = ObjectInitializer::new(context)
+                .property(js_string!("type"), icon, attribute)
+                .property(js_string!("props"), icon_props, attribute)
+                .build();
+            neutralize_child(
+                element.into(),
+                instance_id,
+                context,
+                &mut children,
+                depth,
+                &child_path(path, 0),
+                event_handlers,
+            )?;
+        }
+    }
+    Ok(children)
+}
+
+/// Upstream `SidebarFooterIcon`: one button on the footer's icon line.
+fn neutralize_footer_icon(
+    source: &JsObject,
+    key: Option<String>,
+    instance_id: u64,
+    context: &mut Context,
+    depth: usize,
+    path: &str,
+    event_handlers: &mut BTreeMap<u64, JsFunction>,
+) -> Result<NeutralNode, JsError> {
+    fn text(
+        source: &JsObject,
+        name: &str,
+        context: &mut Context,
+    ) -> Result<Option<String>, JsError> {
+        Ok(source
+            .get(boa_engine::JsString::from(name), context)?
+            .as_string()
+            .map(|value| value.to_std_string_escaped()))
+    }
+    let title = sidebar_footer_item(instance_id, context)?
+        .filter(|item| item.icon)
+        .ok_or_else(|| {
+            boa_engine::JsNativeError::error()
+                .with_message("SidebarFooterIcon must render inside addSidebarFooterIcon")
+        })?
+        .title;
+    let label = text(source, "label", context)?
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(title);
+    let active = source.get(js_string!("active"), context)?.to_boolean();
+    let mut props = BTreeMap::from([
+        ("label".to_owned(), Value::String(label.clone())),
+        ("active".to_owned(), Value::Bool(active)),
+    ]);
+    let mut spoken = String::new();
+    if let Some(badge) = source.get(js_string!("badge"), context)?.as_object()
+        && let Some(value) = text(&badge, "text", context)?.filter(|value| !value.trim().is_empty())
+    {
+        spoken = text(&badge, "accessibilityLabel", context)?
+            .unwrap_or_else(|| value.clone())
+            .trim()
+            .to_owned();
+        props.insert("badge".to_owned(), Value::String(value));
+        let tone = text(&badge, "tone", context)?.unwrap_or_else(|| "accent".to_owned());
+        props.insert("badgeTone".to_owned(), Value::String(tone));
+    }
+    let children = component_icon(
+        source,
+        &mut props,
+        16,
+        instance_id,
+        context,
+        depth,
+        path,
+        event_handlers,
+    )?;
+    let mut events = BTreeMap::new();
+    if let Some(press) = source
+        .get(js_string!("onPress"), context)?
+        .as_object()
+        .and_then(JsFunction::from_object)
+    {
+        let id = register_event_handler(instance_id, press, context, event_handlers)?;
+        events.insert("onPress".to_owned(), id);
+    }
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::SidebarFooterIcon,
+        key,
+        props,
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label: Some(if spoken.is_empty() {
+            label
+        } else {
+            format!("{label}, {spoken}")
+        }),
+        events,
+        children,
+    })
+}
+
+fn sidebar_footer_item(
+    instance_id: u64,
+    context: &mut Context,
+) -> Result<Option<crate::PluginSidebarFooterItem>, JsError> {
+    let handle = HostStateHandle::get(context)?;
+    let state = handle.0.borrow();
+    Ok(state
+        .instances
+        .get(&instance_id)
+        .and_then(|instance| state.sidebar_footer_items.get(&instance.registration_id))
+        .map(|item| item.metadata.clone()))
+}
+
 /// A pill's text, state and press. A component icon is drawn into its only child.
 fn neutralize_composer_pill(
     source: &JsObject,
@@ -474,46 +626,16 @@ fn neutralize_composer_pill(
             .to_boolean();
         props.insert(name.to_owned(), Value::Bool(on));
     }
-    let mut children = Vec::new();
-    if let Some(icon) = crate::host::parse_component_icon(source, context)? {
-        props.insert("icon".to_owned(), serde_json::json!(icon));
-    } else {
-        let icon = source.get(js_string!("icon"), context)?;
-        if crate::host::component_function(&icon, context)?.is_some() {
-            let color = {
-                let handle = HostStateHandle::get(context)?;
-                let state = handle.0.borrow();
-                state
-                    .instances
-                    .get(&instance_id)
-                    .and_then(|instance| instance.input.theme.colors.get("foregroundMuted"))
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let attribute = boa_engine::property::Attribute::all();
-            let icon_props = ObjectInitializer::new(context)
-                .property(js_string!("size"), 14, attribute)
-                .property(
-                    js_string!("color"),
-                    boa_engine::JsString::from(color),
-                    attribute,
-                )
-                .build();
-            let element = ObjectInitializer::new(context)
-                .property(js_string!("type"), icon, attribute)
-                .property(js_string!("props"), icon_props, attribute)
-                .build();
-            neutralize_child(
-                element.into(),
-                instance_id,
-                context,
-                &mut children,
-                depth,
-                &child_path(path, 0),
-                event_handlers,
-            )?;
-        }
-    }
+    let children = component_icon(
+        source,
+        &mut props,
+        14,
+        instance_id,
+        context,
+        depth,
+        path,
+        event_handlers,
+    )?;
     let mut events = BTreeMap::new();
     if let Some(press) = source
         .get(js_string!("onPress"), context)?
@@ -570,7 +692,26 @@ fn neutralize_element(
         .as_object()
         .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()));
     let mut props = BTreeMap::new();
+    if component == HostComponentKind::SidebarFooterIcon {
+        return neutralize_footer_icon(
+            &props_object,
+            key,
+            instance_id,
+            context,
+            depth,
+            path,
+            event_handlers,
+        );
+    }
     if component == HostComponentKind::SidebarRow {
+        let footer = sidebar_footer_item(instance_id, context)?;
+        if footer.as_ref().is_some_and(|item| item.icon) {
+            return Err(boa_engine::JsNativeError::error()
+                .with_message(
+                    "SidebarRow cannot render inside addSidebarFooterIcon; use SidebarFooterIcon",
+                )
+                .into());
+        }
         let handle = HostStateHandle::get(context)?;
         let title = {
             let state = handle.0.borrow();
@@ -579,6 +720,7 @@ fn neutralize_element(
                 .get(&instance_id)
                 .and_then(|i| state.sidebar_header_items.get(&i.registration_id))
                 .map(|item| item.metadata.title.clone())
+                .or(footer.map(|item| item.title))
                 .unwrap_or_default()
         };
         let label = props_object

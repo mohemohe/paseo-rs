@@ -166,10 +166,14 @@ pub(crate) enum PluginPanelCommand {
         /// What the entity hooks read, unless this change cannot affect it.
         entities: Option<Arc<PluginEntities>>,
     },
+    /// Every terminal of the host as `PluginEntities` holds them, or why it cannot list them.
+    TerminalsChanged(Result<Vec<String>, String>),
     CompactChanged(bool),
     NavigationChanged {
         current_screen: Option<PluginScreenRoute>,
         sidebar_visible: bool,
+        /// `AppSettings::hidden_sidebar_items`.
+        hidden_items: crate::preferences::HiddenSidebarItems,
     },
     WorkspaceChanged {
         theme: crate::theme::PluginTheme,
@@ -229,6 +233,7 @@ impl PluginPanelSupervisor {
         let home = home.to_owned();
         let server_id = server_id.to_owned();
         let (commands, command_receiver) = channel();
+        let own_commands = commands.clone();
         let (done, done_receiver) = channel();
         let thread = thread::Builder::new()
             .name("paseo-desktop-plugin-panels".to_owned())
@@ -239,6 +244,7 @@ impl PluginPanelSupervisor {
                 }
                 supervisor.lang = lang;
                 supervisor.timelines = timelines;
+                supervisor.own_commands = Some(own_commands);
                 supervisor.server_id = server_id;
                 supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load_for_window(
                     home.join("desktop/plugin-settings.json"),
@@ -509,10 +515,13 @@ struct SupervisorState {
     current_screen: Option<PluginScreenRoute>,
     compact: bool,
     sidebar_visible: bool,
+    hidden_items: crate::preferences::HiddenSidebarItems,
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
     composer: ComposerMount,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
+    /// Where the host's terminals are reported, until a plugin first asks for them.
+    own_commands: Option<Sender<PluginPanelCommand>>,
 }
 
 impl SupervisorState {
@@ -549,10 +558,12 @@ impl SupervisorState {
             current_screen: None,
             compact: false,
             sidebar_visible: true,
+            hidden_items: BTreeSet::new(),
             workspace_input: None,
             open_panels: BTreeSet::new(),
             composer: ComposerMount::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
+            own_commands: None,
         }
     }
 
@@ -574,6 +585,17 @@ impl SupervisorState {
             }
         }
         self.shutdown_all_runtimes();
+    }
+
+    fn replace_entities(&mut self, entities: PluginEntities) {
+        if *self.entities == entities {
+            return;
+        }
+        self.entities = Arc::new(entities);
+        // Trees of components that read them arrive through `drain_runtime_events`.
+        for runtime in self.entries.values().filter_map(|e| e.runtime.as_ref()) {
+            let _ = runtime.set_entities(self.entities.clone());
+        }
     }
 
     /// Running plugins present their labels and components in the new language.
@@ -657,12 +679,13 @@ impl SupervisorState {
                 workspace_ids,
                 entities,
             } => {
-                if let Some(entities) = entities.filter(|entities| self.entities != *entities) {
-                    self.entities = entities;
-                    // Trees of components that read them arrive through `drain_runtime_events`.
-                    for runtime in self.entries.values().filter_map(|e| e.runtime.as_ref()) {
-                        let _ = runtime.set_entities(self.entities.clone());
-                    }
+                if let Some(entities) = entities {
+                    let mut entities = Arc::unwrap_or_clone(entities);
+                    entities.terminals.clone_from(&self.entities.terminals);
+                    entities
+                        .terminals_error
+                        .clone_from(&self.entities.terminals_error);
+                    self.replace_entities(entities);
                 }
                 let changed = {
                     let mut current = lock(&self.workspace_ids);
@@ -674,6 +697,14 @@ impl SupervisorState {
                 if changed && self.render_all_row_badges(false) {
                     self.emit_snapshot();
                 }
+            }
+            PluginPanelCommand::TerminalsChanged(terminals) => {
+                let mut entities = (*self.entities).clone();
+                (entities.terminals, entities.terminals_error) = match terminals {
+                    Ok(terminals) => (terminals, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                self.replace_entities(entities);
             }
             PluginPanelCommand::CompactChanged(compact) => {
                 if self.compact != compact {
@@ -687,9 +718,13 @@ impl SupervisorState {
             PluginPanelCommand::NavigationChanged {
                 current_screen,
                 sidebar_visible,
+                hidden_items,
             } => {
-                if self.current_screen != current_screen || self.sidebar_visible != sidebar_visible
+                if self.current_screen != current_screen
+                    || self.sidebar_visible != sidebar_visible
+                    || self.hidden_items != hidden_items
                 {
+                    self.hidden_items = hidden_items;
                     self.current_screen = current_screen;
                     self.sidebar_visible = sidebar_visible;
                     self.render_all_panels(RenderScope::Navigation);
@@ -1363,6 +1398,14 @@ impl SupervisorState {
                 .into_iter()
                 .map(|item| surface(&item.id, item.title, "sidebar")),
         );
+        contributions.extend(registered.sidebar_footer_items.into_iter().map(|item| {
+            let location = if item.icon {
+                "sidebarFooterIcon"
+            } else {
+                "sidebarFooter"
+            };
+            surface(&item.id, item.title, location)
+        }));
         contributions.extend(registered.settings_screens.into_iter().map(|screen| {
             paseo_plugin_ui::WorkspacePanelContribution {
                 id: screen.id,
@@ -1396,7 +1439,10 @@ impl SupervisorState {
             }
         }
         let requested = |(target, location): &(PluginPanelTarget, String)| match location.as_str() {
-            "sidebar" => self.sidebar_visible,
+            location if is_sidebar(location) => {
+                let key = format!("plugin:{plugin_id}:{}", target.panel_id);
+                self.sidebar_visible && !self.hidden_items.contains(&(location != "sidebar", key))
+            }
             "screen" => route.is_some_and(|r| r.screen_id == target.panel_id),
             _ => {
                 self.open_panels
@@ -1409,7 +1455,8 @@ impl SupervisorState {
         };
         entry.panels.retain(|key, _| targets.contains_key(key));
         entry.active_panel_instances.retain(|key, active| {
-            if (matches!(key.1.as_str(), "settings" | "screen" | "sidebar")
+            if (matches!(key.1.as_str(), "settings" | "screen")
+                || is_sidebar(&key.1)
                 || active.workspace_id == input.workspace_id)
                 && targets.contains_key(key)
                 && requested(key)
@@ -1418,7 +1465,9 @@ impl SupervisorState {
             }
             let _ = match key.1.as_str() {
                 "screen" => runtime.unmount_screen(active.instance_id),
-                "sidebar" => runtime.unmount_sidebar_header_item(active.instance_id),
+                location if is_sidebar(location) => {
+                    runtime.unmount_sidebar_item(active.instance_id)
+                }
                 _ => runtime.unmount_workspace_panel(active.instance_id),
             };
             false
@@ -1427,16 +1476,16 @@ impl SupervisorState {
             let (target, location) = &key;
             // A sidebar visibility change must not invalidate unrelated panel handlers.
             if matches!(scope, RenderScope::Navigation)
-                && !matches!(location.as_str(), "screen" | "sidebar")
+                && !(location == "screen" || is_sidebar(location))
             {
                 continue;
             }
             let mut input = input.clone();
-            if matches!(location.as_str(), "settings" | "screen" | "sidebar") {
+            if matches!(location.as_str(), "settings" | "screen") || is_sidebar(location) {
                 input.workspace_id.clear();
                 input.workspace_name.clear();
             }
-            if matches!(location.as_str(), "screen" | "sidebar") {
+            if location == "screen" || is_sidebar(location) {
                 input.layout.compact = self.compact;
             }
             input.location.clone_from(location);
@@ -1472,9 +1521,13 @@ impl SupervisorState {
                 continue;
             }
             let result = match location.as_str() {
-                "sidebar" => {
+                location if is_sidebar(location) => {
                     input.current_screen = route.map(|r| (r.screen_id.clone(), r.params.clone()));
-                    runtime.render_sidebar_header_item(&target.panel_id, input.clone())
+                    if location == "sidebar" {
+                        runtime.render_sidebar_header_item(&target.panel_id, input.clone())
+                    } else {
+                        runtime.render_sidebar_footer_item(&target.panel_id, input.clone())
+                    }
                 }
                 "screen" => {
                     let Some(route) = route else { continue };
@@ -1497,13 +1550,13 @@ impl SupervisorState {
                     );
                 }
                 Err(error) => {
-                    if matches!(location.as_str(), "screen" | "sidebar") {
+                    if location == "screen" || is_sidebar(location) {
                         panel.tree = None;
                         if let Some(active) = entry.active_panel_instances.remove(&key) {
                             let _ = if location == "screen" {
                                 runtime.unmount_screen(active.instance_id)
                             } else {
-                                runtime.unmount_sidebar_header_item(active.instance_id)
+                                runtime.unmount_sidebar_item(active.instance_id)
                             };
                         }
                     }
@@ -1663,6 +1716,13 @@ impl SupervisorState {
                         changed = true;
                     }
                     PluginUiEvent::ComposerPillsChanged => render_composer = true,
+                    PluginUiEvent::TerminalsObserved => {
+                        // Once per host: every plugin reads the same list.
+                        if let Some(commands) = self.own_commands.take() {
+                            let request = PluginTimelineCommand::ObserveTerminals(commands);
+                            let _ = self.timelines.send(request);
+                        }
+                    }
                     PluginUiEvent::ComposerPillFailed { message } => {
                         self.emit_composer(PluginComposerEvent::Failed(message));
                     }
@@ -1897,7 +1957,8 @@ impl SupervisorState {
                         .panels
                         .values()
                         .filter(|p| {
-                            !matches!(p.location.as_str(), "settings" | "sidebar" | "screen")
+                            !matches!(p.location.as_str(), "settings" | "screen")
+                                && !is_sidebar(&p.location)
                         })
                         .chain(contributions.screens.iter().filter_map(|screen| {
                             entry
@@ -1912,6 +1973,21 @@ impl SupervisorState {
                                     entry
                                         .panels
                                         .get(&(item.id.as_str().into(), "sidebar".into()))
+                                }),
+                        )
+                        .chain(
+                            contributions
+                                .sidebar_footer_items
+                                .iter()
+                                .filter_map(|item| {
+                                    let location = if item.icon {
+                                        "sidebarFooterIcon"
+                                    } else {
+                                        "sidebarFooter"
+                                    };
+                                    entry
+                                        .panels
+                                        .get(&(item.id.as_str().into(), location.into()))
                                 }),
                         )
                         .chain(contributions.settings_screens.iter().filter_map(|screen| {
@@ -1972,6 +2048,12 @@ impl SupervisorState {
             }
         }
     }
+}
+
+/// Where a plugin's sidebar items are drawn: rows above the workspace list, rows above the footer's
+/// icon line, and icons on that line.
+pub(crate) fn is_sidebar(location: &str) -> bool {
+    matches!(location, "sidebar" | "sidebarFooter" | "sidebarFooterIcon")
 }
 
 fn surface(id: &str, title: String, location: &str) -> paseo_plugin_ui::WorkspacePanelContribution {
@@ -2911,6 +2993,7 @@ mod tests {
         let nav = |current_screen, sidebar_visible| PluginPanelCommand::NavigationChanged {
             current_screen,
             sidebar_visible,
+            hidden_items: BTreeSet::new(),
         };
         state.process_command(nav(Some(route.clone()), true));
         assert!(active(&state));
@@ -2945,6 +3028,23 @@ mod tests {
                 assert_eq!(props["label"], expected.to_string());
             }
         }
+        let hide = |hidden: &[&str]| PluginPanelCommand::NavigationChanged {
+            current_screen: Some(route.clone()),
+            sidebar_visible: true,
+            hidden_items: hidden
+                .iter()
+                .map(|id| (false, format!("plugin:{ID}:{id}")))
+                .collect(),
+        };
+        state.process_command(hide(&["z"]));
+        assert!(
+            !state.entries[ID]
+                .active_panel_instances
+                .contains_key(&key("sidebar"))
+        );
+        assert!(state.entries[ID].panels[&key("sidebar")].tree.is_none());
+        state.process_command(hide(&[]));
+        assert!(active(&state));
         let mut missing = route.clone();
         missing.params.insert("name".into(), "Missing".into());
         state.process_command(nav(Some(missing), true));

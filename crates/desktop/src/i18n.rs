@@ -449,6 +449,7 @@ static EN: &[(&str, &str)] = &[
     ("すべてリセット", "Reset all"),
     ("すべて表示", "Show all"),
     ("そのワークスペース", "its workspaces"),
+    ("その他のアクション", "More actions"),
     ("その他のオプション", "More options"),
     ("その他のツールを1回使用", "used 1 other tool"),
     ("その他のツールを{0}回使用", "used {0} other tools"),

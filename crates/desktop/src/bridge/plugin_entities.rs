@@ -70,6 +70,7 @@ pub(super) fn plugin_entities(directory: &DirectoryState) -> PluginEntities {
         workspaces,
         agents,
         projects: projects.collect(),
+        ..PluginEntities::default()
     }
 }
 

@@ -24,13 +24,17 @@
         left.length === right.length && left.every((item, index) => item === right[index]);
 
     let seen;
+    let terminalsError = null;
     const kinds = {};
     /** The entities of `kind`; one the host did not change stays the same object. */
     function list(kind) {
         const now = revision(kind);
         if (seen !== now) {
             seen = now;
-            const texts = read();
+            // By index: a plugin may have hooked the array iterator.
+            const published = read();
+            const texts = published[0];
+            terminalsError = published[1];
             for (const name of Object.keys(texts)) {
                 const old = kinds[name] ?? { byText: new Map(), items: Object.freeze([]) };
                 const byText = new Map(
@@ -42,6 +46,7 @@
                 };
             }
         }
+        if (kind === "terminals" && terminalsError !== null) throw new Error(terminalsError);
         return kinds[kind]?.items ?? [];
     }
 
@@ -123,6 +128,7 @@
         useWorkspaces: collection("workspaces"),
         useAgents: collection("agents"),
         useProjects: collection("projects"),
+        useTerminals: collection("terminals"),
         /** The one host this plugin runs for, which is connected while its components show. */
         useHosts() {
             const [serverId, label] = readHost();

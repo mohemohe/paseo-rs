@@ -1027,6 +1027,8 @@ pub enum BridgeCommand {
     PluginNavigation {
         sidebar_visible: bool,
         current_screen: Option<crate::state::PluginScreenRoute>,
+        /// `AppSettings::hidden_sidebar_items`.
+        hidden_items: crate::preferences::HiddenSidebarItems,
     },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
@@ -9335,11 +9337,12 @@ async fn run_connected(
                                         supervisor.send(PluginPanelCommand::CompactChanged(compact));
                                     }
                                 }
-                                Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
+                                Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen, hidden_items }) => {
                                     if let Some(supervisor) = &plugin_panels {
                                         supervisor.send(PluginPanelCommand::NavigationChanged {
                                             sidebar_visible,
                                             current_screen,
+                                            hidden_items,
                                         });
                                     }
                                 }
@@ -12402,7 +12405,7 @@ async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> V
     let registry = match client.request(request, &request_id).await {
         Ok(SessionOutboundMessage::PluginRegistryListResponse { payload }) => {
             let index = payload.index;
-            let categories: BTreeMap<String, String> = index
+            let categories: Vec<(String, String)> = index
                 .categories
                 .iter()
                 .map(|category| (category.slug.clone(), category.label.clone()))
@@ -12737,7 +12740,7 @@ fn plugin_log_entry(entry: paseo_protocol::PluginLogEntry) -> PluginLogEntry {
 
 fn plugin_registry_entry(
     listing: paseo_protocol::PluginListing,
-    categories: &BTreeMap<String, String>,
+    categories: &[(String, String)],
     review_policy_url: Option<&str>,
 ) -> crate::state::PluginRegistryEntry {
     let scorecard = listing.extra.get("scorecardSummary");
@@ -12788,10 +12791,16 @@ fn plugin_registry_entry(
             .categories
             .iter()
             .map(|slug| {
-                categories
-                    .get(slug)
-                    .cloned()
-                    .unwrap_or_else(|| slug.clone())
+                let known = categories.iter().find(|(known, _)| known == slug);
+                known.map_or(slug, |(_, label)| label).clone()
+            })
+            .collect(),
+        category_ranks: listing
+            .categories
+            .iter()
+            .map(|slug| {
+                let place = categories.iter().position(|(known, _)| known == slug);
+                place.unwrap_or(usize::MAX)
             })
             .collect(),
         artifact_kind: listing.artifact.kind.clone(),
@@ -12986,7 +12995,7 @@ fn plugin_registry_listing_and_detail_map_scorecard_history_and_author_facts() {
         }
     }))
     .unwrap();
-    let categories = BTreeMap::from([("providers".to_owned(), "Providers".to_owned())]);
+    let categories = [("providers".to_owned(), "Providers".to_owned())];
     let entry = plugin_registry_entry(listing, &categories, Some("https://example.com/review"));
     assert_eq!(entry.author.as_deref(), Some("supermomonga"));
     assert_eq!(entry.author_github.as_deref(), Some("supermomonga"));
@@ -13072,7 +13081,7 @@ fn plugin_registry_entry_keeps_listing_translations() {
         "publishedAt": "2026-12-15T00:00:00Z"
     }))
     .unwrap();
-    let entry = plugin_registry_entry(listing, &BTreeMap::new(), None);
+    let entry = plugin_registry_entry(listing, &[], None);
     let ja = entry.translations.get("ja").unwrap();
     assert_eq!(ja.name.as_deref(), Some("トンネル"));
     assert_eq!(ja.description.as_deref(), Some("ポートを公開"));

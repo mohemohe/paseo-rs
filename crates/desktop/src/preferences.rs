@@ -1060,6 +1060,9 @@ impl UsagePrefs {
     }
 }
 
+/// The plugin sidebar items the user hid, each with whether it is the footer's.
+pub(crate) type HiddenSidebarItems = std::collections::BTreeSet<(bool, String)>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
     pub language: String,
@@ -1227,12 +1230,21 @@ impl AppSettings {
     /// Stores the shown rows' order. Rows that are not available now, such as those of a plugin
     /// that is not running, keep their places (upstream `toPreferences`).
     pub(crate) fn set_sidebar_nav_items(&mut self, items: Vec<SidebarFooterItem>) {
+        Self::store_sidebar_items(&mut self.sidebar_nav_items, items);
+    }
+
+    /// The same for the footer's rows and icons.
+    pub(crate) fn set_sidebar_footer_items(&mut self, items: Vec<SidebarFooterItem>) {
+        Self::store_sidebar_items(&mut self.sidebar_footer_items, items);
+    }
+
+    fn store_sidebar_items(stored: &mut Vec<SidebarFooterItem>, items: Vec<SidebarFooterItem>) {
         let available: std::collections::HashSet<_> =
             items.iter().map(|item| item.key.clone()).collect();
         let mut seen = std::collections::HashSet::new();
         let mut remaining = items.into_iter();
         let mut next = Vec::new();
-        for item in std::mem::take(&mut self.sidebar_nav_items) {
+        for item in std::mem::take(stored) {
             if !seen.insert(item.key.clone()) {
                 continue;
             }
@@ -1243,7 +1255,21 @@ impl AppSettings {
             }
         }
         next.extend(remaining);
-        self.sidebar_nav_items = next;
+        *stored = next;
+    }
+
+    pub(crate) fn hidden_sidebar_items(&self) -> HiddenSidebarItems {
+        let lists = [
+            (false, &self.sidebar_nav_items),
+            (true, &self.sidebar_footer_items),
+        ];
+        let hidden = lists.into_iter().flat_map(|(footer, items)| {
+            let hidden = items
+                .iter()
+                .filter(|item| !item.visible && item.key.starts_with("plugin:"));
+            hidden.map(move |item| (footer, item.key.clone()))
+        });
+        hidden.collect()
     }
 
     pub fn usage_in_sidebar(&self) -> bool {

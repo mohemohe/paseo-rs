@@ -601,25 +601,58 @@ fn rows_with_the_same_workspace_id_on_two_hosts_keep_distinct_keys() {
 }
 
 #[test]
-fn settings_moves_usage_without_reordering_plugins() {
+fn footer_rows_and_icons_move_among_their_own_kind() {
     use crate::preferences::SidebarFooterItem;
     let mut state = State::default();
-    state.settings.sidebar_footer_items = ["other", "plugin:example"]
-        .map(|key| SidebarFooterItem {
-            key: key.into(),
-            visible: true,
-        })
-        .to_vec();
+    crate::scenes::plugin_footer_scene(&mut state);
+    state.settings.sidebar_footer_items = vec![SidebarFooterItem {
+        key: "plugin:gone:x".into(),
+        visible: false,
+    }];
     open_settings(&mut state);
     let mut rt = runtime(state);
     click(&mut rt, "settings-nav-sidebar");
-    click(&mut rt, "sidebar-nav-move-up-usage");
-    let items = rt.state.prefs.app_settings().sidebar_footer_items;
-    assert_eq!(items[0].key, "usage");
-    assert_eq!(items[1].key, "plugin:example");
+    let shown = |rt: &Runtime<State>| {
+        let items = rt.state.prefs.app_settings().sidebar_footer_items;
+        let items = items.into_iter().map(|item| (item.key, item.visible));
+        items.collect::<Vec<_>>()
+    };
+    let key = |id: &str| format!("plugin:footer-example:{id}");
     click(&mut rt, "sidebar-nav-move-down-usage");
+    click(&mut rt, &format!("sidebar-nav-move-up-{}", key("inbox")));
+    click(&mut rt, &format!("sidebar-nav-toggle-{}", key("alerts")));
     assert_eq!(
-        rt.state.prefs.app_settings().sidebar_footer_items[2].key,
-        "usage"
+        shown(&rt),
+        [
+            ("plugin:gone:x".to_owned(), false),
+            (key("limits"), true),
+            ("usage".to_owned(), true),
+            (key("inbox"), true),
+            (key("alerts"), false),
+            (key("notes"), true),
+        ]
     );
+}
+
+#[test]
+fn footer_icons_without_room_move_behind_the_caret() {
+    let mut state = State::default();
+    crate::scenes::plugin_footer_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let key = |id: &str| format!("sidebar-footer-plugin-footer-example-{id}");
+    let ids = ["alerts", "inbox", "notes"];
+    rt.state.set_sidebar_width(480.);
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-footer-more").is_none());
+    for id in ids {
+        assert!(rt.find(&key(id)).is_some(), "{id}");
+    }
+    rt.update(|state, _| state.set_sidebar_width(264.));
+    rt.frame(0.016);
+    let inline = ids.map(|id| rt.find(&key(id)).is_some());
+    assert_eq!(inline, [true, false, false]);
+    click(&mut rt, "sidebar-footer-more");
+    rt.frame(0.016);
+    assert!(ids.iter().all(|id| rt.find(&key(id)).is_some()));
 }

@@ -165,6 +165,14 @@ pub struct PluginSidebarHeaderItem {
     pub title: String,
 }
 
+/// A row above the footer's icon line, or an icon on it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSidebarFooterItem {
+    pub id: String,
+    pub title: String,
+    pub icon: bool,
+}
+
 /// The pre-0.11 `addSidebarItem`: a sidebar row the app draws itself, opening screen `surface`
 /// under this item's title and icon.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +200,8 @@ pub struct PluginContributions {
     pub screens: Vec<PluginScreen>,
     #[serde(default)]
     pub sidebar_header_items: Vec<PluginSidebarHeaderItem>,
+    #[serde(default)]
+    pub sidebar_footer_items: Vec<PluginSidebarFooterItem>,
     #[serde(default)]
     pub legacy_sidebar_items: Vec<PluginLegacySidebarItem>,
     #[serde(default)]
@@ -268,6 +278,7 @@ pub enum HostComponentKind {
     Modal,
     Markdown,
     SidebarRow,
+    SidebarFooterIcon,
     ExternalLink,
     SettingsSection,
     SettingsCard,
@@ -411,6 +422,8 @@ pub enum PluginUiEvent {
     /// Only composer pills changed: a pill's label may tick several times a second, so this
     /// does not ask for the other surfaces to render again.
     ComposerPillsChanged,
+    /// A component read the host's terminals for the first time.
+    TerminalsObserved,
     /// A plugin opened or closed the popover `surface` for one agent's composer.
     ComposerPopover {
         surface: ComposerSurface,
@@ -505,6 +518,10 @@ pub struct PluginEntities {
     pub workspaces: Vec<String>,
     pub agents: Vec<String>,
     pub projects: Vec<String>,
+    /// Every terminal of the host, or why it cannot list them. Read only once a plugin asked, see
+    /// [`PluginUiEvent::TerminalsObserved`].
+    pub terminals: Vec<String>,
+    pub terminals_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

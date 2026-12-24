@@ -902,7 +902,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::retry_uploads(state);
                     state.notify_selected_agent();
                     // The new supervisor starts on the default visible sidebar.
-                    *state.plugin_navigation.get_mut() = (true, None);
+                    *state.plugin_navigation.get_mut() = (true, None, Default::default());
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
                     state.resume_remote_agent_live();

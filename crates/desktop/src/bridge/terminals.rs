@@ -293,7 +293,7 @@ impl Connection {
                 self.unwatch().await?;
                 match self
                     .client
-                    .observe_terminals(&cwd, Some(&workspace_id))
+                    .observe_terminals(Some(&cwd), Some(&workspace_id))
                     .await
                 {
                     Ok(observed) => {

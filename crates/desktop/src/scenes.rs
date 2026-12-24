@@ -711,6 +711,80 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     open_plugin_panel_tab(state, "local-example", "counter");
 }
 
+/// A plugin's row and icons in the sidebar footer.
+pub(crate) fn plugin_footer_scene(state: &mut State) {
+    default_scene(state);
+    state.live_mode = true;
+    let icon = |name: &str| json!(paseo_plugin_ui::PluginIcon::Named(name.into()));
+    let panel = |id: &str, title: &str, component, mut props: BTreeMap<String, Value>| {
+        props.insert("label".into(), json!(title));
+        let row = component == HostComponentKind::SidebarRow;
+        let location = if row {
+            "sidebarFooter"
+        } else {
+            "sidebarFooterIcon"
+        };
+        PluginWorkspacePanelSnapshot {
+            agent_id: None,
+            locations: vec![location.into()],
+            location: location.into(),
+            plugin_id: "footer-example".into(),
+            panel_id: id.into(),
+            workspace_id: String::new(),
+            title: title.into(),
+            icon: None,
+            tree: Some(NeutralUiTree {
+                panel_id: id.into(),
+                instance_id: 1,
+                revision: 1,
+                root: NeutralNode::Element {
+                    component,
+                    key: None,
+                    props,
+                    style: BTreeMap::new(),
+                    accessibility_role: None,
+                    accessibility_label: Some(title.into()),
+                    events: BTreeMap::from([("onPress".into(), 1)]),
+                    children: vec![],
+                },
+            }),
+            error: None,
+        }
+    };
+    let row = HostComponentKind::SidebarRow;
+    let button = HostComponentKind::SidebarFooterIcon;
+    state.plugin_surfaces = vec![
+        panel(
+            "limits",
+            "Usage limits",
+            row,
+            BTreeMap::from([("icon".into(), icon("Gauge"))]),
+        ),
+        panel(
+            "alerts",
+            "Alerts",
+            button,
+            BTreeMap::from([
+                ("icon".into(), icon("Bell")),
+                ("badge".into(), json!("3")),
+                ("badgeTone".into(), json!("danger")),
+            ]),
+        ),
+        panel(
+            "inbox",
+            "Inbox",
+            button,
+            BTreeMap::from([("icon".into(), icon("Inbox"))]),
+        ),
+        panel(
+            "notes",
+            "Notes",
+            button,
+            BTreeMap::from([("icon".into(), icon("StickyNote"))]),
+        ),
+    ];
+}
+
 /// The CLI scaffold's neutral trees after its greeting mutation succeeds.
 pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
     default_scene(state);
@@ -2046,6 +2120,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("live-plugin-panel", live_plugin_panel_scene),
     ("plugin-provider-icons", plugin_provider_icons_scene),
     ("plugin-greeting-screen", plugin_greeting_screen_scene),
+    ("plugin-footer", plugin_footer_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));

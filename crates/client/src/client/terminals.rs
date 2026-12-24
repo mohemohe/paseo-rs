@@ -182,18 +182,26 @@ impl DaemonClient {
         }
     }
 
-    /// Subscribes to a workspace's terminal list (upstream `observeTerminals`). Later
-    /// `terminals_changed` frames arrive through [`Self::next_frame`].
+    /// Subscribes to a workspace's terminal list, or without a `cwd` to the whole host's (upstream
+    /// `observeTerminals`). Later `terminals_changed` frames arrive through [`Self::next_frame`].
     pub async fn observe_terminals(
         &mut self,
-        cwd: &str,
+        cwd: Option<&str>,
         workspace_id: Option<&str>,
     ) -> Result<ObservedTerminals, ClientError> {
+        if cwd.is_none() && !super::server_feature(&self.server_info, "terminalCollection") {
+            return Err(ClientError::Rpc {
+                request_id: String::new(),
+                request_type: None,
+                message: "Update the host to list terminals across workspaces.".into(),
+                code: None,
+            });
+        }
         let request_id = new_request_id();
         let message =
             SessionInboundMessage::SubscribeTerminals(Box::new(SubscribeTerminalsRequestPayload {
                 request_id: Some(request_id.clone()),
-                cwd: Some(cwd.to_owned()),
+                cwd: cwd.map(str::to_owned),
                 workspace_id: workspace_id.map(str::to_owned),
             }));
         let SessionOutboundMessage::TerminalsChanged { payload } =
@@ -295,11 +303,12 @@ impl DaemonClient {
         title: &str,
     ) -> Result<RenameTerminalResponsePayload, ClientError> {
         let request_id = new_request_id();
-        let message = SessionInboundMessage::RenameTerminal(Box::new(RenameTerminalRequestPayload {
-            terminal_id: terminal_id.to_owned(),
-            title: title.to_owned(),
-            request_id: request_id.clone(),
-        }));
+        let message =
+            SessionInboundMessage::RenameTerminal(Box::new(RenameTerminalRequestPayload {
+                terminal_id: terminal_id.to_owned(),
+                title: title.to_owned(),
+                request_id: request_id.clone(),
+            }));
         match self.request(message, &request_id).await? {
             SessionOutboundMessage::RenameTerminalResponse { payload } => Ok(*payload),
             _ => Err(ClientError::protocol("expected terminal.rename.response")),
@@ -359,7 +368,7 @@ mod tests {
             DaemonClient::connect(&listen, home.path(), Duration::from_secs(5), &identity)
                 .await
                 .unwrap();
-        let observed = client.observe_terminals(&cwd, None).await.unwrap();
+        let observed = client.observe_terminals(Some(&cwd), None).await.unwrap();
         let created = client
             .create_terminal(CreateTerminalOptions {
                 cwd: cwd.clone(),

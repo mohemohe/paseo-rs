@@ -745,7 +745,12 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         rows.push(setting_row(label, None, Some(control), t));
     }
 
-    let header = sidebar_header_rows(state, t);
+    let header = sidebar_item_rows(
+        lang,
+        &super::sidebar::nav_items(state),
+        crate::preferences::AppSettings::set_sidebar_nav_items,
+        t,
+    );
     let header = (!header.is_empty()).then(|| {
         section("settings-sidebar-header", tr(lang, "ヘッダー"), t).child(card(
             "settings-sidebar-header-card",
@@ -765,17 +770,26 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         .child(
             section("settings-sidebar-footer", tr(lang, "フッター"), t).child(card(
                 "settings-sidebar-footer-card",
-                sidebar_footer_rows(state, t),
+                sidebar_item_rows(
+                    lang,
+                    &super::sidebar::footer_items(state),
+                    crate::preferences::AppSettings::set_sidebar_footer_items,
+                    t,
+                ),
                 t,
             )),
         )
 }
 
-/// The plugins' rows above the workspace list, each with its place and visibility.
-fn sidebar_header_rows(state: &State, t: &Theme) -> Vec<El> {
+/// Sidebar items, each with its place and visibility. Footer icons move among themselves: a step
+/// past a row would not change what the footer shows.
+fn sidebar_item_rows(
+    lang: Lang,
+    items: &[super::sidebar::NavItem<'_>],
+    set: fn(&mut crate::preferences::AppSettings, Vec<crate::preferences::SidebarFooterItem>),
+    t: &Theme,
+) -> Vec<El> {
     use crate::preferences::SidebarFooterItem;
-    let lang = state.settings.lang();
-    let items = super::sidebar::nav_items(state);
     let stored: Vec<_> = items
         .iter()
         .map(|item| SidebarFooterItem {
@@ -785,42 +799,47 @@ fn sidebar_header_rows(state: &State, t: &Theme) -> Vec<El> {
         .collect();
     let store = |items: Vec<SidebarFooterItem>| {
         move |state: &mut State| {
-            crate::state::update_settings(state, |settings| {
-                settings.set_sidebar_nav_items(items.clone());
-            });
+            crate::state::update_settings(state, |settings| set(settings, items.clone()));
         }
     };
-    let row = |(index, item): (usize, &super::sidebar::NavItem)| {
-        let mut controls = row().center_y().gap(8.0);
-        if items.len() > 1 {
-            for (up, other) in [
-                (true, index.checked_sub(1)),
-                (false, (index + 1 < items.len()).then_some(index + 1)),
-            ] {
-                let moved = other.map(|other| {
-                    let mut moved = stored.clone();
-                    moved.swap(index, other);
-                    store(moved)
-                });
-                controls.push_child(sidebar_move_button(
-                    lang, &item.key, item.title, up, moved, t,
-                ));
+    let (icons, rows): (Vec<_>, Vec<_>) = (0..items.len()).partition(|&at| items[at].is_icon());
+    let mut result = Vec::new();
+    for held in [rows, icons] {
+        for (place, &index) in held.iter().enumerate() {
+            let item = &items[index];
+            let mut controls = row().center_y().gap(8.0);
+            if held.len() > 1 {
+                for (up, other) in [
+                    (true, place.checked_sub(1)),
+                    (false, (place + 1 < held.len()).then_some(place + 1)),
+                ] {
+                    let moved = other.map(|other| {
+                        let mut moved = stored.clone();
+                        moved.swap(index, held[other]);
+                        store(moved)
+                    });
+                    controls.push_child(sidebar_move_button(
+                        lang, &item.key, item.title, up, moved, t,
+                    ));
+                }
             }
+            let mut toggled = stored.clone();
+            toggled[index].visible = !item.visible;
+            controls.push_child(switch(
+                format!("sidebar-nav-toggle-{}", item.key),
+                item.title,
+                item.visible,
+                false,
+                t,
+                store(toggled),
+            ));
+            result.push(
+                setting_row(item.title, None, Some(controls), t)
+                    .key(format!("sidebar-nav-item-{}", item.key)),
+            );
         }
-        let mut toggled = stored.clone();
-        toggled[index].visible = !item.visible;
-        controls.push_child(switch(
-            format!("sidebar-nav-toggle-{}", item.key),
-            item.title,
-            item.visible,
-            false,
-            t,
-            store(toggled),
-        ));
-        setting_row(item.title, None, Some(controls), t)
-            .key(format!("sidebar-nav-item-{}", item.key))
-    };
-    items.iter().enumerate().map(row).collect()
+    }
+    result
 }
 
 /// Moves a sidebar row one place; disabled without somewhere to go.
@@ -855,77 +874,6 @@ fn sidebar_move_button(
             .on_press(on_press),
         None => button,
     }
-}
-
-// Usage is the sole default footer row. Keep the fixed icon strip out of this
-// list and leave stored plugin entries in their original slots when moving rows.
-fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
-    let lang = state.settings.lang();
-    let mut items = state.settings.sidebar_footer_items.clone();
-    if !items.iter().any(|item| item.key == "usage") {
-        items.push(crate::preferences::SidebarFooterItem {
-            key: "usage".into(),
-            visible: true,
-        });
-    }
-    let mut seen = std::collections::HashSet::new();
-    let positions: Vec<_> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            !item.key.is_empty()
-                && !item.key.starts_with("plugin:")
-                && seen.insert(item.key.as_str())
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let mut rows = Vec::new();
-    for (index, &slot) in positions.iter().enumerate() {
-        let item = &items[slot];
-        let key = item.key.as_str();
-        let usage = key == "usage";
-        let (label, visible) = if usage {
-            (tr(lang, "使用状況"), state.settings.usage_in_sidebar())
-        } else {
-            (key, item.visible)
-        };
-        let mut controls = row().center_y().gap(8.0);
-        for (up, target) in [(true, index.checked_sub(1)), (false, Some(index + 1))] {
-            let destination = target.and_then(|i| positions.get(i)).copied();
-            let on_press = destination.map(|other| {
-                move |state: &mut State| {
-                    crate::state::update_settings(state, |settings| {
-                        // Materialize the implicit usage row before swapping slots.
-                        settings.set_usage_in_sidebar(settings.usage_in_sidebar());
-                        if slot.max(other) < settings.sidebar_footer_items.len() {
-                            settings.sidebar_footer_items.swap(slot, other);
-                        }
-                    });
-                }
-            });
-            controls.push_child(sidebar_move_button(lang, key, label, up, on_press, t));
-        }
-        controls.push_child(switch(
-            format!("sidebar-nav-toggle-{key}"),
-            label,
-            visible,
-            false,
-            t,
-            move |state| {
-                crate::state::update_settings(state, |settings| {
-                    if usage {
-                        settings.set_usage_in_sidebar(!settings.usage_in_sidebar());
-                    } else if let Some(item) = settings.sidebar_footer_items.get_mut(slot) {
-                        item.visible = !item.visible;
-                    }
-                });
-            },
-        ));
-        rows.push(
-            setting_row(label, None, Some(controls), t).key(format!("sidebar-nav-item-{key}")),
-        );
-    }
-    rows
 }
 
 fn remote_placeholder(message: &str, t: &Theme) -> El {

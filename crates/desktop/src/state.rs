@@ -529,6 +529,8 @@ pub enum ShellMenu {
     Hosts,
     /// The footer's ヘルプとサポート menu.
     Help,
+    /// The plugin icons that do not fit on the footer's icon line.
+    FooterMore,
     /// The composer's "+" attachment menu.
     ComposerAttach,
     ComposerResources,
@@ -1247,6 +1249,8 @@ pub struct PluginRegistryEntry {
     pub requirements_paseo: Option<String>,
     pub requirements_app: Option<String>,
     pub categories: Vec<String>,
+    /// Each category's place in the registry's list.
+    pub category_ranks: Vec<usize>,
     pub artifact_kind: String,
     pub artifact_commit: Option<String>,
     pub review_policy_url: Option<String>,
@@ -2311,7 +2315,12 @@ pub struct State {
     pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
-    pub(crate) plugin_navigation: std::cell::RefCell<(bool, Option<PluginScreenRoute>)>,
+    /// What the bridge last heard: the sidebar's visibility, the open screen and the hidden items.
+    pub(crate) plugin_navigation: std::cell::RefCell<(
+        bool,
+        Option<PluginScreenRoute>,
+        crate::preferences::HiddenSidebarItems,
+    )>,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
@@ -2820,7 +2829,7 @@ impl Default for State {
             explorer_agent_tabs: BTreeMap::new(),
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
-            plugin_navigation: std::cell::RefCell::new((true, None)),
+            plugin_navigation: std::cell::RefCell::new((true, None, BTreeSet::new())),
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
             plugin_theme: Default::default(),
@@ -3388,16 +3397,22 @@ impl State {
             Page::PluginScreen(route) => Some(route),
             _ => None,
         };
+        let hidden_items = self.settings.hidden_sidebar_items();
         let mut previous = self.plugin_navigation.borrow_mut();
-        if previous.0 == sidebar_visible && previous.1.as_ref() == current {
+        if previous.0 == sidebar_visible
+            && previous.1.as_ref() == current
+            && previous.2 == hidden_items
+        {
             return;
         }
         if current.is_none()
             && previous.1.is_none()
+            // Sent ahead of the plugins, so that a hidden item never runs.
+            && previous.2 == hidden_items
             && !self
                 .plugin_surfaces
                 .iter()
-                .any(|panel| panel.location == "sidebar")
+                .any(|panel| crate::plugin_panel::is_sidebar(&panel.location))
         {
             return;
         }
@@ -3405,10 +3420,11 @@ impl State {
             .send(BridgeCommand::PluginNavigation {
                 sidebar_visible,
                 current_screen: current.cloned(),
+                hidden_items: hidden_items.clone(),
             })
             .is_ok()
         {
-            *previous = (sidebar_visible, current.cloned());
+            *previous = (sidebar_visible, current.cloned(), hidden_items);
         }
     }
 
@@ -4089,7 +4105,8 @@ impl State {
             for plugin in &mut snapshots {
                 self.plugin_surfaces
                     .extend(plugin.panels.extract_if(.., |panel| {
-                        matches!(panel.location.as_str(), "sidebar" | "screen")
+                        panel.location == "screen"
+                            || crate::plugin_panel::is_sidebar(&panel.location)
                     }));
             }
             self.plugin_runtime_snapshots = snapshots;

@@ -1302,6 +1302,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "live-plugin-panel",
             "plugin-provider-icons",
             "plugin-greeting-screen",
+            "plugin-footer",
             "browser",
             "disconnected",
             "visible-error",
@@ -3588,6 +3589,7 @@ fn plugin_sidebar_navigation_only_sends_relevant_changes() {
             Ok(BridgeCommand::PluginNavigation {
                 sidebar_visible,
                 current_screen: None,
+                ..
             }) if sidebar_visible == expected
         ));
         assert!(inputs.try_recv().is_err());
@@ -3663,7 +3665,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
         .unwrap();
     poll(&mut rt);
     assert_eq!(rt.state.page, Page::PluginScreen(route.clone()));
-    assert!(inputs.try_iter().any(|c| matches!(c, BridgeCommand::PluginNavigation { current_screen: Some(r), sidebar_visible: true } if r == route)));
+    assert!(inputs.try_iter().any(|c| matches!(c, BridgeCommand::PluginNavigation { current_screen: Some(r), sidebar_visible: true, .. } if r == route)));
     assert!(rt.find("plugin-screen-title").is_some());
     events
         .send(BridgeEvent::PluginPanelsUpdated { plugins: vec![] })
@@ -3679,7 +3681,8 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
         c,
         BridgeCommand::PluginNavigation {
             current_screen: None,
-            sidebar_visible: true
+            sidebar_visible: true,
+            ..
         }
     )));
 }

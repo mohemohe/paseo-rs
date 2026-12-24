@@ -3509,9 +3509,7 @@ fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
         |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="https://paseo.sh")
     ));
     runtime.unmount_screen(screen.instance_id).unwrap();
-    runtime
-        .unmount_sidebar_header_item(row.instance_id)
-        .unwrap();
+    runtime.unmount_sidebar_item(row.instance_id).unwrap();
     assert_ne!(render().instance_id, screen.instance_id);
     assert!(runtime.shutdown().unwrap().cleanup_invoked);
 }
@@ -3565,6 +3563,124 @@ fn plugin_sidebar_omits_component_icon_but_preserves_action() {
             .count(),
         1
     );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_footer_rows_and_icons_share_ids_and_draw_their_own_control() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement} from "react";
+        import {SidebarFooterIcon, SidebarRow} from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addScreen({id:"home", title:"Home", Component(){return null}});
+            client.addSidebarFooterItem({id:"row", title:"Row", Component: () =>
+                createElement(SidebarRow, {icon:"Gauge", onPress(){}})});
+            client.addSidebarFooterIcon({id:"icon", title:"Inbox", Component: ({openScreen}) =>
+                createElement(SidebarFooterIcon, {
+                    icon:"Inbox", active:true, onPress: () => openScreen({screenId:"home"}),
+                    badge:{text:"3", tone:"danger", accessibilityLabel:"3 unread"},
+                })});
+            client.addSidebarFooterIcon({id:"wrong", title:"Wrong", Component: () =>
+                createElement(SidebarRow, {onPress(){}})});
+            client.addSidebarFooterItem({id:"misplaced", title:"Misplaced", Component: () =>
+                createElement(SidebarFooterIcon, {icon:"Inbox", onPress(){}})});
+            try {
+                client.addSidebarFooterItem({id:"icon", title:"Again", Component: () => null});
+            } catch (error) {
+                return () => {};
+            }
+            throw new Error("duplicate accepted");
+        }"#,
+    )
+    .unwrap();
+    let items = runtime.contributions().sidebar_footer_items;
+    let items: Vec<_> = items.iter().map(|i| (i.id.as_str(), i.icon)).collect();
+    assert_eq!(
+        items,
+        [
+            ("row", false),
+            ("icon", true),
+            ("wrong", true),
+            ("misplaced", false)
+        ]
+    );
+    let row = runtime.render_sidebar_footer_item("row", input()).unwrap();
+    assert!(matches!(&row.root, NeutralNode::Element {
+        component: HostComponentKind::SidebarRow, props, ..
+    } if props["label"] == "Row"));
+    let icon = runtime.render_sidebar_footer_item("icon", input()).unwrap();
+    let NeutralNode::Element {
+        component: HostComponentKind::SidebarFooterIcon,
+        props,
+        events,
+        accessibility_label,
+        ..
+    } = &icon.root
+    else {
+        panic!("{icon:?}");
+    };
+    assert_eq!(props["label"], "Inbox");
+    assert_eq!(props["active"], true);
+    assert_eq!(props["badge"], "3");
+    assert_eq!(props["badgeTone"], "danger");
+    assert_eq!(accessibility_label.as_deref(), Some("Inbox, 3 unread"));
+    runtime
+        .dispatch_ui_event(icon.revision, events["onPress"])
+        .unwrap();
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event, PluginUiEvent::OpenScreenRequested { screen_id, .. } if screen_id == "home"
+    )));
+    for (id, message) in [
+        ("wrong", "use SidebarFooterIcon"),
+        ("misplaced", "must render inside addSidebarFooterIcon"),
+    ] {
+        let error = runtime.render_sidebar_footer_item(id, input()).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_terminals_are_asked_for_once_and_fail_with_the_host_reason() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement} from "react";
+        import {useTerminal, useTerminals} from "@getpaseo/plugin/client";
+        const Title = ({terminal}) =>
+            createElement("Text", {}, useTerminal(terminal, (t) => `${t.title}@${t.workspace.id}`));
+        export default client => client.addScreen({id:"home", title:"Home", Component(){
+            const terminals = useTerminals({where: (terminal) => !terminal.isScript});
+            return terminals.map((ref) => createElement(Title, {key: ref.key, terminal: ref}));
+        }});"#,
+    )
+    .unwrap();
+    let render = || runtime.render_screen("home", BTreeMap::new(), input());
+    assert!(texts(&render().unwrap()).is_empty());
+    render().unwrap();
+    let observed = runtime.drain_events();
+    let observed = observed
+        .iter()
+        .filter(|event| **event == PluginUiEvent::TerminalsObserved);
+    assert_eq!(observed.count(), 1);
+    let terminal = |id: &str, script: bool| {
+        json!({"ref":["terminal","host",id],"hostId":"host","workspace":["workspace","host","w"],
+            "title":id,"createdAt":null,"isScript":script})
+        .to_string()
+    };
+    let publish = |terminals: Vec<String>, error: Option<&str>| {
+        let entities = crate::PluginEntities {
+            terminals,
+            terminals_error: error.map(str::to_owned),
+            ..Default::default()
+        };
+        runtime.set_entities(Arc::new(entities)).unwrap();
+    };
+    publish(vec![terminal("shell", false), terminal("dev", true)], None);
+    assert_eq!(texts(&render().unwrap()), ["shell@w"]);
+    publish(Vec::new(), Some("Update the host"));
+    let error = render().unwrap_err().to_string();
+    assert!(error.contains("Update the host"), "{error}");
     runtime.shutdown().unwrap();
 }
 
@@ -5891,6 +6007,7 @@ fn entity_hooks_read_the_published_directory() {
         projects: vec![
             json!({"ref":["project","host","p"],"hostId":"host","displayName":"Repo"}).to_string(),
         ],
+        ..Default::default()
     };
     runtime.drain_events();
     let publish = |entities: &crate::PluginEntities| {

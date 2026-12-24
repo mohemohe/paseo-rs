@@ -206,6 +206,175 @@ pub(crate) fn sidebar_item(
     ))
 }
 
+/// An `addSidebarFooterIcon` item: one button on the footer's icon line, or a row of its overflow
+/// menu.
+pub(crate) struct FooterIcon<'a> {
+    panel: &'a PluginWorkspacePanelSnapshot,
+    revision: u64,
+    props: &'a BTreeMap<String, Value>,
+    /// What the plugin drew instead of a declared icon.
+    drawn: &'a [NeutralNode],
+    label: &'a str,
+    press: Option<u64>,
+}
+
+impl<'a> FooterIcon<'a> {
+    /// `None` while the plugin draws no icon, or drew it wrong.
+    pub(crate) fn of(panel: &'a PluginWorkspacePanelSnapshot) -> Option<Self> {
+        fn find(node: &NeutralNode) -> Option<&NeutralNode> {
+            let NeutralNode::Element {
+                component,
+                children,
+                ..
+            } = node
+            else {
+                return None;
+            };
+            if *component == HostComponentKind::SidebarFooterIcon {
+                return Some(node);
+            }
+            children.iter().find_map(find)
+        }
+        let tree = panel.tree.as_ref()?;
+        let NeutralNode::Element {
+            props,
+            accessibility_label,
+            events,
+            children,
+            ..
+        } = find(&tree.root)?
+        else {
+            return None;
+        };
+        Some(Self {
+            panel,
+            revision: tree.revision,
+            props,
+            drawn: children,
+            label: accessibility_label.as_deref().unwrap_or(&panel.title),
+            press: events.get("onPress").copied(),
+        })
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "sidebar-footer-plugin-{}-{}",
+            self.panel.plugin_id, self.panel.panel_id
+        )
+    }
+
+    fn glyph(&self, state: &State, size: f32, ink: Color, t: &Theme) -> Option<El> {
+        if let Some(icon) = self.props.get("icon") {
+            let icon = serde_json::from_value(icon.clone()).ok();
+            return Some(crate::plugin_icons::glyph(state, icon.as_ref(), size, ink));
+        }
+        let tree = self.panel.tree.as_ref()?;
+        let node = self.drawn.first()?;
+        let context = NeutralContext {
+            tree,
+            state: Some(state),
+            plugin_id: &self.panel.plugin_id,
+            palette: &PluginPalette::new(t),
+            path: format!("{}-icon", self.key()),
+            node_path: "icon".into(),
+            ink,
+            parent_size: [None; 2],
+        };
+        Some(neutral_node(node, context, 0))
+    }
+
+    fn badge(&self, t: &Theme) -> Option<El> {
+        let label = style_string(self.props, "badge")?;
+        let (fill, ink) = match style_string(self.props, "badgeTone") {
+            Some("default") => (t.surface3, t.foreground),
+            Some("warning") => (t.status_warning, t.surface0),
+            // Upstream `destructiveForeground`.
+            Some("danger") => (
+                t.destructive,
+                if t.dark { t.surface0 } else { Color::WHITE },
+            ),
+            _ => (t.accent, t.accent_foreground),
+        };
+        Some(
+            row()
+                .min_w(14.0)
+                .max_w(32.0)
+                .px(3.0)
+                .center()
+                .radius(7.0)
+                .fill(fill)
+                .child(
+                    text(label.to_owned())
+                        .font(rune::TextStyle::new(10.0, 600.0).lh(14.0))
+                        .color(ink)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+    }
+
+    fn press(&self) -> impl Fn(&mut State) + 'static {
+        let (plugin, panel) = (self.panel.plugin_id.clone(), self.panel.panel_id.clone());
+        let (revision, press) = (self.revision, self.press);
+        move |state| {
+            if let Some(handler) = press {
+                dispatch_plugin_ui_event(state, &plugin, &panel, revision, handler);
+            }
+        }
+    }
+
+    pub(crate) fn button(&self, state: &State, t: &Theme) -> El {
+        let size = theme::metrics::TOOLBAR_BUTTON;
+        let active = self.props.get("active") == Some(&Value::Bool(true));
+        let ink = if active {
+            t.foreground
+        } else {
+            t.foreground_muted
+        };
+        el().key(self.key())
+            .role("button")
+            .label(self.label.to_owned())
+            .help(style_string(self.props, "label").unwrap_or(self.label))
+            .focusable(true)
+            .size(size, size)
+            .center()
+            .radius(size / 2.0)
+            .hover_group()
+            .fill(if active {
+                t.interaction_highlight
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(t.interaction_highlight)
+            .children(
+                self.glyph(state, theme::metrics::ICON_MD, ink, t)
+                    .map(|glyph| glyph.group_color(t.foreground)),
+            )
+            .children(self.badge(t).map(|badge| {
+                let corner = row().absolute(0.0, 0.0).size(size, size);
+                corner.items_start().justify_end().child(badge)
+            }))
+            .on_press(self.press())
+    }
+
+    pub(crate) fn menu_item(&self, state: &State, t: &Theme) -> rune_kit::MenuItem {
+        let press = self.press();
+        let label = style_string(self.props, "label").unwrap_or(self.label);
+        let mut item = rune_kit::MenuItem::new(label)
+            .key(self.key())
+            .a11y_label(self.label);
+        if let Some(glyph) = self.glyph(state, theme::metrics::ICON_SM, t.foreground_muted, t) {
+            item = item.lead(glyph);
+        }
+        if let Some(badge) = style_string(self.props, "badge") {
+            item = item.badge(badge);
+        }
+        // The menu stays open, for pressing again; opening a screen closes it.
+        item.on_select(move |state: &mut State| press(state))
+    }
+}
+
 /// The nodes a component returned: one, or several from a fragment.
 pub(crate) fn tree_nodes(root: &NeutralNode) -> &[NeutralNode] {
     match root {
@@ -1448,6 +1617,8 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                         .truncate()
                 }))
         }
+        // The footer draws its icons through `FooterIcon`; one can only render in its own item.
+        HostComponentKind::SidebarFooterIcon => el().key(path.clone()),
         HostComponentKind::ComposerPill => {
             let label = style_string(props, "label")
                 .or_else(|| style_string(props, "title"))
@@ -1543,6 +1714,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             HostComponentKind::ProviderIcon => element.role("img"),
             HostComponentKind::Pressable
             | HostComponentKind::SidebarRow
+            | HostComponentKind::SidebarFooterIcon
             | HostComponentKind::ComposerPill => element.role("button"),
             HostComponentKind::ExternalLink => element.role("link"),
             HostComponentKind::Text
