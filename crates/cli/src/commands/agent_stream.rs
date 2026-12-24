@@ -1,7 +1,10 @@
 use super::{connect, projected_page, resolve_agent};
 use crate::{
     client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id},
-    commands::agent_activity::{format_activity, project},
+    commands::{
+        agent_activity::{format_activity, project},
+        stop,
+    },
     home::GlobalOptions,
     output::{CliError, OutputFormat, print_json},
 };
@@ -614,17 +617,6 @@ fn output_error(e: io::Error) -> CliError {
     } else {
         CliError::unknown(e.to_string())
     }
-}
-
-async fn stop() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {result=tokio::signal::ctrl_c()=>result,_=term.recv()=>Ok(())}
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
 }
 
 async fn live(client: &mut DaemonClient, id: &str, opts: &Options) -> Result<(), CliError> {

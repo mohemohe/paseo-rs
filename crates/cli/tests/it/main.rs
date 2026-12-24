@@ -18,6 +18,7 @@ mod agent_ls_stop;
 mod agent_manage;
 mod agent_options;
 mod agent_reload;
+mod auth_cli;
 mod cli;
 mod cli_interop;
 mod cli_tls;

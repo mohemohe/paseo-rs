@@ -580,6 +580,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HostDevices { server_id, part } => {
                 state.apply_device_part(server_id, part)
             }
+            BridgeEvent::Authentication {
+                view,
+                server_id,
+                event,
+            } => state.apply_authentication(view, server_id, event),
             BridgeEvent::McpServer { server_id, part } => state.apply_mcp_part(server_id, part),
             BridgeEvent::McpServerAnswer {
                 server_id,
@@ -1779,6 +1784,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.tick_access(tx);
     state.tick_mcp();
+    state.tick_authentication();
     if tick_running_elapsed(state, tx) {
         changed = true;
     }

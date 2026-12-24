@@ -253,6 +253,26 @@ pub struct ProviderSnapshotEntry<M = AgentModelDefinition> {
         skip_serializing_if = "Option::is_none"
     )]
     pub shown_models: Option<Vec<String>>,
+    /// The account that the provider's models and agents need.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub authentication: Option<AuthenticationLink>,
+}
+
+/// `AuthenticationLinkSchema`: the source that signs in to an account.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationLink {
+    pub source_id: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_type: Option<String>,
 }
 
 /// `CompactProviderSnapshotEntrySchema`.
@@ -281,6 +301,7 @@ impl<M> ProviderSnapshotEntry<M> {
             default_mode_id: self.default_mode_id,
             launch_wrap: self.launch_wrap,
             shown_models: self.shown_models,
+            authentication: self.authentication,
         }
     }
 }

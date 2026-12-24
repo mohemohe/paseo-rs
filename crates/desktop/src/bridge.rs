@@ -82,6 +82,7 @@ pub(crate) type HostControlsResult = Result<
     ),
     String,
 >;
+mod authentication;
 mod browser_host;
 mod directory_pages;
 pub(crate) mod host_plugins;
@@ -935,6 +936,7 @@ pub enum BridgeCommand {
         request_id: String,
         ask: crate::state::McpServerAsk,
     },
+    Authentication(crate::state::AuthCommand),
     SaveHostProfile {
         server_id: String,
         label: Option<String>,
@@ -1588,6 +1590,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::LeaveHostDevices => formatter.write_str("LeaveHostDevices"),
             Self::WatchMcpServers(_) => formatter.write_str("WatchMcpServers"),
             Self::McpServer { .. } => formatter.write_str("McpServer"),
+            Self::Authentication(_) => formatter.write_str("Authentication"),
             Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
             Self::FetchAccountAvatar { .. } => formatter.write_str("FetchAccountAvatar"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
@@ -3134,6 +3137,12 @@ pub enum BridgeEvent {
         server_id: String,
         request_id: String,
         result: Result<crate::state::McpServerAnswer, String>,
+    },
+    /// What happened in the account section `view` opened.
+    Authentication {
+        view: u64,
+        server_id: String,
+        event: crate::state::AuthEvent,
     },
     /// The accounts of a host that is shown, whenever they change.
     HostAccounts {
@@ -5456,11 +5465,11 @@ impl ComposerConnector {
 
     /// Whether the displayed host is reached without leaving this computer.
     fn local(&self) -> bool {
-        let routed = self
-            .host
-            .as_ref()
-            .is_some_and(|host| !host.is_empty() && *host != self.manager_id);
-        !routed
+        self.reaches_locally(self.host.as_deref().unwrap_or_default())
+    }
+
+    fn reaches_locally(&self, server_id: &str) -> bool {
+        (server_id.is_empty() || server_id == self.manager_id)
             && paseo_client::parse_daemon_endpoint(&self.endpoint)
                 .is_ok_and(|endpoint| endpoint.local)
     }
@@ -5809,6 +5818,7 @@ struct ReconnectState {
     /// Reports the devices of the host the settings page shows.
     device_watch: Option<tokio::task::AbortHandle>,
     mcp_watches: mcp_server::Watches,
+    account: authentication::Account,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
     projects: BTreeMap<String, project_sync::Replica>,
@@ -6951,7 +6961,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchAccountAvatar { .. })
             | Ok(BridgeCommand::LeaveHostDevices)
             // Every connection starts with none.
-            | Ok(BridgeCommand::WatchMcpServers(_))
+            | Ok(BridgeCommand::WatchMcpServers(_) | BridgeCommand::Authentication(_))
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
@@ -7594,6 +7604,7 @@ async fn host_providers(
                         .map(|model| (model.id, model.label))
                         .collect(),
                     description: entry.description,
+                    authentication: entry.authentication,
                 })
                 .collect()
         })
@@ -8104,6 +8115,7 @@ async fn run_connected(
         events,
         waker,
     );
+    cache.account.close();
     let (found, mcp_server) = mcp_server::Follow::new(&events_client);
     emit(events, waker, found);
     let known_hosts = std::sync::Arc::new(std::sync::Mutex::new(
@@ -10451,6 +10463,9 @@ async fn run_connected(
                                 }
                                 Ok(BridgeCommand::WatchMcpServers(hosts)) => {
                                     cache.mcp_watches.set(hosts, &mut cache.host_tasks, &checkout_connector, events, waker);
+                                }
+                                Ok(BridgeCommand::Authentication(command)) => {
+                                    cache.account.handle(command, &mut cache.host_tasks, &checkout_connector, events, waker);
                                 }
                                 Ok(BridgeCommand::LeaveHostDevices) => {
                                     if let Some(watch) = cache.device_watch.take() {

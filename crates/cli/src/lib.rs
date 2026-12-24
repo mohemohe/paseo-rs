@@ -4,6 +4,7 @@
 
 mod client;
 mod commands;
+mod hidden_input;
 mod home;
 mod output;
 
@@ -80,6 +81,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
             args,
         )) => commands::agent::run_shortcut(name, args, global).await,
         Some(("access", m)) => commands::access::run(m, global).await,
+        Some(("auth", m)) => commands::auth::run(m, global).await,
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
         Some(("permit", m)) => commands::permit::run(m, global).await,
         Some(("provider", m)) => commands::provider::run(m, global).await,

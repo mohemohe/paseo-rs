@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +67,8 @@ pub(super) enum Worker {
 
 struct RunningPlugin {
     runtime: Option<Worker>,
+    /// The pictures of its providers.
+    provider_icons: BTreeMap<String, String>,
     catalog: PluginCatalogData,
 }
 
@@ -386,17 +388,17 @@ impl PluginRuntimeController {
         let started = match compiled {
             Ok((Some(bundle), catalog)) => match self.start_worker(bundle).await {
                 Ok(worker) => self
-                    .register_authentication(plugin_id, &worker, source_path)
+                    .publish(plugin_id, &worker, source_path)
                     .await
-                    .map(|()| (Some(worker), catalog)),
+                    .map(|icons| (Some(worker), icons, catalog)),
                 Err(error) => Err(error),
             },
-            Ok((None, catalog)) => Ok((None, catalog)),
+            Ok((None, catalog)) => Ok((None, BTreeMap::new(), catalog)),
             Err(error) => Err(error),
         };
 
         match started {
-            Ok((runtime, catalog)) => {
+            Ok((runtime, provider_icons, catalog)) => {
                 let mut runtime = runtime;
                 let reject_for_shutdown = {
                     let mut states = self
@@ -410,6 +412,7 @@ impl PluginRuntimeController {
                             plugin_id.to_owned(),
                             PluginRuntimeState::Running(RunningPlugin {
                                 runtime: runtime.take(),
+                                provider_icons,
                                 catalog,
                             }),
                         );
@@ -435,32 +438,42 @@ impl PluginRuntimeController {
         }
     }
 
-    /// Offers the accounts that the plugin signs in to. If it may not, it stops.
-    async fn register_authentication(
+    /// Offers the accounts that the plugin signs in to and returns the icons of its providers. If
+    /// something is wrong with them, the plugin stops.
+    async fn publish(
         &self,
         plugin_id: &str,
         worker: &Worker,
         directory: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<BTreeMap<String, String>, String> {
         let Worker::Process(process) = worker else {
-            return Ok(());
+            return Ok(BTreeMap::new());
         };
         let Some((run, sources)) = process.authentication_sources(plugin_id) else {
-            return Ok(());
+            return Ok(BTreeMap::new());
+        };
+        let read = async |path: String| {
+            let directory = directory.to_path_buf();
+            tokio::task::spawn_blocking(move || super::icon::read(&directory, &path))
+                .await
+                .map_err(|error| error.to_string())?
         };
         let register = async {
+            let mut icons = BTreeMap::new();
+            for (_, provider) in process.providers() {
+                if let Some(path) = provider.icon {
+                    icons.insert(provider.id, read(path).await?);
+                }
+            }
             for own in sources {
                 let (mut source, binding) = (own.source, own.credential_binding_key);
                 if let Some(path) = source.icon.take() {
-                    let directory = directory.to_path_buf();
-                    let icon =
-                        tokio::task::spawn_blocking(move || super::icon::read(&directory, &path));
-                    source.icon = Some(icon.await.map_err(|error| error.to_string())??);
+                    source.icon = Some(read(path).await?);
                 }
                 let port = process.authentication_port(&source.id);
                 self.authentication.register(&run, source, binding, port)?;
             }
-            Ok(())
+            Ok(icons)
         };
         let result = register.await;
         if result.is_err() || process.failure().is_some() || process.finished() {
@@ -931,7 +944,9 @@ impl PluginRuntimeController {
                             process
                                 .providers()
                                 .into_iter()
-                                .map(|(generation, provider)| {
+                                .map(|(generation, mut provider)| {
+                                    provider.icon =
+                                        running.provider_icons.get(&provider.id).cloned();
                                     (plugin_id.clone(), generation, provider)
                                 })
                                 .collect::<Vec<_>>(),

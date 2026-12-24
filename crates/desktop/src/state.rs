@@ -48,9 +48,13 @@ pub use host_directories::HostWorkspaceDirectory;
 pub(crate) use host_profile::ProfileForm;
 #[doc(hidden)]
 pub use host_profile::{ProfileField, ProfileSaved};
+mod authentication;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
+pub(crate) use authentication::{Account, AuthNotice, AuthPending, active_attempt};
+#[doc(hidden)]
+pub use authentication::{AuthAsk, AuthCommand, AuthEvent, AuthFailure, AuthReply};
 mod mcp_server;
 pub(crate) use mcp_server::{McpMenu, McpServers, McpSheet};
 #[doc(hidden)]
@@ -793,6 +797,8 @@ pub struct HostProviderView {
     pub source: Option<String>,
     pub models: Vec<(String, String)>,
     pub description: Option<String>,
+    /// The account the provider signs in with.
+    pub authentication: Option<paseo_protocol::AuthenticationLink>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2586,6 +2592,9 @@ pub struct State {
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
     pub(crate) mcp: McpServers,
+    /// The account section of the provider that settings shows.
+    pub(crate) account: Option<Account>,
+    pub(crate) account_views: u64,
     pub(crate) host_management: HostManagement,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
@@ -3105,6 +3114,8 @@ impl Default for State {
             managed_host: None,
             remote_settings: RemoteSettings::default(),
             mcp: McpServers::default(),
+            account: None,
+            account_views: 0,
             host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -8849,6 +8860,7 @@ fn load_host_providers(state: &mut State) {
             models: vec![("sonnet".into(), "Sonnet".into())],
             source: None,
             description: None,
+            authentication: None,
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
         && state.settings_online()

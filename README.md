@@ -246,6 +246,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`
+- `auth ls`, `auth login|start <source-id> [--method <id>] [--no-open]`, `auth observe <attempt-id> [--wait] [--no-open]`, `auth input <attempt-id> --prompt <id> (--stdin | --file <path>)`, `auth cancel <attempt-id>`, `auth disconnect <source-id>`, `auth revoke <source-id>`
 - `usage [ls] [--agent <id>] [--refresh]`
 - `usage inspect <report-id> [--refresh]`
 - `plugin ls [id]`, `plugin logs <id>`, `plugin init <dir> [--id <id>] [--server-only]`, `plugin install <source>[:<subpath>] [--path <subpath>] [--id <id>] [--ref <ref>]`, `plugin update <id>|--all [--check] [--yes] [--ref <ref>|--version <version>]`, `plugin enable <id>`, `plugin disable <id>`, `plugin reload <id>`, `plugin remove <id>`, `plugin require <id> [--offline]`, `plugin unrequire <id> [--offline]`

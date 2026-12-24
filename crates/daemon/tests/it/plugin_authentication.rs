@@ -72,6 +72,47 @@ export default function contribute(server) {
 }
 "#;
 
+/// A provider and its usage, which list the account that is signed in.
+const PROVIDER: &str = r#"
+import { z } from "zod";
+export default function contribute(server) {
+  const schema = z.object({ key: z.string(), name: z.string() });
+  const account = async () => {
+    const credential = { id: "example.key.v1", schema };
+    const { value } = await server.authentication.acquire({ sourceId: "example", credential });
+    return value?.name ?? "nobody";
+  };
+  server.registerProvider({
+    id: "example-ai", label: "Example AI", icon: "icon.svg",
+    authentication: { sourceId: "example", credentialType: "example.key.v1" },
+    async connect() {
+      let listener;
+      return {
+        version: 1, capabilities: [],
+        async send({ type, requestId }) {
+          if (type !== "catalog") return;
+          const id = await account();
+          listener({ type: "catalog", requestId, catalog: { models: [{ id, label: id }], modes: [] } });
+        },
+        onEvent(added) { listener = added; return () => {}; },
+        async close() {},
+      };
+    },
+  });
+  server.registerUsageSource({
+    id: "example-usage", label: "Example", provider: "example-ai", input: z.string(),
+    async discover(scope) {
+      return scope.kind === "global" ? [{ key: "me", label: await account(), input: "me" }] : [];
+    },
+    async fetch() {
+      const windows = [{ id: "month", label: "Month", usedPct: 1, remainingPct: 99 }];
+      return { status: "available", planLabel: await account(), windows };
+    },
+  });
+  return () => {};
+}
+"#;
+
 fn write(root: &Path, id: &str, server: &str) -> PathBuf {
     let path = root.join(id);
     std::fs::create_dir_all(&path).unwrap();
@@ -89,6 +130,33 @@ async fn connect(daemon: &DaemonHandle, client_id: &str) -> Client {
     let (client, info) = Client::hello(socket, client_id.into(), None, capabilities).await;
     assert_eq!(info["features"]["pluginAuthentication"], true);
     client
+}
+
+async fn start_with_plugins(home: &Path) -> DaemonHandle {
+    // Keeps the CLIs installed on this machine out of it.
+    let off = [
+        "claude",
+        "codex",
+        "copilot",
+        "opencode",
+        "pi",
+        "antigravity",
+    ]
+    .map(|id| (id.to_owned(), json!({"enabled": false})));
+    let providers: serde_json::Map<_, _> = off.into_iter().collect();
+    let config = json!({
+        "version": 1, "pluginsEnabled": true, "agents": {"providers": providers},
+    });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    start(home).await
+}
+
+async fn install(client: &mut Client, root: &Path, id: &str, server: &str) {
+    let path = write(root, id, server);
+    let install = json!({"type": "plugin.directory.install.request", "path": path});
+    let response = "plugin.directory.install.response";
+    let plugin = client.request(install, response).await["plugin"].clone();
+    assert_eq!(plugin["status"], "running", "{plugin}");
 }
 
 async fn authentication(client: &mut Client, request: &str, fields: Value) -> Value {
@@ -149,21 +217,11 @@ async fn answer(client: &mut Client, observed: &Value, label: &str, value: &str)
 async fn plugins_share_a_login_that_only_its_owner_signs_in_to() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.json"),
-        json!({"version": 1, "pluginsEnabled": true}).to_string(),
-    )
-    .unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_with_plugins(home.path()).await;
     let mut client = connect(&daemon, "owner").await;
     let mut other = connect(&daemon, "other").await;
-    for (id, server) in [("auth-source", SOURCE), ("auth-consumer", CONSUMER)] {
-        let path = write(root.path(), id, server);
-        let install = json!({"type": "plugin.directory.install.request", "path": path});
-        let response = "plugin.directory.install.response";
-        let plugin = client.request(install, response).await["plugin"].clone();
-        assert_eq!(plugin["status"], "running", "{plugin}");
-    }
+    install(&mut client, root.path(), "auth-source", SOURCE).await;
+    install(&mut client, root.path(), "auth-consumer", CONSUMER).await;
     assert_eq!(
         invoke(&mut client, "auth-consumer", "consume", "initial").await,
         "sign_in_required"
@@ -267,5 +325,49 @@ async fn plugins_share_a_login_that_only_its_owner_signs_in_to() {
     assert_eq!(consumed["status"], "unavailable");
     let listed = authentication(&mut client, "list_sources", json!({})).await;
     assert_eq!(listed["sources"], json!([]));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_lists_the_models_and_usage_of_the_account_that_signed_in() {
+    async fn entry(client: &mut Client) -> Value {
+        let get = json!({"type": "get_providers_snapshot_request"});
+        let snapshot = client.request(get, "get_providers_snapshot_response").await;
+        let entries = snapshot["entries"].as_array().unwrap();
+        let own = entries.iter().find(|own| own["provider"] == "example-ai");
+        own.expect("the provider of the plugin").clone()
+    }
+    async fn usage(client: &mut Client) -> Value {
+        let list = json!({"type": "usage.list_reports.request", "requestId": "usage"});
+        client.send_session(list).await;
+        let update = client.event("usage.list_reports.update").await;
+        client.event("usage.list_reports.response").await;
+        update["report"]["report"]["planLabel"].clone()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let daemon = start_with_plugins(home.path()).await;
+    let mut client = connect(&daemon, "owner").await;
+    install(&mut client, root.path(), "auth-source", SOURCE).await;
+    install(&mut client, root.path(), "auth-provider", PROVIDER).await;
+    let signed_out = entry(&mut client).await;
+    assert_eq!(signed_out["iconSvg"], "<svg></svg>");
+    let link = json!({"sourceId": "example", "credentialType": "example.key.v1"});
+    assert_eq!(signed_out["authentication"], link);
+    assert_eq!(signed_out["models"][0]["id"], "nobody", "{signed_out}");
+    assert_eq!(usage(&mut client).await, "nobody");
+
+    let (_, observed) = sign_in(&mut client, "key").await;
+    answer(&mut client, &observed, "Name", "Ada").await;
+    answer(&mut client, &observed, "Key", "SECRET").await;
+    until(&mut client, observed, |own| own["state"] == "succeeded").await;
+    // Both are remembered for longer than this, so only the new account makes the daemon ask.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while entry(&mut client).await["models"][0]["id"] != "Ada" {
+        assert!(tokio::time::Instant::now() < deadline, "the old models");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(usage(&mut client).await, "Ada");
     daemon.shutdown().await.unwrap();
 }

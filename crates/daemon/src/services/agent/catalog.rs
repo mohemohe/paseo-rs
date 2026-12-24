@@ -486,6 +486,7 @@ impl CatalogTarget {
             default_mode_id: OptionalNullable::Value(claude_default_mode_id(&env).to_owned()),
             launch_wrap: None,
             shown_models: None,
+            authentication: None,
         };
         let provider = match provider {
             Ok(provider) => provider,
@@ -649,6 +650,7 @@ impl CatalogTarget {
             default_mode_id,
             launch_wrap: resolved.launch_wrap.then_some(true),
             shown_models,
+            authentication: None,
         };
 
         if !resolved.enabled {

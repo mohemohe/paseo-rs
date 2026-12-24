@@ -1925,7 +1925,7 @@ fn server_register_provider(
         id: id.clone(),
         label,
         description: optional_json_string(&provider, "description", context)?,
-        icon_path: optional_json_string(&provider, "icon", context)?,
+        icon: optional_json_string(&provider, "icon", context)?,
         docs_url: optional_json_string(&provider, "docsUrl", context)?,
         requires_configuration: None,
         catalog_refresh: optional_json_string(&provider, "catalogRefresh", context)?,
@@ -1942,6 +1942,7 @@ fn server_register_provider(
         installation: None,
         command: None,
         launch_wrap: None,
+        authentication: None,
     };
     let requires = provider.get(js_string!("requiresConfiguration"), context)?;
     if !requires.is_undefined() && !requires.is_null() {

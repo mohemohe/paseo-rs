@@ -369,6 +369,21 @@ impl DaemonServices {
         });
     }
 
+    /// Reads the models and usage of the providers again whose account changed.
+    pub(crate) fn follow_authentication(self: &Arc<Self>) {
+        let mut changes = self.plugin.authentication().changes();
+        let services = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(source) = changes.recv().await {
+                let Some(services) = services.upgrade() else {
+                    return;
+                };
+                let providers = services.agent.authentication_changed(&source).await;
+                services.plugin_usage.invalidate_providers(&providers);
+            }
+        });
+    }
+
     pub(crate) async fn start_configured_plugins(&self) {
         self.plugin.start_configured_plugins().await;
     }

@@ -37,6 +37,7 @@ mod plugin_pills_e2e;
 mod plugin_settings;
 mod project_actions;
 mod project_sync;
+mod provider_account;
 mod remote_agent_live;
 mod schedules_bridge;
 mod select_host;

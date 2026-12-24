@@ -642,6 +642,41 @@ pub(crate) fn provider_detail_scene(state: &mut State) {
     state.provider_settings.select(Some("studio".into()));
 }
 
+/// A provider whose account signs in with a device code.
+fn provider_account_scene(state: &mut State) {
+    provider_detail_scene(state);
+    let link = paseo_protocol::AuthenticationLink {
+        source_id: "studio".into(),
+        credential_type: None,
+    };
+    if let Some(info) = &mut state.server_info {
+        info.features.insert("pluginAuthentication".into());
+    }
+    if let Some(Ok(providers)) = &mut state.host_providers {
+        providers[0].authentication = Some(link.clone());
+    }
+    let source = json!({
+        "id": "studio", "label": "Studio account", "supportsRevoke": true,
+        "methods": [{"id": "device", "label": "Device code"}],
+        "status": {"status": "sign_in_required", "reason": "missing"},
+    });
+    let attempt = json!({
+        "id": "attempt", "sourceId": "studio", "methodId": "device", "state": "waiting",
+        "deadline": "2026-05-03T10:30:00Z",
+        "step": {"message": "Confirm the code on the sign-in page", "actions": [
+            {"type": "open_url", "url": "https://studio.example/device", "label": "Open Studio"},
+            {"type": "show_code", "code": "WDJB-MJHT", "instruction": "Enter this code"},
+        ]},
+        "prompt": {"id": "prompt", "label": "Recovery key", "secret": true},
+    });
+    state.account = Some(crate::state::Account::sample(
+        "demo",
+        link,
+        serde_json::from_value(source).expect("a source"),
+        serde_json::from_value(attempt).expect("a sign-in"),
+    ));
+}
+
 fn setup_counter_approval(state: &mut State) {
     state.server_info = Some(crate::state::ServerInfoView {
         server_id: "headless-plugin-server".to_owned(),
@@ -2447,6 +2482,7 @@ pub(crate) static SCENES: SceneTable = &[
         remote_settings_scene(s, SettingsSection::Plugins);
     }),
     ("provider-detail", provider_detail_scene),
+    ("provider-account", provider_account_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),
     ("schedules-empty", schedules_empty),

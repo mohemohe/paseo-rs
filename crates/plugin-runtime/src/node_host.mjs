@@ -2111,7 +2111,7 @@ function providerMetadata(provider) {
     id: provider.id,
     label: provider.label,
     ...(provider.description !== undefined ? { description: provider.description } : {}),
-    ...(provider.icon !== undefined ? { icon_path: provider.icon } : {}),
+    ...(provider.icon !== undefined ? { icon: provider.icon } : {}),
     ...(provider.docsUrl !== undefined ? { docs_url: provider.docsUrl } : {}),
     ...(provider.requiresConfiguration !== undefined
       ? { requires_configuration: provider.requiresConfiguration }
@@ -2122,6 +2122,7 @@ function providerMetadata(provider) {
     ...(installation ? { installation } : {}),
     ...(provider.command !== undefined ? { command: provider.command } : {}),
     ...(provider.launchWrap !== undefined ? { launch_wrap: provider.launchWrap } : {}),
+    ...(provider.authentication !== undefined ? { authentication: provider.authentication } : {}),
   };
 }
 

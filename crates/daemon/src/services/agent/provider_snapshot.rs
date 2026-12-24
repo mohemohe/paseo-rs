@@ -273,6 +273,8 @@ enum Refresh {
     Config,
     Background,
     Manual,
+    /// Another account can list other models. Nobody asked, so no plugin has to renew its login.
+    Account,
 }
 
 impl Record {
@@ -340,6 +342,7 @@ fn initial_record_for(resolved: &ResolvedProviderConfig) -> Record {
         default_mode_id,
         launch_wrap: resolved.launch_wrap.then_some(true),
         shown_models,
+        authentication: None,
     })
 }
 
@@ -418,6 +421,12 @@ impl AgentService {
         let manager = &self.inner.snapshots;
         let refreshing = manager.refresh.lock().await;
         let started = Instant::now();
+        let linked: BTreeSet<String> = match (reason, &filter) {
+            (Refresh::Account, Some(ids)) => ids.iter().cloned().collect(),
+            _ => BTreeSet::new(),
+        };
+        let catalogs = &manager.catalogs;
+        catalogs.forget(&self.inner.paseo_home, &linked).await;
         let mut state = manager.state.lock().await;
         let workspace = requested.as_ref().and_then(|target| target.cwd.clone());
         if let Some(target) = requested {
@@ -482,6 +491,7 @@ impl AgentService {
                     default_mode_id: OptionalNullable::Null,
                     launch_wrap: None,
                     shown_models: None,
+                    authentication: None,
                 });
                 state.order = vec!["claude".to_owned()];
                 state.records.clear();
@@ -518,7 +528,7 @@ impl AgentService {
                 (plugin.config.id.clone(), refresh == Some("on_demand"))
             }))
             .collect();
-        let mut changed_ids = BTreeSet::new();
+        let mut changed_ids = linked;
         if changed {
             changed_ids.extend(
                 new_order
@@ -615,7 +625,7 @@ impl AgentService {
             .forget(&self.inner.paseo_home, &removed)
             .await;
         let missing = State::missing_workspaces(&known.unwrap_or_default()).await;
-        if changed || reason != Refresh::Warm {
+        if changed || !matches!(reason, Refresh::Warm | Refresh::Account) {
             self.invalidate_provider_caches().await;
         }
 
@@ -635,7 +645,7 @@ impl AgentService {
         let listed = super::plugin_provider_entries(inner, None, &fetched_at, need, wanted).await;
         probed.extend(listed.into_iter().map(Record::listed));
 
-        let background = !changed && reason != Refresh::Manual;
+        let background = !changed && !matches!(reason, Refresh::Manual | Refresh::Account);
         let claude_incomplete = background
             && self
                 .inner
@@ -704,6 +714,33 @@ impl AgentService {
 
     pub(crate) async fn refresh_known_providers(&self) {
         Box::pin(self.refresh(None, None, Refresh::Manual, REFRESH_INTERVAL)).await;
+    }
+
+    /// Reads again what the providers list that sign in with this source, and returns them (upstream
+    /// `invalidateAuthenticationSource`).
+    pub(crate) async fn authentication_changed(&self, source_id: &str) -> Vec<String> {
+        let plugins = super::plugin_providers(&self.inner)
+            .await
+            .unwrap_or_default();
+        let linked: Vec<_> = plugins
+            .into_iter()
+            .filter(|plugin| {
+                let link = plugin.metadata.authentication.as_ref();
+                link.is_some_and(|link| link.source_id == source_id)
+            })
+            .map(|plugin| plugin.config.id)
+            .collect();
+        if !linked.is_empty() {
+            let service = self.clone();
+            let providers = Some(linked.clone());
+            // A provider can take its time, and usage does not have to wait for it.
+            tokio::spawn(async move {
+                service
+                    .refresh(None, providers, Refresh::Account, REFRESH_INTERVAL)
+                    .await;
+            });
+        }
+        linked
     }
 
     pub(super) async fn refresh_providers_snapshot(

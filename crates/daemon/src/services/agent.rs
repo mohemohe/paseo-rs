@@ -6788,11 +6788,12 @@ async fn plugin_provider_availability(
         fetched_at: Some(fetched_at.to_owned()),
         label: Some(config.label.clone()),
         description: (!config.description.is_empty()).then(|| config.description.clone()),
-        icon_svg: None,
+        icon_svg: provider.metadata.icon.clone(),
         docs_url: config.docs_url.clone(),
         default_mode_id: OptionalNullable::Null,
         launch_wrap: config.launch_wrap.then_some(true),
         shown_models: (!config.shown_models.is_empty()).then(|| config.shown_models.clone()),
+        authentication: provider.metadata.authentication.clone(),
     };
     if !config.enabled {
         return (entry, None);

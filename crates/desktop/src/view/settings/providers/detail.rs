@@ -129,7 +129,8 @@ pub(super) fn render(
                 .as_ref()
                 .map(|e| message_row("provider-error".into(), e.clone(), t.status_danger, true)),
         )
-        .child(card("provider-summary", summary_rows, t));
+        .child(card("provider-summary", summary_rows, t))
+        .children(account::render(state, p, t, kit, layer));
 
     if enabled
         && !matches!(

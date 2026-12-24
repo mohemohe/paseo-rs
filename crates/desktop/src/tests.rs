@@ -1475,6 +1475,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "settings-remote-projects",
             "settings-remote-plugins",
             "provider-detail",
+            "provider-account",
             "settings-plugins",
             "history",
             "schedules-empty",
@@ -1529,7 +1530,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         let mut rt = runtime(state);
         rt.frame(0.0);
         assert!(rt.find("paseo-root").is_some(), "{name} renders the root");
-        if name.starts_with("settings") || name == "provider-detail" {
+        if name.starts_with("settings") || matches!(name, "provider-detail" | "provider-account") {
             assert!(rt.find("settings-back").is_some(), "{name} can go back");
             assert!(rt.find("settings-sidebar").is_some());
             assert!(rt.find("navigation-pane").is_none());
@@ -1553,6 +1554,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 let expected = match name {
                     "settings-host-picker" => "settings-host-option-self",
                     "provider-detail" => "provider-detail",
+                    "provider-account" => "provider-sign-in-answer",
                     "settings-connected-hosts" => "connected-host-add",
                     "settings-devices" => "settings-devices",
                     "settings-devices-access" => "settings-devices",

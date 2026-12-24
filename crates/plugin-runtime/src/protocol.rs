@@ -34,7 +34,8 @@ pub struct PluginProviderMetadata {
     pub id: String,
     pub label: String,
     pub description: Option<String>,
-    pub icon_path: Option<String>,
+    /// An SVG file of the plugin. The daemon puts its contents here.
+    pub icon: Option<String>,
     pub docs_url: Option<String>,
     pub requires_configuration: Option<bool>,
     pub catalog_refresh: Option<String>,
@@ -43,6 +44,7 @@ pub struct PluginProviderMetadata {
     pub installation: Option<PluginProviderInstallationMetadata>,
     pub command: Option<Vec<String>>,
     pub launch_wrap: Option<bool>,
+    pub authentication: Option<paseo_protocol::AuthenticationLink>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

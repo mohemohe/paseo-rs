@@ -440,6 +440,8 @@ struct State {
     pending: HashMap<String, PendingFetch>,
     /// Accounts found offline for agents no client listed, by agent and source id.
     observed: HashMap<(String, String), ScopeReports>,
+    /// Counts the changes of the accounts behind each source. What was read before does not count.
+    epochs: HashMap<String, u64>,
 }
 
 impl State {
@@ -465,6 +467,27 @@ impl State {
         self.successful.retain(|key, _| active.contains(key));
         self.failures.retain(|key, _| active.contains(key));
         self.backoff.retain(|key, _| active.contains(key));
+    }
+
+    fn epoch(&self, source_id: &str) -> u64 {
+        self.epochs.get(source_id).copied().unwrap_or_default()
+    }
+
+    /// Forgets everything about the accounts of a source.
+    fn forget(&mut self, source_id: &str) {
+        *self.epochs.entry(source_id.to_owned()).or_default() += 1;
+        let prefix = format!("{source_id}:");
+        let other = |key: &str| !key.starts_with(&prefix);
+        for scope in self.scopes.values_mut() {
+            scope.reports.retain(|id, _| other(id));
+        }
+        self.discoveries.retain(|key, _| other(key));
+        self.cache.retain(|key, _| other(key));
+        self.successful.retain(|key, _| other(key));
+        self.failures.retain(|key, _| other(key));
+        self.backoff.retain(|key, _| other(key));
+        self.pending.retain(|key, _| other(key));
+        self.observed.retain(|(_, source), _| source != source_id);
     }
 
     /// Starts the scope over when it belongs to another session.
@@ -880,6 +903,20 @@ impl PluginUsageService {
         found
     }
 
+    /// The accounts of these providers changed (upstream `invalidateProviders`).
+    pub(crate) fn invalidate_providers(&self, providers: &[String]) {
+        for source in self.sources() {
+            let metadata = &source.metadata;
+            let mut own = metadata
+                .provider
+                .iter()
+                .chain(metadata.providers.iter().flatten());
+            if own.any(|provider| providers.contains(provider)) {
+                self.state().forget(source.id());
+            }
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.inner
             .state
@@ -1055,6 +1092,7 @@ impl PluginUsageService {
             source.instance,
             sha256_hex(canonical_json(scope).as_bytes())
         );
+        let epoch = self.state().epoch(source.id());
         let cached = (!force_refresh)
             .then(|| self.state().discoveries.get(&cache_key).cloned())
             .flatten()
@@ -1069,9 +1107,12 @@ impl PluginUsageService {
                 .and_then(parse_accounts)
                 .inspect(|accounts| {
                     let expires = unix_time_ms() + DISCOVERY_TTL_MS;
-                    self.state()
-                        .discoveries
-                        .insert(cache_key, (expires, accounts.clone()));
+                    let mut state = self.state();
+                    if state.epoch(source.id()) == epoch {
+                        state
+                            .discoveries
+                            .insert(cache_key, (expires, accounts.clone()));
+                    }
                 }),
         };
         let mut reports = Reports::new();
@@ -1171,17 +1212,23 @@ impl PluginUsageService {
                     })
                     .collect();
                 // The fetch outlives a client that disconnects, for whoever joined it.
+                let epoch = state.epoch(known.source.id());
                 let task = tokio::spawn(self.clone().fetch(
                     id.to_owned(),
                     known.clone(),
                     key.clone(),
                     discovered,
+                    epoch,
                 ));
                 let service = self.clone();
                 let (id, known, pending_key) = (id.to_owned(), known.clone(), key.clone());
                 let request = async move {
                     let entry = task.await;
-                    service.state().pending.remove(&pending_key);
+                    let mut state = service.state();
+                    if state.epoch(known.source.id()) == epoch {
+                        state.pending.remove(&pending_key);
+                    }
+                    drop(state);
                     entry.unwrap_or_else(|error| {
                         known.entry(
                             &id,
@@ -1207,11 +1254,16 @@ impl PluginUsageService {
         known: KnownReport,
         key: String,
         discovered: Vec<Option<UsageEntryReport>>,
+        epoch: u64,
     ) -> UsageReportEntry {
         let fetched_at = iso8601_utc_from_unix_ms(unix_time_ms());
         let outcome = self.fetch_logins(&known, discovered).await;
         let now = unix_time_ms();
         let mut state = self.state();
+        if state.epoch(known.source.id()) != epoch {
+            // This is the former account.
+            return known.entry(&id, fetched_at, outcome.report);
+        }
         let entry = state.finish(&id, &known, &key, fetched_at, outcome, now);
         let promotion = entry
             .refresh_deferred

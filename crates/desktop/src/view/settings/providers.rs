@@ -1,3 +1,4 @@
+mod account;
 mod add;
 mod detail;
 use super::*;
@@ -422,6 +423,7 @@ mod tests {
             models: vec![("sonnet".into(), "Sonnet".into())],
             source: Some("builtin".into()),
             description: None,
+            authentication: None,
         }]));
         state.live_mode = true;
         state.bridge_commands = Some(tx);

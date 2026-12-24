@@ -822,6 +822,7 @@ async fn start_daemon_internal(
         .configure_attention(acquisition.server_id.clone(), services.push.clone());
     services.plugin.attach_services(Arc::downgrade(&services));
     services.follow_terminal_activity();
+    services.follow_authentication();
     #[cfg(unix)]
     services.workspace.terminals().adopt().await;
     // Claim every restored queue before advertising readiness. No provider is launched

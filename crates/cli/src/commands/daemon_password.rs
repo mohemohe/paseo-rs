@@ -12,6 +12,7 @@ use paseo_core::write_private_file_atomic;
 use serde_json::json;
 
 use crate::client::cli_identity;
+use crate::hidden_input::HiddenInput;
 use crate::home::{DaemonTarget, GlobalOptions, select_daemon_target};
 use crate::output::{CliError, QuietId, print_output};
 
@@ -59,32 +60,12 @@ fn read_password(confirm: bool) -> Result<String, CliError> {
 
 #[cfg(unix)]
 async fn prompt() -> Result<String, CliError> {
-    use std::process::Command;
     use tokio::signal::unix::{SignalKind, signal};
-
-    struct RestoreEcho;
-    impl Drop for RestoreEcho {
-        fn drop(&mut self) {
-            let _ = Command::new("stty").arg("echo").status();
-            eprintln!();
-        }
-    }
 
     // Register before hiding input so Ctrl-C also unwinds the echo guard.
     let mut interrupt = signal(SignalKind::interrupt()).map_err(input_error)?;
     let mut terminate = signal(SignalKind::terminate()).map_err(input_error)?;
-    let _guard = RestoreEcho;
-    if !Command::new("stty")
-        .arg("-echo")
-        .status()
-        .map_err(input_error)?
-        .success()
-    {
-        return Err(CliError::new(
-            "PASSWORD_INPUT_FAILED",
-            "Cannot disable terminal echo",
-        ));
-    }
+    let _hidden = HiddenInput::start().map_err(input_error)?;
 
     // A blocked terminal read must not hold up runtime shutdown on cancellation.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -104,10 +85,8 @@ async fn prompt() -> Result<String, CliError> {
 
 #[cfg(not(unix))]
 async fn prompt() -> Result<String, CliError> {
-    Err(CliError::new(
-        "PASSWORD_INPUT_FAILED",
-        "Cannot disable terminal echo on this platform",
-    ))
+    HiddenInput::start().map_err(input_error)?;
+    read_password(true)
 }
 
 fn persist(home: &Path, password: Option<String>) -> Result<(), CliError> {

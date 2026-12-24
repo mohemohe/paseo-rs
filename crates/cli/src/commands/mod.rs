@@ -9,6 +9,7 @@ pub mod access;
 pub mod agent;
 mod agent_activity;
 pub mod agent_support;
+pub mod auth;
 pub mod daemon;
 mod daemon_config;
 mod daemon_lifecycle;
@@ -92,6 +93,7 @@ pub fn root_command() -> Command {
         .subcommand(access::command())
         .subcommand(agent::command())
         .subcommands(agent::shortcut_commands())
+        .subcommand(auth::command())
         .subcommand(daemon::command())
         .subcommand(hooks::command())
         .subcommand(permit::command())
@@ -104,6 +106,18 @@ pub fn root_command() -> Command {
     #[cfg(unix)]
     let command = command.subcommand(terminal_host::command());
     command
+}
+
+/// Waits until the person or the system ends the command.
+async fn stop() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {result=tokio::signal::ctrl_c()=>result,_=term.recv()=>Ok(())}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 pub async fn daemon_request(

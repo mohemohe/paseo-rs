@@ -136,7 +136,7 @@ impl State {
                         !on_demand
                             || own.is_some_and(|own| own.entry.status != ProviderStatus::Ready)
                     }
-                    Refresh::Warm | Refresh::Config => false,
+                    Refresh::Warm | Refresh::Config | Refresh::Account => false,
                 };
                 let asked = again && reason == Refresh::Manual;
                 (again || own.is_none()).then_some((asked, !asked, asked))
