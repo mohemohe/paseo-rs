@@ -1,5 +1,5 @@
 //! The source panel for an open workspace file.
-use crate::i18n::{Lang, tr};
+use crate::i18n::{Lang, tr, trf};
 use crate::{
     State,
     file_panels::{Preview, directory, preview_viewport_key},
@@ -43,67 +43,18 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                 .color(t.foreground_muted),
         });
     }
-    let mut toolbar = row()
-        .w_full()
-        .px(12.)
-        .py(6.)
-        .center_y()
-        .gap(10.)
-        .border_sides([0., 0., 1., 0.], t.border)
-        .child(
-            text(path.to_owned())
-                .font(type_scale::code())
-                .color(t.foreground_muted)
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
-                .truncate()
-                .help(path.to_owned()),
-        );
-    if file.read_only() {
-        toolbar.push_child(
-            text(tr(lang, "読み取り専用"))
-                .font(type_scale::sm())
-                .color(t.foreground_muted),
-        );
-    } else if file.loaded() {
-        if file.saving() {
-            toolbar.push_child(
-                text(tr(lang, "保存中..."))
-                    .font(type_scale::sm())
-                    .color(t.foreground_muted),
-            );
-        } else if file.dirty() {
-            toolbar.push_child(
-                text("●")
-                    .label(tr(lang, "未保存の変更"))
-                    .color(t.status_warning),
-            );
-        }
-        toolbar.push_child(action_button(
-            pane_key(id, "file-save"),
-            tr(lang, "保存"),
-            tr(lang, "保存"),
-            state.is_connected() && file.can_save(false),
-            t.surface3,
-            t.foreground,
-            |s, _| s.save_file(false),
+    let preview = state.file_preview(path).filter(|_| file.loaded());
+    if file.loaded() && file.image.is_none() {
+        body.push_child(toolbar(
+            path,
+            file,
+            preview.map(|(_, shown)| shown),
+            lang,
+            t,
+            kit,
+            id,
         ));
     }
-    let preview = state.file_preview(path).filter(|_| file.loaded());
-    if let Some((_, shown)) = preview {
-        let path = path.to_owned();
-        let labels = [tr(lang, "プレビュー"), tr(lang, "ソース")];
-        toolbar.push_child(
-            SegmentedControl::new(&labels, Some(usize::from(!shown)))
-                .fit()
-                .label(tr(lang, "表示"))
-                .on_pick(move |s: &mut State, index, tx| s.show_file_source(&path, index == 1, tx))
-                .build(kit)
-                .key(pane_key(id, "file-preview-mode")),
-        );
-    }
-    body.push_child(toolbar);
     if let Some(conflict) = &file.conflict {
         body.push_child(alert(lang, file, conflict, state.is_connected(), t, id));
     }
@@ -162,6 +113,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         padding: EDITOR_PADDING,
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
+    let edited = key.clone();
     let input = TextArea::new(&file.edit)
         .plain()
         .label(path.to_owned())
@@ -170,16 +122,28 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .return_inserts_newline(true)
         .read_only(file.reloading || file.read_only())
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
-        .on_change(|s: &mut State, _| {
+        .on_change(move |s: &mut State, _| {
+            if let Some(file) = s.files.get_mut(&edited) {
+                file.edited = true;
+            }
             s.publish_unsaved();
         })
         .build(&kit)
         .key(pane_key(id, "file-editor"));
     let viewport = file.viewport.clone();
     let layout_viewport = file.viewport.clone();
+    let key = source_viewport_key(&state.selected_workspace, path);
+    let offset = file.source_offset.clone();
+    // Rune forgets where a viewport was once it is hidden. A line link scrolls it itself.
+    let left = (!file.scrolls_to_line()).then(|| (key.clone(), offset.get()));
     body.child(
         col()
-            .key(source_viewport_key(&state.selected_workspace, path))
+            .key(key)
+            .on_mount(move |_: &mut State, tx| {
+                if let Some((key, offset)) = left.clone() {
+                    tx.scroll_to_y(key, offset);
+                }
+            })
             .grow(1.)
             .shrink()
             .min_h(0.)
@@ -195,12 +159,89 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             .on_scroll_offset(move |pos| {
                 let mut current = viewport.get().unwrap_or_default();
                 current.offset = pos.offset[1];
+                offset.set(pos.offset[1]);
                 current.height = pos.viewport[1];
                 viewport.set(Some(current));
             })
             .child(input)
             .with_scroll_bar(t),
     )
+}
+
+/// The file's size and lines, whether it is saved, the caret, and the switch between the preview and
+/// the source (upstream `TextFileToolbar`).
+fn toolbar(
+    path: &str,
+    file: &Model,
+    preview: Option<bool>,
+    lang: Lang,
+    t: &Theme,
+    kit: &Kit,
+    id: Option<u64>,
+) -> El {
+    let faint = |value: String, label: String| {
+        text(value)
+            .label(label)
+            .font(type_scale::sm())
+            .color(t.foreground_extra_muted)
+    };
+    let (size, lines) = file.extent();
+    let size = crate::composer::format_bytes(size);
+    let lines = trf(lang, "{0} 行", &[&lines.to_string()]);
+    let about = trf(lang, "ファイルサイズ {0}", &[&size]);
+    let mut toolbar = row()
+        .key(pane_key(id, "file-toolbar"))
+        .w_full()
+        .h(metrics::HEADER_HEIGHT)
+        .px(12.)
+        .center_y()
+        .gap(12.)
+        .border_sides([0., 0., 1., 0.], t.border)
+        .child(
+            row()
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .center_y()
+                .gap(8.)
+                .child(faint(size, about))
+                .child(faint(lines.clone(), lines)),
+        );
+    let muted = |value| text(value).font(type_scale::sm()).color(t.foreground_muted);
+    if file.read_only() {
+        toolbar.push_child(muted(tr(lang, "読み取り専用")));
+    } else if file.saving() {
+        toolbar.push_child(muted(tr(lang, "保存中...")));
+    } else if file.save_failed() {
+        toolbar.push_child(muted(tr(lang, "保存に失敗しました")).color(t.status_danger));
+    } else if file.dirty() {
+        toolbar.push_child(
+            el().size(6., 6.)
+                .radius(3.)
+                .fill(t.foreground_extra_muted)
+                .role("img")
+                .label(tr(lang, "未保存の変更")),
+        );
+    }
+    if preview != Some(true) {
+        let (line, column) = file.caret();
+        let (line, column) = (line.to_string(), column.to_string());
+        let label = trf(lang, "{0} 行、{1} 列", &[&line, &column]);
+        toolbar.push_child(faint(format!("Ln {line}, Col {column}"), label));
+    }
+    if let Some(shown) = preview {
+        let path = path.to_owned();
+        let labels = [tr(lang, "プレビュー"), tr(lang, "ソース")];
+        toolbar.push_child(
+            SegmentedControl::new(&labels, Some(usize::from(!shown)))
+                .fit()
+                .label(tr(lang, "表示"))
+                .on_pick(move |s: &mut State, index, _| s.show_file_source(&path, index == 1))
+                .build(kit)
+                .key(pane_key(id, "file-preview-mode")),
+        );
+    }
+    toolbar
 }
 
 /// The rendered file, in the column a chat has.
@@ -212,9 +253,12 @@ fn markdown(state: &State, path: &str, file: &Model, t: &Theme) -> El {
     if let Some(width) = metrics::content_max_width() {
         frame = frame.max_w(width);
     }
+    let key = preview_viewport_key(workspace, path);
     let offset = file.panel.preview_offset.clone();
+    let (scrolled, left) = (key.clone(), offset.get());
     col()
-        .key(preview_viewport_key(workspace, path))
+        .key(key)
+        .on_mount(move |_: &mut State, tx| tx.scroll_to_y(scrolled.clone(), left))
         .grow(1.)
         .shrink()
         .min_h(0.)

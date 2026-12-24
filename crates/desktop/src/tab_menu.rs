@@ -29,6 +29,10 @@ pub(crate) struct TabActions {
 }
 
 impl TabActions {
+    pub(crate) fn asks_to_close(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     pub(crate) fn restore_confirmation(&mut self, previous: Self) {
         self.confirm = previous.confirm;
     }

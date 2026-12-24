@@ -142,6 +142,8 @@ pub(crate) fn collapsed_unc(value: &str) -> Option<String> {
     })
 }
 
+/// Upstream `AUTOSAVE_DELAY_MS`.
+const AUTOSAVE_DELAY: f64 = 0.8;
 /// Lines of context kept above a line link's target line.
 const SCROLL_MARGIN_LINES: f32 = 3.0;
 /// Frames to wait for the source panel's layout before dropping a pending line scroll.
@@ -216,8 +218,16 @@ pub(crate) struct Model {
     unreadable: bool,
     /// Measured source viewport, shared with the view's scroll observer.
     pub(crate) viewport: Rc<Cell<Option<FileViewport>>>,
+    /// How far the source is scrolled, also while it is hidden.
+    pub(crate) source_offset: Rc<Cell<f32>>,
     /// A line link's scroll target waiting for the source panel to lay out.
     scroll_target: Option<ScrollTarget>,
+    /// The user edited the file since the autosave was scheduled.
+    pub(crate) edited: bool,
+    /// When the edits are saved.
+    autosave: Option<f64>,
+    /// The last save failed.
+    save_failed: bool,
     /// Which panel shows the file.
     pub(crate) panel: crate::file_panels::TabPanel,
 }
@@ -234,6 +244,29 @@ impl Model {
                 .base
                 .as_ref()
                 .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
+    }
+
+    /// The size of the file on disk, and the lines of the text shown.
+    pub(crate) fn extent(&self) -> (u64, usize) {
+        let size = self.base.as_ref().map_or(0, |(_, text)| text.len());
+        let lines = self.edit.text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        (size as u64, lines)
+    }
+
+    /// The line and column of the caret, from 1. A column is a UTF-16 unit, as upstream counts.
+    pub(crate) fn caret(&self) -> (usize, usize) {
+        let line = self.edit.line_of_byte(self.edit.focus);
+        let start = self.edit.line_range(line).start;
+        let before = self.edit.text.get(start..self.edit.focus);
+        (
+            line + 1,
+            before.map_or(0, |text| text.encode_utf16().count()) + 1,
+        )
+    }
+
+    /// Whether a line link is still to scroll the source.
+    pub(crate) fn scrolls_to_line(&self) -> bool {
+        self.scroll_target.is_some()
     }
 
     pub(crate) fn dirty(&self) -> bool {
@@ -255,6 +288,11 @@ impl Model {
             cwd: self.cwd.clone(),
             path: self.path.clone(),
         }
+    }
+
+    /// Whether the edits stay unsaved until the user edits or saves again.
+    pub(crate) fn save_failed(&self) -> bool {
+        self.save_failed && self.dirty() && !self.edited && self.autosave.is_none()
     }
 
     pub(crate) fn saving(&self) -> bool {
@@ -297,7 +335,7 @@ impl Model {
     }
 
     fn fail(&mut self, error: String) {
-        self.saving = None;
+        self.save_failed = self.saving.take().is_some();
         self.reloading = false;
         self.notice = Some(error);
     }
@@ -325,6 +363,8 @@ impl Model {
             _ => &self.base.as_ref().unwrap().0,
         };
         self.saving = Some(self.edit.text.clone());
+        (self.edited, self.autosave) = (false, None);
+        self.save_failed = false;
         self.send(
             tx,
             FileOperation::Write {
@@ -392,6 +432,7 @@ impl Model {
                 .then_some(Conflict::Changed(
                     (text.len() as u64 <= MAX_EDITABLE_BYTES).then_some(stamp),
                 ));
+            self.edited = true;
             return;
         }
         if self.edit.text != text {
@@ -482,6 +523,7 @@ impl Model {
                         sent,
                     ));
                     self.conflict = None;
+                    self.edited = self.dirty();
                 }
             }
             Ok(FileReply::Written(FileWriteResult::Conflict { version })) => {
@@ -981,6 +1023,42 @@ impl State {
         }
     }
 
+    /// Saves edits once the user paused, on screen or not. Nothing is written while a dialog asks
+    /// whether to discard them.
+    pub(crate) fn poll_autosave(&mut self, seconds: f64, tx: &mut Tx) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        let asking = self.quit_confirmation.is_some() || self.tab_actions.asks_to_close();
+        let commands = self.bridge_commands.as_ref();
+        let mut saved = false;
+        for ((workspace, path), file) in &mut self.files {
+            if std::mem::take(&mut file.edited) {
+                file.autosave = Some(seconds + AUTOSAVE_DELAY);
+            }
+            let Some(due) = file.autosave else {
+                continue;
+            };
+            if !file.can_save(false) {
+                // Edits made during a save wait for it.
+                if !file.saving() {
+                    file.autosave = None;
+                }
+            } else if seconds < due {
+                tx.wake_at(due);
+            } else if !asking
+                && self
+                    .file_discard
+                    .as_ref()
+                    .is_none_or(|tab| !tab.is(workspace, path))
+            {
+                file.save(commands, false);
+                saved = true;
+            }
+        }
+        saved
+    }
+
     pub(crate) fn reload_file(&mut self) {
         if let Some((file, tx)) = self.active_file().filter(|(f, _)| !f.saving()) {
             file.reloading = true;
@@ -1162,6 +1240,79 @@ mod tests {
         s.save_file(false);
         assert!(matches!(request(&rx).operation,
             FileOperation::Write { path, content, .. } if path == renamed && content == "draft"));
+    }
+
+    #[test]
+    fn edits_are_saved_after_a_pause_unless_a_dialog_asks_to_discard_them() {
+        let (s, rx, _) = fixture();
+        let mut rt = rune::Runtime::new(s, crate::view, (900., 600.), rune::Env::new(true, 1.));
+        let typed = |rt: &mut rune::Runtime<State>, value: &str| {
+            edit(&mut rt.state, value);
+            let key = (rt.state.selected_workspace.clone(), PATH.to_owned());
+            rt.state.files.get_mut(&key).unwrap().edited = true;
+        };
+        let poll = |rt: &mut rune::Runtime<State>, seconds| {
+            let mut saved = false;
+            rt.update(|s, tx| saved = s.poll_autosave(seconds, tx));
+            saved
+        };
+        let written = |rx: &Receiver<BridgeCommand>| {
+            let save = request(rx);
+            let FileOperation::Write { content, .. } = &save.operation else {
+                panic!("expected a write");
+            };
+            (content.clone(), save)
+        };
+        typed(&mut rt, "one");
+        assert!(!poll(&mut rt, 1.));
+        typed(&mut rt, "two");
+        assert!(!poll(&mut rt, 1.5) && !poll(&mut rt, 1.9));
+        assert!(poll(&mut rt, 2.3));
+        let (content, save) = written(&rx);
+        assert_eq!(content, "two");
+
+        // What was typed during the save is saved after it.
+        typed(&mut rt, "three");
+        assert!(!poll(&mut rt, 3.) && !poll(&mut rt, 4.));
+        rt.state.apply_file(
+            &save.subscription_id,
+            save.generation,
+            Ok(FileReply::Written(FileWriteResult::Written {
+                modified_at: "2".into(),
+                revision: None,
+                size: 3,
+            })),
+        );
+        assert!(!poll(&mut rt, 4.));
+        rt.state.request_file_discard(PATH);
+        assert!(!poll(&mut rt, 5.));
+        rt.state.resolve_file_discard(false);
+        assert!(poll(&mut rt, 5.));
+        let (content, save) = written(&rx);
+        assert_eq!(content, "three");
+
+        // A failed save waits for the next edit.
+        let failed = Err("disk full".to_owned());
+        rt.state
+            .apply_file(&save.subscription_id, save.generation, failed);
+        assert!(!poll(&mut rt, 6.) && !poll(&mut rt, 9.));
+        assert!(rt.state.file_tab(PATH).unwrap().save_failed());
+        typed(&mut rt, "four");
+        assert!(!rt.state.file_tab(PATH).unwrap().save_failed());
+        assert!(!poll(&mut rt, 10.) && poll(&mut rt, 11.));
+    }
+
+    #[test]
+    fn the_caret_counts_from_one_in_utf16_units() {
+        let mut file = Model {
+            edit: TextEdit::new("ab\n😀c\n"),
+            ..Default::default()
+        };
+        for (byte, at) in [(0, (1, 1)), (2, (1, 3)), (7, (2, 3)), (9, (3, 1))] {
+            file.edit.set_selection(0, byte);
+            assert_eq!(file.caret(), at);
+        }
+        assert_eq!(file.extent(), (0, 3));
     }
 
     #[test]

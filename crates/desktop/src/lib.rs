@@ -189,6 +189,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         | state.compose.frame_images.poll(&state.compose.image_cache);
     let file_images = state.poll_file_images();
     let file_scroll = state.poll_file_scroll(tx);
+    let file_saved = state.poll_autosave(seconds, tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -196,6 +197,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || file_images
         || badges_changed
         || file_scroll
+        || file_saved
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {

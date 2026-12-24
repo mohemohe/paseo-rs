@@ -18,7 +18,7 @@ use rune_kit::{Dialog, Kit, Menu, MenuEntry, MenuItem};
 use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::i18n::{Lang, tr, trf};
-use crate::state::file_tab::{self, Model};
+use crate::state::file_tab::Model;
 use crate::state::{ActiveTab, Page, WorkspaceTab, WorkspaceTabSlot, update_settings};
 use crate::theme::{Theme, type_scale};
 use crate::{icons, plugin_icons, view::action_button};
@@ -137,7 +137,7 @@ pub(crate) struct TabPanel {
     remember: bool,
     /// Whether a panel with a preview shows the file's source instead.
     source: bool,
-    /// How far the Markdown preview is scrolled.
+    /// How far the Markdown preview is scrolled, also while it is hidden.
     pub(crate) preview_offset: Rc<Cell<f32>>,
     /// A panel stays mounted from the first time its tab is on screen.
     shown: Cell<bool>,
@@ -426,22 +426,10 @@ impl State {
         })
     }
 
-    /// Switches a file between its preview and its source, each where it was scrolled.
-    pub(crate) fn show_file_source(&mut self, path: &str, source: bool, tx: &mut Tx) {
-        let workspace = self.selected_workspace.clone();
-        let Some(file) = self.files.get_mut(&(workspace.clone(), path.to_owned())) else {
-            return;
-        };
-        if file.panel.source == source {
-            return;
-        }
-        file.panel.source = source;
-        if source {
-            let offset = file.viewport.get().map_or(0., |viewport| viewport.offset);
-            tx.scroll_to_y(file_tab::source_viewport_key(&workspace, path), offset);
-        } else {
-            let offset = file.panel.preview_offset.get();
-            tx.scroll_to_y(preview_viewport_key(&workspace, path), offset);
+    /// Switches a file between its preview and its source.
+    pub(crate) fn show_file_source(&mut self, path: &str, source: bool) {
+        if let Some(tab) = self.file_panel_mut(path) {
+            tab.source = source;
         }
     }
 

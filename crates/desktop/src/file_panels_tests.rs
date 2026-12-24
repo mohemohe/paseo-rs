@@ -542,7 +542,7 @@ fn open_loaded(rt: &mut Runtime<State>, path: &'static str, content: &str) {
 }
 
 fn pick_view(rt: &mut Runtime<State>, path: &'static str, source: bool) {
-    rt.update(move |state, tx| state.show_file_source(path, source, tx));
+    rt.update(move |state, _| state.show_file_source(path, source));
     settle(rt);
 }
 
@@ -579,6 +579,14 @@ fn a_markdown_file_opens_rendered_and_keeps_edits_and_places_across_views() {
     assert!(file.dirty());
     assert_eq!(file.panel.preview_offset.get(), 900.);
 
+    // So it is after another tab.
+    open_loaded(&mut rt, "b.txt", "words");
+    assert!(shows(&rt, "5 B") && shows(&rt, "1 行") && shows(&rt, "Ln 1, Col 1"));
+    rt.update(|state, _| state.open_file_tab("docs/a.md"));
+    settle(&mut rt);
+    let file = rt.state.file_tab("docs/a.md").unwrap();
+    assert_eq!(file.panel.preview_offset.get(), 900.);
+
     // A line shows in the source, also when the tab is already open.
     rt.update(|state, _| state.open_file_tab_from_link("docs/a.md", Some((150, 150))));
     for _ in 0..5 {
@@ -591,9 +599,14 @@ fn a_markdown_file_opens_rendered_and_keeps_edits_and_places_across_views() {
     let file = rt.state.file_tab("docs/a.md").unwrap();
     assert!(file.viewport.get().unwrap().offset > 900.);
     // Opening the file again leaves the view alone.
+    let place = file.source_offset.get();
+    rt.update(|state, _| state.open_file_tab("b.txt"));
+    settle(&mut rt);
     rt.update(|state, _| state.open_file_tab("docs/a.md"));
     settle(&mut rt);
     assert!(rt.find("file-editor").is_some());
+    let file = rt.state.file_tab("docs/a.md").unwrap();
+    assert_eq!(file.source_offset.get(), place);
 }
 
 #[test]
