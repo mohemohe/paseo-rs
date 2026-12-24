@@ -492,7 +492,7 @@ pub static FOLDER_GIT_2: Icon = lucide(
 /// Lucide `external-link`.
 pub static EXTERNAL_LINK: Icon = lucide(
     "lucide-external-link",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
 );
 
 /// Lucide `folder-open`.
@@ -547,17 +547,17 @@ pub static GITHUB: Icon = Icon {
 
 pub static KEYBOARD: Icon = lucide(
     "lucide-keyboard",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></g>"#,
 );
 
 pub static GIFT: Icon = lucide(
     "lucide-gift",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8M12 8v13M12 8H8a2.5 2.5 0 1 1 2-4l2 4 2-4a2.5 2.5 0 1 1 2 4Z"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v14"/><path d="M20 11v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8"/><path d="M7.5 7a1 1 0 0 1 0-5A4.8 8 0 0 1 12 7a4.8 8 0 0 1 4.5-5 1 1 0 0 1 0 5"/><rect x="3" y="7" width="18" height="4" rx="1"/></g>"#,
 );
 
 pub static ACTIVITY: Icon = lucide(
     "lucide-activity",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l3-9 4 18 3-9h5"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></g>"#,
 );
 
 /// Lucide `eye`: a read tool call.
@@ -610,7 +610,7 @@ pub static TAG: Icon = lucide(
 
 pub static CIRCLE: Icon = lucide(
     "lucide-circle",
-    r#"<circle fill="none" stroke="currentColor" stroke-width="1.5" cx="12" cy="12" r="10"/>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/></g>"#,
 );
 
 pub static SQUARE_CHECK_BIG: Icon = lucide(
@@ -626,7 +626,7 @@ pub static SELECTION_CHECK: Icon = lucide(
 /// Lucide `hard-drive-download`.
 pub static HARD_DRIVE_DOWNLOAD: Icon = lucide(
     "lucide-hard-drive-download",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v8"/><path d="m16 6-4 4-4-4"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 18h.01"/><path d="M10 18h.01"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 18h.01"/><path d="M12 2v8"/><path d="m15 7-3 3-3-3"/><path d="M6 18h.01"/><rect x="2" y="14" width="20" height="8" rx="2"/></g>"#,
 );
 
 /// Lucide `key-round`.
@@ -638,7 +638,7 @@ pub static KEY_ROUND: Icon = lucide(
 /// Lucide `route`.
 pub static ROUTE: Icon = lucide(
     "lucide-route",
-    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></g>"#,
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5h8.5a1 1 0 0 1 0 7h-11a1 1 0 0 0 0 7H15"/><circle cx="18" cy="19" r="3"/><circle cx="6" cy="5" r="3"/></g>"#,
 );
 
 /// Lucide `puzzle`.
@@ -688,14 +688,6 @@ pub(crate) fn find(name: &str) -> Option<&'static Icon> {
             "selectioncheck" | "sidebarselectioncheck" => &SELECTION_CHECK,
             "discord" => &DISCORD,
             "github" => &GITHUB,
-            // Bodies these statics drew before the catalog, kept so those icons stay as they were.
-            "circle" => &CIRCLE,
-            "externallink" => &EXTERNAL_LINK,
-            "keyboard" => &KEYBOARD,
-            "gift" => &GIFT,
-            "activity" => &ACTIVITY,
-            "harddrivedownload" => &HARD_DRIVE_DOWNLOAD,
-            "route" => &ROUTE,
             // Names lucide-static now lists as aliases; the statics keep their own `name`.
             "circlehelp" => &CIRCLE_HELP,
             "circlealert" => &CIRCLE_ALERT,

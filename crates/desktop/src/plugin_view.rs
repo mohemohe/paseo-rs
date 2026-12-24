@@ -1868,6 +1868,26 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             .focusable(!pressable_disabled)
             .on_focus_change(move |state: &mut State, on, _| changed(state, on));
     }
+    // Space presses it, and holds it until the key comes up.
+    for on in [true, false] {
+        let Some(changed) = state_changed(paseo_plugin_ui::PRESSED_EVENT) else {
+            break;
+        };
+        let path = path.clone();
+        let press = move |state: &mut State, key: &rune::KeyEvent, tx: &mut Tx| {
+            // Keys of a control inside it come here too. A release may come after focus moved.
+            let own = !on || tx.focused() == Some(&path);
+            if own && key.key == rune::Key::Text(" ".into()) && !tx.key_repeat() {
+                changed(state, on);
+            }
+            false
+        };
+        element = if on {
+            element.on_key(press)
+        } else {
+            element.on_key_up(press)
+        };
+    }
     let pressed = state_changed(paseo_plugin_ui::PRESSED_EVENT);
     let pan = events.get(paseo_plugin_ui::PAN_GESTURE_EVENT).copied();
     if pressed.is_some() || pan.is_some() {
@@ -3639,6 +3659,16 @@ mod tests {
                 if state.settings_list {
                     events.remove("onPress");
                 }
+                let inner = NeutralNode::Element {
+                    component: HostComponentKind::Pressable,
+                    key: None,
+                    props: BTreeMap::new(),
+                    style: serde_json::from_value(json!({"width": 80, "height": 10})).unwrap(),
+                    accessibility_role: None,
+                    accessibility_label: None,
+                    events: BTreeMap::from([("onPress".to_owned(), 6)]),
+                    children: vec![],
+                };
                 let pressable = NeutralNode::Element {
                     component: HostComponentKind::Pressable,
                     key: None,
@@ -3647,7 +3677,7 @@ mod tests {
                     accessibility_role: None,
                     accessibility_label: None,
                     events,
-                    children: vec![],
+                    children: vec![inner],
                 };
                 let tree = NeutralUiTree {
                     panel_id: "form".into(),
@@ -3674,15 +3704,34 @@ mod tests {
         };
         let state = |handler, on: bool| (handler, Some(json!(on)));
         rt.frame(0.0);
-        rt.pointer_move(10.0, 10.0);
+        rt.pointer_move(10.0, 18.0);
         rt.frame(0.016);
         assert_eq!(sent(), [state(4, true)]);
-        rt.pointer_down(10.0, 10.0);
+        rt.pointer_down(10.0, 18.0);
         rt.frame(0.016);
         assert_eq!(sent(), [state(3, true), state(2, true)]);
-        rt.pointer_up(10.0, 10.0);
+        rt.pointer_up(10.0, 18.0);
         rt.frame(0.016);
         assert_eq!(sent(), [state(2, false), (1, None)]);
+
+        let space = || rune::KeyEvent::from(rune::Key::Text(" ".into()));
+        rt.key(space());
+        rt.frame(0.016);
+        assert_eq!(sent(), [state(2, true), (1, None)]);
+        rt.key_up(space());
+        rt.frame(0.016);
+        assert_eq!(sent(), [state(2, false)]);
+
+        // The keys of a control inside it are not its own.
+        rt.pointer_down(10.0, 5.0);
+        rt.pointer_up(10.0, 5.0);
+        rt.frame(0.016);
+        sent();
+        rt.key(space());
+        rt.frame(0.016);
+        assert_eq!(sent(), [(6, None)]);
+        rt.key_up(space());
+        rt.frame(0.016);
 
         // Disabled under the pointer, it takes nothing new and still ends what began.
         rt.update(|state, _| state.sidebar_open = !state.sidebar_open);
@@ -3691,9 +3740,9 @@ mod tests {
         rt.frame(0.016);
         let ended = sent();
         assert!(ended.contains(&state(4, false)), "{ended:?}");
-        rt.pointer_move(10.0, 10.0);
-        rt.pointer_down(10.0, 10.0);
-        rt.pointer_up(10.0, 10.0);
+        rt.pointer_move(10.0, 18.0);
+        rt.pointer_down(10.0, 18.0);
+        rt.pointer_up(10.0, 18.0);
         rt.frame(0.016);
         assert!(!sent().iter().any(|(_, on)| *on == Some(json!(true))));
 
@@ -3703,8 +3752,8 @@ mod tests {
             state.settings_list = true;
         });
         rt.frame(0.016);
-        rt.pointer_down(10.0, 10.0);
-        rt.pointer_up(10.0, 10.0);
+        rt.pointer_down(10.0, 18.0);
+        rt.pointer_up(10.0, 18.0);
         rt.frame(0.016);
         let states = sent();
         assert!(states.contains(&state(3, true)), "{states:?}");

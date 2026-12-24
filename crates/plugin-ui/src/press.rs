@@ -97,8 +97,7 @@ pub(crate) fn listen(
             let id = events.remove(name)?;
             event_handlers.remove(&id)
         });
-        let kept = live | current != 0;
-        if !kept && start.is_none() && end.is_none() {
+        if live | current == 0 && start.is_none() && end.is_none() {
             continue;
         }
         let changed = NativeFunction::from_copy_closure_with_captures(
@@ -113,13 +112,16 @@ pub(crate) fn listen(
              context| {
                 let (key, [state, live], start, end) = captures;
                 let on = args.first().is_some_and(JsValue::to_boolean);
-                if *state != 0 {
-                    let host = HostStateHandle::get(context)?;
+                let host = HostStateHandle::get(context)?;
+                {
                     let mut host = host.0.borrow_mut();
                     let states = host.press_states.entry(key.clone()).or_default();
                     let before = *states;
                     *states = if on { before | state } else { before & !state };
-                    if *states != before && state & live != 0 {
+                    if *states == before {
+                        return Ok(JsValue::undefined());
+                    }
+                    if state & live != 0 {
                         host.dirty_instances.insert(key.0);
                     }
                 }
@@ -128,12 +130,7 @@ pub(crate) fn listen(
                     None => Ok(JsValue::undefined()),
                 }
             },
-            (
-                (instance_id, path.to_owned()),
-                [if kept { state } else { 0 }, live],
-                start,
-                end,
-            ),
+            ((instance_id, path.to_owned()), [state, live], start, end),
         );
         let changed = changed.to_js_function(context.realm());
         let id =

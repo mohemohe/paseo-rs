@@ -1269,6 +1269,8 @@ pub struct PluginRegistryEntry {
     pub requirements_app: Option<String>,
     pub categories: Vec<String>,
     pub artifact_kind: String,
+    /// The package of an npm listing.
+    pub npm_package: Option<String>,
     pub artifact_commit: Option<String>,
     pub review_policy_url: Option<String>,
     pub scorecard_health_grade: Option<String>,
@@ -1343,6 +1345,8 @@ impl Default for PluginBrowse {
 pub(crate) enum PluginBrowseMenu {
     Category,
     Sort,
+    /// The links of the open plugin's page.
+    Links,
 }
 
 /// Upstream `DirectorySort`.

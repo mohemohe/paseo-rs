@@ -1819,7 +1819,7 @@ fn plugin_detail_page(
         page.push_child(plugin_host_offline_alert(state, t));
     }
     match registry {
-        Some(entry) => page.child(listed_plugin_page(state, plugin, &entry, t)),
+        Some(entry) => page.child(listed_plugin_page(state, plugin, &entry, t, kit, layer)),
         None => page.child(plugin_detail(state, plugin, t)),
     }
 }
@@ -1862,6 +1862,8 @@ fn listed_plugin_page(
     plugin: &PluginInstallation,
     entry: &PluginRegistryEntry,
     t: &Theme,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
     let detail_result = state.plugin_registry_details.get(&entry.id);
@@ -1938,7 +1940,18 @@ fn listed_plugin_page(
             .w_full()
             .child(listed_plugin_hero(state, plugin, entry, t))
     });
-    root.push_child(hero);
+    root.push_child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(hero.grow(1.0).w(0.0).min_w(0.0))
+            .children(
+                gallery::listing_menu(state, entry, t, kit, layer)
+                    // Beside the header, which is as tall as its icon.
+                    .map(|menu| row().h(48.0).center_y().child(menu)),
+            ),
+    );
 
     // Upstream `listingImages`: localized image media only; videos are not shown.
     let images = entry.images(crate::state::registry_locale(lang));
@@ -2109,9 +2122,6 @@ fn listed_plugin_page(
                 sidebar.push_child(glance);
             }
             sidebar.push_child(listed_details_card(state, plugin, entry, detail, t));
-            if let Some(links) = listing_links_card(lang, entry, t) {
-                sidebar.push_child(links);
-            }
             if let Some(author) = author_card(state, entry, t) {
                 sidebar.push_child(author);
             }
@@ -3478,57 +3488,6 @@ fn funding_button(lang: Lang, index: usize, funding: &PluginFundingLink, t: &The
         .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
             crate::sidebar_actions::open_plugin_link(state, tx, &url);
         })
-}
-
-/// The links upstream adds to the plugin's action menu.
-fn listing_links_card(lang: Lang, entry: &PluginRegistryEntry, t: &Theme) -> Option<El> {
-    if entry.links.is_empty() {
-        return None;
-    }
-    let links = entry.links.iter().enumerate().map(|(index, link)| {
-        let glyph = match link.icon.as_deref() {
-            Some("globe") => "Globe",
-            Some("book") => "BookOpen",
-            Some("bug") => "Bug",
-            Some("message") => "MessageSquare",
-            Some("code") => "Code",
-            Some("heart") => "Heart",
-            Some("changelog") => "History",
-            _ => "ExternalLink",
-        };
-        let url = link.url.clone();
-        row()
-            .key(format!("plugin-link-{index}"))
-            .role("button")
-            .label(link.label.clone())
-            .focusable(true)
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(icon(icons::named(glyph), 14.0).color(t.foreground_extra_muted))
-            .child(
-                text(link.label.clone())
-                    .font(type_scale::sm())
-                    .color(t.foreground_muted)
-                    .truncate(),
-            )
-            .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
-                crate::sidebar_actions::open_plugin_link(state, tx, &url);
-            })
-    });
-    Some(
-        col()
-            .key("plugin-links-card")
-            .role("group")
-            .label(tr(lang, "リンク"))
-            .w_full()
-            .padding(16.0)
-            .gap(10.0)
-            .radius(8.0)
-            .fill(t.surface1)
-            .border(1.0, t.border)
-            .children(links),
-    )
 }
 
 fn author_link(key: String, label: String, url: String, t: &Theme) -> El {

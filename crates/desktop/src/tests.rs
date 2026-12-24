@@ -6627,6 +6627,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         requirements_paseo: Some(">=0.18.1".into()),
         categories: vec!["Providers".into(), "Orchestration".into()],
         artifact_kind: "npm".into(),
+        npm_package: Some("@supermomonga/paseo-harness-provider".into()),
         review_policy_url: Some("https://example.com/review".into()),
         scorecard_health_grade: Some("excellent".into()),
         review_status: Some("passed".into()),
@@ -6771,7 +6772,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         "plugin-details-local-example",
         "plugin-author-card-supermomonga/paseo-harness",
         "plugin-tags-local-example",
-        "plugin-link-0",
+        "plugin-page-links",
         "plugin-funding-0",
         "plugin-related-supermomonga/other-plugin",
     ] {
@@ -6785,7 +6786,6 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         "MIT",
         "Providers",
         "Orchestration",
-        "Docs",
         "GitHub でスポンサー",
         "関連プラグイン",
     ] {
@@ -6794,6 +6794,28 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
             "{expected}: {texts:?}"
         );
     }
+    // The listing's own places, then those its author named.
+    rt.click("plugin-page-links");
+    rt.frame(0.0);
+    let labels = ["リポジトリ", "バグを報告", "npm で表示", "Docs"];
+    for (index, label) in labels.into_iter().enumerate() {
+        let key = format!("plugin-link-{index}");
+        let elements = rt.elements().into_iter();
+        let mut item = elements.filter(|element| {
+            let own = element.key.as_deref();
+            own.is_some_and(|own| own.ends_with(&key))
+        });
+        assert_eq!(item.next().and_then(|item| item.label), Some(label.into()));
+    }
+    rt.click("plugin-link-1");
+    rt.frame(0.0);
+    assert!(rt.find("plugin-link-0").is_none());
+    assert!(matches!(
+        rt.state.outgoing_actions.last(),
+        Some(crate::state::MockOutgoingAction::ExternalUrlRequested { url })
+            if url == "https://github.com/supermomonga/paseo-harness/issues/new"
+    ));
+
     rt.click("plugin-page-tab-overview");
     rt.frame(0.0);
     assert_eq!(rt.state.plugin_page_tab, PluginPageTab::Overview);

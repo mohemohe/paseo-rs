@@ -584,13 +584,13 @@ fn filter_menu(
 ) -> El {
     let slug = match menu {
         PluginBrowseMenu::Category => "plugin-category-filter",
-        PluginBrowseMenu::Sort => "plugin-sort",
+        _ => "plugin-sort",
     };
     let shown = &state.plugin_browse;
     let open = shown.menu == Some(menu);
     let selected = |browse: &PluginBrowse| match menu {
         PluginBrowseMenu::Category => browse.category == shown.category,
-        PluginBrowseMenu::Sort => browse.sort == shown.sort,
+        _ => browse.sort == shown.sort,
     };
     let current = choices.iter().find(|(_, browse)| selected(browse));
     let current = current.map_or_else(
@@ -629,6 +629,102 @@ fn filter_menu(
     }
     list.on_close(|s: &mut State| s.plugin_browse.menu = None)
         .build(kit, layer)
+}
+
+/// A new issue on the listing's repository, if that is on GitHub (upstream `pluginReportBugUrl`).
+fn report_bug_url(repository: &str) -> Option<String> {
+    let remote = paseo_core::git_remote::parse_git_remote_location(repository)?;
+    let mut path = remote.path.split('/').filter(|part| !part.is_empty());
+    let (owner, name) = (path.next()?, path.next()?);
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    matches!(remote.host.as_str(), "github.com" | "www.github.com")
+        .then(|| format!("https://github.com/{owner}/{name}/issues/new"))
+}
+
+/// The links of a listing's page (upstream `ListingMenuItems`).
+pub(super) fn listing_menu(
+    state: &State,
+    entry: &PluginRegistryEntry,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let lang = state.settings.lang();
+    let repository = entry.repository_url.as_deref();
+    let repository = repository.filter(|url| url.starts_with("https://"));
+    let link = |icon, label: &str, url: String| (icon, label.to_owned(), url);
+    let own = [
+        repository.map(|url| link("ArrowUpRight", tr(lang, "リポジトリ"), url.to_owned())),
+        repository
+            .and_then(report_bug_url)
+            .map(|url| link("Bug", tr(lang, "バグを報告"), url)),
+        entry.npm_package.as_ref().map(|package| {
+            let url = format!("https://www.npmjs.com/package/{package}");
+            link("Package", tr(lang, "npm で表示"), url)
+        }),
+    ];
+    let own: Vec<_> = own.into_iter().flatten().collect();
+    let authored = entry.links.iter().map(|entry| {
+        let icon = match entry.icon.as_deref() {
+            Some("globe") => "Globe",
+            Some("book") => "BookOpen",
+            Some("bug") => "Bug",
+            Some("message") => "MessageSquare",
+            Some("code") => "CodeXml",
+            Some("heart") => "Heart",
+            Some("changelog") => "RotateCcwClock",
+            _ => "ArrowUpRight",
+        };
+        link(icon, &entry.label, entry.url.clone())
+    });
+    let separated = own.len();
+    let links: Vec<_> = own.into_iter().chain(authored).collect();
+    if links.is_empty() {
+        return None;
+    }
+    let menu = PluginBrowseMenu::Links;
+    let open = state.plugin_browse.menu == Some(menu);
+    let label = trf(
+        lang,
+        "{0} のアクション",
+        &[entry.localized_title(crate::state::registry_locale(lang))],
+    );
+    let trigger = row()
+        .key("plugin-page-links")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .expanded(open)
+        .size(28.0, 28.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(t.surface_hover)
+        .child(icon(&icons::ELLIPSIS, 16.0).color(t.foreground_muted))
+        .on_press(move |s: &mut State| s.plugin_browse.menu = (!open).then_some(menu));
+    let mut list = Menu::new("plugin-page-links-menu")
+        .label(label)
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .min_width(230.0);
+    for (index, (glyph, label, url)) in links.into_iter().enumerate() {
+        if index == separated && index > 0 {
+            list = list.separator();
+        }
+        list = list.item(
+            MenuItem::new(label)
+                .key(format!("plugin-link-{index}"))
+                .icon(icons::named(glyph))
+                .on_select_tx(move |s: &mut State, tx| {
+                    s.plugin_browse.menu = None;
+                    crate::sidebar_actions::open_plugin_link(s, tx, &url);
+                }),
+        );
+    }
+    Some(
+        list.on_close(|s: &mut State| s.plugin_browse.menu = None)
+            .build(kit, layer),
+    )
 }
 
 fn filters(

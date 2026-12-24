@@ -13349,6 +13349,11 @@ fn plugin_registry_entry(
             })
             .collect(),
         artifact_kind: listing.artifact.kind.clone(),
+        npm_package: listing
+            .artifact
+            .package
+            .clone()
+            .filter(|_| listing.artifact.kind == "npm"),
         artifact_commit: listing.artifact.commit.clone(),
         review_policy_url: review_policy_url.map(str::to_owned),
         scorecard_health_grade: scorecard
