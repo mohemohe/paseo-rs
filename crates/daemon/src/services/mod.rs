@@ -32,6 +32,7 @@ pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
 mod mcp_http;
+pub(crate) mod mcp_server;
 pub(crate) mod network_tunnel;
 pub(crate) mod paseo_tools;
 pub(crate) mod plugin;
@@ -111,6 +112,7 @@ pub(crate) struct DaemonServices {
     pub(crate) clients: Arc<clients::Registry>,
     pub(crate) browser: browser::BrowserToolsBroker,
     tool_context: paseo_tools::ToolContext,
+    pub(crate) mcp_server: mcp_server::McpServer,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: Arc<WorkspaceService>,
@@ -164,7 +166,7 @@ impl DaemonServices {
         sender: Arc<dyn crate::integrations::PushSender>,
         skills_home: Option<PathBuf>,
         provider_installation: provider_installation::ProviderInstallationService,
-    ) -> Self {
+    ) -> paseo_core::database::DatabaseResult<Self> {
         let registries = SharedRegistries::new(&paseo_home);
         let events = Arc::new(EventSources::default());
         let git = GitRuntimeService::with_programs(
@@ -264,8 +266,16 @@ impl DaemonServices {
                 tracing::warn!(%error, "Failed to update bundled agent skills");
             }
         });
-        Self {
+        let mcp_server = mcp_server::McpServer::open(
+            &paseo_home,
+            tool_context.clone(),
+            workspace.tunnels().clone(),
+            listen.parse().ok(),
+            Arc::clone(&integrations.network_interfaces),
+        )?;
+        Ok(Self {
             tool_context,
+            mcp_server,
             change_requests,
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
@@ -306,7 +316,7 @@ impl DaemonServices {
             usage,
             events,
             paseo_home,
-        }
+        })
     }
 
     /// Publishes what terminals report: their lists, the status of their workspaces, and

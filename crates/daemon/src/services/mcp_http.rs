@@ -2,8 +2,8 @@
 use super::{
     DaemonServices,
     paseo_tools::{
-        ToolCaller, ToolScope,
-        mcp::{HTTP_SERVER_INFO, MODERN_VERSION, VERSION_KEY, handle_mcp_message},
+        ToolCaller, ToolContext, ToolScope,
+        mcp::{HTTP_SERVER_INFO, MODERN_VERSION, McpServerInfo, VERSION_KEY, handle_mcp_message},
     },
 };
 use futures_util::FutureExt;
@@ -12,7 +12,7 @@ use std::{io, panic::AssertUnwindSafe, time::Duration};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-const LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// Where agent hooks report what the terminal they run in is doing.
 pub(super) const TERMINAL_ACTIVITY_PATH: &str = "/api/terminal-activity";
 /// Upstream's `express.json()` default. Reports are tiny, and anyone local can send one.
@@ -43,26 +43,28 @@ enum Framing {
     Length(usize),
 }
 
-struct Request<'a> {
-    method: &'a str,
-    query: &'a str,
+pub(super) struct Request<'a> {
+    pub(super) method: &'a str,
+    pub(super) path: &'a str,
+    pub(super) query: &'a str,
     headers: &'a str,
 }
 
 impl<'a> Request<'a> {
-    fn parse(head: &'a [u8]) -> Option<Self> {
+    pub(super) fn parse(head: &'a [u8]) -> Option<Self> {
         let (line, headers) = std::str::from_utf8(head).ok()?.split_once("\r\n")?;
         let (method, rest) = line.split_once(' ')?;
         let (path, _) = rest.split_once(' ')?;
-        let query = path.split_once('?').map_or("", |(_, q)| q);
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         Some(Self {
             method,
+            path,
             query,
             headers,
         })
     }
 
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers.split("\r\n").find_map(|line| {
             let (key, value) = line.split_once(':')?;
             (key.eq_ignore_ascii_case(name) && !value.contains(['\r', '\n'])).then(|| value.trim())
@@ -92,15 +94,42 @@ impl<'a> Request<'a> {
         headers
     }
 
-    async fn authorized(&self, password: &super::password::PasswordStore) -> Result<(), Response> {
+    /// The agent that asks, or nobody in particular when the owner does. An agent's token speaks
+    /// for that agent only. Over TCP the owner needs the password, even when the daemon has none.
+    async fn caller(
+        &self,
+        password: &super::password::PasswordStore,
+        tcp: bool,
+    ) -> Result<Option<String>, Response> {
+        let header = self.header("Authorization");
+        let asked = self.query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(key) == "callerAgentId").then(|| decode(value))
+        });
+        let token = header.and_then(|header| header.strip_prefix("Bearer "));
+        if let Some(agent) = token.and_then(|token| password.agent_of_mcp_token(token.trim())) {
+            return if asked.as_ref().is_some_and(|asked| asked != agent) {
+                let error = json!({"error":"callerAgentId does not match token"});
+                Err(json_response(StatusCode::FORBIDDEN, error))
+            } else {
+                Ok(Some(agent.to_owned()))
+            };
+        }
+        let rejected = |super::password::HttpRejection(status, error)| {
+            json_response(status, json!({"error": error}))
+        };
+        if tcp && password.hash().is_none() {
+            let status = StatusCode::UNAUTHORIZED;
+            return Err(rejected(super::password::HttpRejection(
+                status,
+                "Unauthorized",
+            )));
+        }
         password
-            .authorize_http(self.header("Authorization"), |token| {
-                paseo_core::auth::tokens_equal(&password.mcp_token, token)
-            })
+            .authorize_http(header, |_| false)
             .await
-            .map_err(|super::password::HttpRejection(status, error)| {
-                json_response(status, json!({"error": error}))
-            })
+            .map_err(rejected)?;
+        Ok(asked.filter(|id| !id.is_empty()))
     }
 
     fn framing(&self) -> io::Result<Framing> {
@@ -134,7 +163,26 @@ impl<'a> Request<'a> {
         })
     }
 
-    async fn body(&self, mut reader: impl AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
+    /// `None` for a chunked body or a broken header.
+    pub(super) fn content_length(&self) -> Option<usize> {
+        match self.framing().ok()? {
+            Framing::Length(length) => Some(length),
+            Framing::Chunked => None,
+        }
+    }
+
+    /// The content type without its parameters, in lowercase.
+    pub(super) fn media_type(&self) -> Option<String> {
+        let value = self.header("Content-Type")?;
+        let media_type = value.split(';').next().unwrap_or_default();
+        Some(media_type.trim().to_ascii_lowercase())
+    }
+
+    pub(super) async fn body(
+        &self,
+        mut reader: impl AsyncBufRead + Unpin,
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         match self.framing()? {
             Framing::Chunked => loop {
@@ -149,12 +197,12 @@ impl<'a> Request<'a> {
                     read_trailers(&mut reader).await?;
                     break;
                 }
-                append(&mut reader, &mut body, size).await?;
+                append(&mut reader, &mut body, size, limit).await?;
                 if reader.read_u16().await? != u16::from_be_bytes(*b"\r\n") {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
             },
-            Framing::Length(size) => append(&mut reader, &mut body, size).await?,
+            Framing::Length(size) => append(&mut reader, &mut body, size, limit).await?,
         }
         Ok(body)
     }
@@ -229,6 +277,17 @@ impl<'a> Request<'a> {
         if self.method == "OPTIONS" {
             return empty(StatusCode::NO_CONTENT);
         }
+        if matches!(self.method, "POST" | "GET" | "DELETE")
+            && let Some(origin) = self.header("Origin")
+            && !self.allows_origin(services, origin)
+        {
+            return json_response(StatusCode::FORBIDDEN, json!({"error":"Origin not allowed"}));
+        }
+        // Before anything else that would tell a stranger about the daemon.
+        let caller = match self.caller(&services.password, tcp).await {
+            Ok(caller) => caller,
+            Err(response) => return response,
+        };
         let Some(enabled) = mcp_enabled(services).await else {
             return internal_error();
         };
@@ -238,50 +297,57 @@ impl<'a> Request<'a> {
                 json!({"error":"Agent MCP endpoint disabled"}),
             );
         }
-        if matches!(self.method, "POST" | "GET" | "DELETE")
-            && let Some(origin) = self.header("Origin")
-            && !self.allows_origin(services, origin)
-        {
-            return json_response(StatusCode::FORBIDDEN, json!({"error":"Origin not allowed"}));
-        }
-        if let Err(response) = self.authorized(&services.password).await {
-            return response;
-        }
         if self.method != "POST" {
             return rpc_error(StatusCode::METHOD_NOT_ALLOWED, -32000, "Method not allowed");
         }
-        if !self.header("Content-Type").is_some_and(|value| {
-            let media_type = value
-                .split_once(';')
-                .map_or(value, |(media_type, _)| media_type);
-            media_type.trim().eq_ignore_ascii_case("application/json")
-        }) {
-            return rpc_error(
+        let message = match self.message(reader, BODY_LIMIT).await {
+            Ok(message) => message,
+            Err(response) => return response,
+        };
+        let Ok(scope) = scope(services, caller).await else {
+            return internal_error();
+        };
+        self.answer(message, &services.tool_context, &scope, &HTTP_SERVER_INFO)
+            .await
+    }
+
+    /// The MCP message of a POST. `Err` already answers the client.
+    pub(super) async fn message(
+        &self,
+        reader: impl AsyncBufRead + Unpin,
+        limit: usize,
+    ) -> Result<Value, Response> {
+        if self.media_type().as_deref() != Some("application/json") {
+            return Err(rpc_error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 -32000,
                 "Unsupported Media Type: Content-Type must be application/json",
-            );
+            ));
         }
-        let body = match tokio::time::timeout(Duration::from_secs(10), self.body(reader)).await {
+        let read = self.body(reader, limit);
+        let body = match tokio::time::timeout(Duration::from_secs(10), read).await {
             Ok(Ok(body)) => body,
             Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
-                return json_response(
+                return Err(json_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     json!({"error":"Payload too large"}),
-                );
+                ));
             }
-            Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
-            _ => return parse_error(),
+            Err(_) => return Err(empty(StatusCode::REQUEST_TIMEOUT)),
+            _ => return Err(parse_error()),
         };
-        let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-            return parse_error();
-        };
-        if let Err(response) = self.validate_protocol(&message) {
-            return response;
-        }
-        let Ok(scope) = scope(services, self.query).await else {
-            return internal_error();
-        };
+        let message = serde_json::from_slice(&body).map_err(|_| parse_error())?;
+        self.validate_protocol(&message)?;
+        Ok(message)
+    }
+
+    pub(super) async fn answer(
+        &self,
+        message: Value,
+        ctx: &ToolContext,
+        scope: &ToolScope,
+        info: &McpServerInfo,
+    ) -> Response {
         if message.as_array().is_some_and(Vec::is_empty) {
             return rpc_error(StatusCode::OK, -32600, "Invalid Request");
         }
@@ -292,9 +358,7 @@ impl<'a> Request<'a> {
         };
         let mut replies = Vec::new();
         for message in messages {
-            if let Some(reply) =
-                handle_mcp_message(&services.tool_context, &scope, &HTTP_SERVER_INFO, message).await
-            {
+            if let Some(reply) = handle_mcp_message(ctx, scope, info, message).await {
                 replies.push(reply);
             }
         }
@@ -347,7 +411,7 @@ impl Request<'_> {
         if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
             return json_response(StatusCode::FORBIDDEN, json!({"error":"Forbidden"}));
         }
-        let body = self.body(reader.take(ACTIVITY_LIMIT));
+        let body = self.body(reader.take(ACTIVITY_LIMIT), BODY_LIMIT);
         let report = match tokio::time::timeout(Duration::from_secs(10), body).await {
             Ok(Ok(body)) => serde_json::from_slice::<Value>(&body).unwrap_or_default(),
             _ => Value::Null,
@@ -413,9 +477,10 @@ async fn append(
     reader: &mut (impl AsyncBufRead + Unpin),
     body: &mut Vec<u8>,
     size: usize,
+    limit: usize,
 ) -> io::Result<()> {
     let offset = body.len();
-    if size > LIMIT - offset {
+    if size > limit - offset {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     body.resize(offset + size, 0);
@@ -442,12 +507,8 @@ fn decode(raw: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-async fn scope(services: &DaemonServices, query: &str) -> Result<ToolScope, String> {
-    let id = query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(key) == "callerAgentId").then(|| decode(value))
-    });
-    let Some(id) = id.filter(|s| !s.is_empty()) else {
+async fn scope(services: &DaemonServices, caller: Option<String>) -> Result<ToolScope, String> {
+    let Some(id) = caller else {
         return Ok(ToolScope::TopLevel);
     };
     let Some(record) = services
@@ -467,7 +528,7 @@ async fn scope(services: &DaemonServices, query: &str) -> Result<ToolScope, Stri
     }))
 }
 
-type Response = (StatusCode, &'static str, String);
+pub(super) type Response = (StatusCode, &'static str, String);
 fn empty(status: StatusCode) -> Response {
     (status, "", String::new())
 }
@@ -508,7 +569,7 @@ pub(super) async fn serve(
     write_response(writer, response, &request.cors(services)).await
 }
 
-async fn write_response(
+pub(super) async fn write_response(
     mut writer: impl AsyncWrite + Unpin,
     (status, mime, body): Response,
     cors: &str,
@@ -546,7 +607,7 @@ mod tests {
         let config = password.runtime_mcp_servers("agent").unwrap();
         assert_eq!(
             config["paseo"]["url"],
-            "http://127.0.0.1:4321/mcp/agents?callerAgentId=agent"
+            "http://127.0.0.1:4321/_internal/mcp/agents?callerAgentId=agent"
         );
         let header = format!(
             "Authorization: {}\r\n",
@@ -556,6 +617,7 @@ mod tests {
         );
         let valid = Request {
             method: "POST",
+            path: "",
             query: "",
             headers: &header,
         };
@@ -563,24 +625,48 @@ mod tests {
             headers: "Authorization: Bearer wrong\r\n",
             ..valid
         };
-        assert_ne!(password.mcp_token, load().mcp_token);
+        assert_eq!(
+            valid.caller(&password, true).await.unwrap().as_deref(),
+            Some("agent")
+        );
+        let other = Request {
+            query: "callerAgentId=other",
+            ..valid
+        };
+        assert_eq!(
+            other.caller(&password, true).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        // Neither another daemon's token nor silence speaks for anyone.
+        let strangers = load();
+        let silent = Request {
+            headers: "",
+            ..valid
+        };
+        for request in [&valid, &silent] {
+            assert_eq!(
+                request.caller(&strangers, true).await.unwrap_err().0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(silent.caller(&strangers, false).await.unwrap(), None);
         for _ in 0..4 {
             assert_eq!(
-                wrong.authorized(&password).await.unwrap_err().0,
+                wrong.caller(&password, true).await.unwrap_err().0,
                 StatusCode::UNAUTHORIZED
             );
         }
         // Poll once per request to occupy two workers and all sixteen queue slots.
         let mut pending = Vec::new();
         for _ in 0..18 {
-            let mut attempt = Box::pin(wrong.authorized(&password));
+            let mut attempt = Box::pin(wrong.caller(&password, true));
             assert!(futures_util::poll!(&mut attempt).is_pending());
             pending.push(attempt);
         }
-        let (status, _, body) = wrong.authorized(&password).await.unwrap_err();
+        let (status, _, body) = wrong.caller(&password, true).await.unwrap_err();
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body, r#"{"error":"Too many authentication attempts"}"#);
-        assert!(valid.authorized(&password).await.is_ok());
+        assert!(valid.caller(&password, true).await.is_ok());
         drop(pending);
     }
 
@@ -592,11 +678,12 @@ mod tests {
         password.install(hash("old"), None);
         let request = Request {
             method: "POST",
+            path: "",
             query: "",
             headers: "Authorization: Bearer old\r\n",
         };
-        assert!(request.authorized(&password).await.is_ok());
-        let mut pending = std::pin::pin!(request.authorized(&password));
+        assert!(request.caller(&password, true).await.is_ok());
+        let mut pending = std::pin::pin!(request.caller(&password, true));
         assert!(futures_util::poll!(&mut pending).is_pending());
         password.install(hash("new"), None);
         assert!(pending.await.is_err());

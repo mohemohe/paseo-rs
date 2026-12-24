@@ -202,11 +202,11 @@ These paths are covered by `crates/agent/tests/it/claude_provider.rs`, `crates/a
 
 ## Paseo agent tools
 
-Claude sessions use the SDK MCP control channel (`sdkMcpServers` and `mcp_message`) so the session supplies the caller identity. The server name `paseo` preserves `mcp__paseo__<tool>`. Codex and ACP agents connect to `/mcp/agents` over HTTP instead, with a token of their own, when the daemon has a TCP listener.
+Claude sessions use the SDK MCP control channel (`sdkMcpServers` and `mcp_message`) so the session supplies the caller identity. The server name `paseo` preserves `mcp__paseo__<tool>`. Codex and ACP agents connect to `/_internal/mcp/agents` over HTTP instead, with a token of their own, when the daemon has a TCP listener.
 
-External MCP clients use stateless HTTP at `/mcp/agents` on the daemon listener. The endpoint returns 404 only when `daemon.mcp.enabled` is `false` and `daemon.tools.enabled` is unset. Setting the latter to either value keeps the endpoint available.
+The internal endpoint is stateless HTTP on the daemon listener. It returns 404 only when `daemon.mcp.enabled` is `false` and `daemon.tools.enabled` is unset. Setting the latter to either value keeps the endpoint available. Apps outside Paseo use `/mcp` instead, described under [MCP Server](#mcp-server).
 
-- TCP requests require an allowed `Host` (403). `OPTIONS` returns 204 without authentication. Only allowed origins receive CORS headers. For `POST`, `GET` and `DELETE`, the daemon rejects a disallowed `Origin` (403). If a daemon password is set, requests other than preflight require `Authorization: Bearer <password>` (401).
+- TCP requests require an allowed `Host` (403). `OPTIONS` returns 204 without authentication. Only allowed origins receive CORS headers. For `POST`, `GET` and `DELETE`, the daemon rejects a disallowed `Origin` (403). Requests other than preflight require `Authorization: Bearer <credential>` (401), even when the daemon has no password. The credential is the daemon password or the token the daemon gave an agent. An agent's token speaks only for that agent, so a different `callerAgentId` is rejected (403). A daemon without a password accepts requests on its Unix socket without a credential.
 - Only `POST` carries MCP messages. Other methods except `OPTIONS` return 405. The daemon requires `Content-Type: application/json` (415) and rejects malformed bodies (400), reads over 10 seconds (408) and bodies over 4 MiB (413). Internal failures return 500.
 - Both transports handle `initialize`, `ping`, `tools/list` and `tools/call`. HTTP accepts single JSON-RPC messages and batches. It returns 202 without a body when no reply is due, otherwise 200 with JSON (an array for batches). If `Accept` includes `text/event-stream` but neither `application/json` nor `*/*`, each reply is a separate SSE `message` event.
 
@@ -252,6 +252,17 @@ Server plugins return `defineAgentTool` definitions in `tools` from `agent.open.
 The runtime supports a `zod` subset with objects, arrays, enums, literals, unions, strings, numbers, booleans, `null`, `void`, `unknown`, `any` and `instanceof(Uint8Array)`. It supports `optional`, `nullable`, `refine`, `describe`, numeric `int` and string or numeric `min` and `max`.
 
 Tests cover these behaviors in `crates/daemon/tests/it/{mcp_http,paseo_tools_change_requests,paseo_tools_plugins,paseo_tools_messaging}.rs` and `crates/plugin-runtime/tests/it/{agent_tools,refinements}.rs`.
+
+## MCP Server
+
+`/mcp` (also `/mcp/agents`) gives apps outside Paseo the top-level Paseo tools. It is off until `daemon.mcpServer.enabled` is `true`; while off the endpoints return 404. It follows upstream HEAD and is implemented in `crates/daemon/src/services/mcp_server`.
+
+- `daemon.mcpServer` holds `enabled`, `tunnelProviderId`, `publicUrl` and `auth` (`bearerTokens`, `oauth`, `defaultPermissions`). With both kinds of authentication off, every client gets `defaultPermissions`, which is empty by default.
+- Requests with an `Origin` header are rejected (403). Tools are listed and called only when the credential's daemon permissions cover them; the `daemon.tools` settings do not apply.
+- Bearer tokens look like `pmcp_<id>_<secret>`. `paseo.db` keeps only a hash of the secret, with the label, permissions, expiry and last use.
+- OAuth 2.1 supports dynamic client registration and PKCE. A sign-in waits up to 3 minutes for the owner to approve it, or takes a one-time approval code that lasts 10 minutes.
+- A tunnel exposes a loopback listener that serves only the MCP Server and its sign-in pages. Bearer tokens or OAuth must be on while a tunnel is set.
+- Clients use the `mcp_server.*` requests to read and change all of this. The features are `mcpServer` and `mcpServerOAuth`.
 
 ## Agent skills
 

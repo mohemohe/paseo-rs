@@ -131,20 +131,34 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let status_routes: &[&[u8]] = &[b"GET /api/status", b"OPTIONS /api/status"];
     const ACTIVITY: &[u8] = b"POST /api/terminal-activity";
     // The longest route and the byte after it.
-    let mut buf = [0; ACTIVITY.len() + 1];
+    let mut buf = [0; b"OPTIONS /_internal/mcp/agents".len() + 1];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut n = 0;
     let mcp: &[&[u8]] = &[
-        b"POST /mcp/agents",
-        b"GET /mcp/agents",
-        b"DELETE /mcp/agents",
-        b"OPTIONS /mcp/agents",
+        b"POST /_internal/mcp/agents",
+        b"GET /_internal/mcp/agents",
+        b"DELETE /_internal/mcp/agents",
+        b"OPTIONS /_internal/mcp/agents",
+    ];
+    // The MCP Server for clients outside Paseo, and what follows its paths.
+    let external: &[(&[u8], &[u8])] = &[
+        (b"POST /mcp", b"?/ "),
+        (b"GET /mcp", b"?/ "),
+        (b"HEAD /mcp", b"?/ "),
+        (b"DELETE /mcp", b"?/ "),
+        (b"OPTIONS /mcp", b"?/ "),
+        (b"GET /oauth", b"/"),
+        (b"POST /oauth", b"/"),
+        (b"GET /.well-known/oauth", b"-"),
     ];
     while PREFIX.starts_with(&buf[..n])
         || status_routes
             .iter()
             .any(|prefix| prefix.starts_with(&buf[..n]))
         || mcp.iter().any(|prefix| prefix.starts_with(&buf[..n]))
+        || external
+            .iter()
+            .any(|(prefix, _)| prefix.starts_with(&buf[..n]))
         || ACTIVITY.starts_with(&buf[..n])
     {
         let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
@@ -172,6 +186,26 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // Closing with the request unread would reset the reply.
         tokio::time::timeout_at(deadline, read_head(BufReader::new(reader))).await??;
         reject(&mut writer, "404 Not Found", "Not found").await?;
+        return Ok(None);
+    }
+    let is_external = external.iter().any(|(prefix, next)| {
+        matches!(buf[..n].strip_prefix(*prefix), Some([byte, ..]) if next.contains(byte))
+    });
+    if is_external {
+        let mut reader = BufReader::new(reader);
+        let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
+        let host = super::mcp_http::Request::parse(&head)
+            .and_then(|request| request.header("Host").map(str::to_owned));
+        if let Some(policy) = policy
+            && !host.is_some_and(|host| policy.borrow().allows_host(&host))
+        {
+            reject(&mut writer, "403 Forbidden", "Invalid Host header").await?;
+            return Ok(None);
+        }
+        services
+            .mcp_server
+            .serve(reader, writer, &head, false)
+            .await?;
         return Ok(None);
     }
     let status = status_routes.iter().any(|route| selects(route));
@@ -258,7 +292,7 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(None)
 }
 
-async fn read_head(stream: impl tokio::io::AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
+pub(super) async fn read_head(stream: impl tokio::io::AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
     let mut reader = stream.take(16384);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {

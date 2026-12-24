@@ -225,6 +225,14 @@ pub struct DaemonConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub auth: Option<DaemonAuthConfig>,
+    /// Paseo's tools over HTTP at `/mcp` for clients outside Paseo.
+    #[serde(
+        rename = "mcpServer",
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mcp_server: Option<DaemonMcpServerConfig>,
 }
 
 impl DaemonConfig {
@@ -299,6 +307,61 @@ pub struct DaemonToolGroupsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub browser: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonMcpServerConfig {
+    #[serde(
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    /// The tunnel provider that adds a public URL. Needs an auth method to stay on.
+    #[serde(
+        rename = "tunnelProviderId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tunnel_provider_id: Option<String>,
+    /// The owner's own URL for a reverse proxy or domain in front of the daemon.
+    #[serde(rename = "publicUrl", default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth: Option<DaemonMcpServerAuthConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonMcpServerAuthConfig {
+    /// Accept tokens created in Paseo. On by default.
+    #[serde(
+        rename = "bearerTokens",
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bearer_tokens: Option<bool>,
+    /// Accept OAuth 2.1 sign-ins the owner approves. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub oauth: Option<bool>,
+    /// Granted to every request while both methods are off.
+    #[serde(
+        rename = "defaultPermissions",
+        default,
+        deserialize_with = "strict_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_permissions: Option<Vec<String>>,
 }
 
 /// Intentionally loose: upstream accepts unknown keys here and strips them.

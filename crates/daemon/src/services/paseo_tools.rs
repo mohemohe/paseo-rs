@@ -23,6 +23,7 @@ use super::{
     AgentService, WorkspaceService, browser::BrowserToolsBroker, daemon_config::DaemonConfigStore,
     schedule::service::ScheduleService,
 };
+use paseo_protocol::DaemonPermission;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
@@ -67,13 +68,15 @@ pub(crate) enum ToolScope {
     /// External MCP client with no callerAgentId.
     #[allow(dead_code)]
     TopLevel,
+    /// A client of the MCP Server, which sees the tools these permissions allow.
+    Granted(Arc<[DaemonPermission]>),
 }
 
 impl ToolScope {
     fn caller(&self) -> Option<&ToolCaller> {
         match self {
             Self::Agent(caller) => Some(caller),
-            Self::UnknownAgent(_) | Self::TopLevel => None,
+            Self::UnknownAgent(_) | Self::TopLevel | Self::Granted(_) => None,
         }
     }
 
@@ -225,6 +228,43 @@ pub(crate) fn definitions(top_level: bool) -> Vec<ToolDefinition> {
     tools
 }
 
+/// What a client of the MCP Server needs to hold to use a tool (upstream `BUILTIN_TOOL_METADATA`).
+/// A tool nobody sorted yet needs the most, so a new one is never offered by accident.
+pub(crate) fn permission(tool: &str) -> DaemonPermission {
+    match tool {
+        "list_hosts" | "list_providers" | "list_models" | "list_profiles" | "inspect_provider" => {
+            DaemonPermission::DaemonRead
+        }
+        "list_workspaces"
+        | "inspect_workspace"
+        | "get_agent_status"
+        | "get_agent_activity"
+        | "list_agents"
+        | "list_pending_permissions"
+        | "list_workspace_scripts"
+        | "list_terminals"
+        | "capture_terminal" => DaemonPermission::WorkspaceRead,
+        "create_agent"
+        | "send_agent_prompt"
+        | "cancel_agent"
+        | "archive_agent"
+        | "kill_agent"
+        | "update_agent"
+        | "set_agent_mode"
+        | "respond_to_permission"
+        | "start_workspace_script"
+        | "stop_workspace_script"
+        | "create_terminal"
+        | "kill_terminal"
+        | "send_terminal_keys" => DaemonPermission::WorkspaceWrite,
+        "create_workspace" | "archive_workspace" | "rename_workspace" | "update_workspace" => {
+            DaemonPermission::WorkspaceManage
+        }
+        _ if tool.contains("schedule") => DaemonPermission::AutomationManage,
+        _ => DaemonPermission::DaemonManage,
+    }
+}
+
 pub(crate) async fn call(
     ctx: &ToolContext,
     scope: &ToolScope,
@@ -289,6 +329,19 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_top_level_tool_is_sorted_by_permission() {
+        for tool in definitions(true) {
+            assert_ne!(
+                permission(tool.name),
+                DaemonPermission::DaemonManage,
+                "{}",
+                tool.name
+            );
+        }
+    }
+
     #[tokio::test]
     async fn caller_required_before_using_agent_services() {
         let ctx = mcp::test_context();

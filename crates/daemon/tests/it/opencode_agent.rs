@@ -10,7 +10,7 @@ use paseo_core::agent_storage::AgentStorage;
 use paseo_core::storage_json::OptionalNullable;
 use serde_json::{Value, json};
 
-use crate::mcp_http::post;
+use crate::mcp_http::post_as;
 use crate::paseo_tools::Fixture;
 use crate::workspace_rpc::{Client, start};
 
@@ -226,11 +226,10 @@ async fn an_agent_cannot_stop_asking_by_itself() {
 
     let asks = agents[0]["structuredContent"]["agentId"].as_str().unwrap();
     let on = json!({"agentId": asks, "settings": {"features": {"auto_accept": true}}});
-    let addr = f.daemon.local_addr();
     let own = async |name: &str, args: &Value| {
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}});
-        post(addr, &format!("?callerAgentId={asks}"), call).await["result"].take()
+        post_as(&f.daemon, asks, call).await["result"].take()
     };
     let refused = own("update_agent", &on).await;
     let error = refused.to_string();

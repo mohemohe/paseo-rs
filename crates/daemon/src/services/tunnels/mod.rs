@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::http::Uri;
 
 type Listener = Arc<dyn Fn(&TunnelExposure) + Send + Sync>;
+/// How to stop an exposure, and what tells when it is ready.
+type Opening = (watch::Sender<bool>, oneshot::Receiver<OpenResult>);
 type OpenResult = Result<TunnelExposure, TunnelError>;
 
 #[derive(Debug)]
@@ -172,6 +174,13 @@ impl TunnelService {
         }
     }
 
+    /// Every change of every exposure from now on. `key` names the observer.
+    pub(super) fn subscribe(&self, key: &str) -> mpsc::UnboundedReceiver<TunnelExposure> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.0.lock().unwrap().observers.insert(key.to_owned(), tx);
+        rx
+    }
+
     pub(crate) async fn close(&self, id: &str) -> bool {
         let stop = self
             .0
@@ -216,20 +225,8 @@ impl TunnelService {
         permissions: Option<&[DaemonPermission]>,
     ) -> OpenResult {
         let deadline = tokio::time::Instant::now() + timeout;
-        let provider_id = input.provider_id.trim();
-        let provider = self
-            .0
-            .lock()
-            .unwrap()
-            .providers
-            .get(provider_id)
-            .cloned()
-            .ok_or_else(|| {
-                TunnelError::new(
-                    "provider_not_found",
-                    format!("Unknown tunnel provider: {provider_id}"),
-                )
-            })?;
+        let provider_id = input.provider_id.trim().to_owned();
+        let provider = self.provider(&provider_id)?;
         let host = input.host.trim();
         if !valid_host(host) {
             return Err(TunnelError::new(
@@ -294,6 +291,52 @@ impl TunnelService {
                 }
             }
         }
+        let (stop, ready) = self.begin(provider, input, target_host)?.1;
+        let mut guard = Pending(Some(stop.clone()));
+        let result = tokio::time::timeout_at(deadline, ready).await;
+        guard.0 = None;
+        match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(TunnelError::new(
+                "tunnel_error",
+                "Tunnel provider stopped unexpectedly",
+            )),
+            Err(_) => {
+                stop.send_replace(true);
+                Err(TunnelError::new(
+                    "open_timeout",
+                    format!(
+                        "Timed out waiting for tunnel provider \"{provider_id}\" to become ready"
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn provider(&self, id: &str) -> Result<Arc<dyn TunnelProvider>, TunnelError> {
+        let state = self.0.lock().unwrap();
+        state.providers.get(id).cloned().ok_or_else(|| {
+            TunnelError::new(
+                "provider_not_found",
+                format!("Unknown tunnel provider: {id}"),
+            )
+        })
+    }
+
+    /// Opens a tunnel to the daemon's own target without waiting for it to be ready.
+    pub(super) fn expose(&self, input: Request) -> OpenResult {
+        let provider = self.provider(input.provider_id.trim())?;
+        let host = input.host.clone();
+        Ok(self.begin(provider, input, host)?.0)
+    }
+
+    /// The new exposure, how to stop it, and what tells when it is ready.
+    fn begin(
+        &self,
+        provider: Arc<dyn TunnelProvider>,
+        input: Request,
+        target_host: String,
+    ) -> Result<(TunnelExposure, Opening), TunnelError> {
         let id = input.id.map_or_else(
             || format!("tun_{}", uuid::Uuid::new_v4()),
             |id| id.trim().to_owned(),
@@ -307,7 +350,7 @@ impl TunnelService {
         let now = iso8601_utc_now();
         let snapshot = TunnelExposure {
             id: id.clone(),
-            provider_id: provider_id.into(),
+            provider_id: provider.id().trim().to_owned(),
             target: TunnelTarget {
                 host: target_host,
                 port: input.port,
@@ -344,26 +387,8 @@ impl TunnelService {
         }
         self.publish(&snapshot);
         let (tx, ready) = oneshot::channel();
-        tokio::spawn(self.clone().run(provider, snapshot, rx, tx));
-        let mut guard = Pending(Some(stop.clone()));
-        let result = tokio::time::timeout_at(deadline, ready).await;
-        guard.0 = None;
-        match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(TunnelError::new(
-                "tunnel_error",
-                "Tunnel provider stopped unexpectedly",
-            )),
-            Err(_) => {
-                stop.send_replace(true);
-                Err(TunnelError::new(
-                    "open_timeout",
-                    format!(
-                        "Timed out waiting for tunnel provider \"{provider_id}\" to become ready"
-                    ),
-                ))
-            }
-        }
+        tokio::spawn(self.clone().run(provider, snapshot.clone(), rx, tx));
+        Ok((snapshot, (stop, ready)))
     }
 
     // One task owns each handle. All close callers wait on the same receiver's lifetime.

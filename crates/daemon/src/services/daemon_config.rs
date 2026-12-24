@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paseo_core::config::{
-    PersistedConfig, RequestPolicy, RequestPolicyEnv, default_persisted_config,
-    parse_persisted_config_str, read_persisted_config_document, resolve_managed_listen_address,
+    DaemonMcpServerConfig, PersistedConfig, RequestPolicy, RequestPolicyEnv,
+    default_persisted_config, parse_persisted_config_str, read_persisted_config_document,
+    resolve_managed_listen_address,
 };
 use paseo_core::write_private_file_atomic;
 use paseo_protocol::{
@@ -203,6 +204,37 @@ impl DaemonConfigStore {
         self.state.lock().await.last["daemon"]["appendSystemPrompt"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    /// The saved MCP Server settings, as last read or written.
+    pub(super) async fn mcp_server(&self) -> DaemonMcpServerConfig {
+        let saved = self.state.lock().await.last["daemon"]["mcpServer"].clone();
+        serde_json::from_value(saved).unwrap_or_default()
+    }
+
+    /// Reads, changes and saves the MCP Server settings as one step, so overlapping changes each
+    /// apply to the result of the one before. A `change` that fails saves nothing.
+    pub(super) async fn update_mcp_server<E: From<String> + Send + 'static>(
+        &self,
+        change: impl FnOnce(&DaemonMcpServerConfig) -> Result<DaemonMcpServerConfig, E> + Send + 'static,
+    ) -> Result<(), E> {
+        let gate = self.config_gate.clone().write_owned().await;
+        let mut state = self.state.clone().lock_owned().await;
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let mut doc = Document::read(&home)?;
+            let current = doc.persisted.daemon.take().and_then(|d| d.mcp_server);
+            let next = change(&current.unwrap_or_default())?;
+            doc.raw["daemon"]["mcpServer"] = json!(next);
+            let (data, _) = doc.validated_data()?;
+            Document::save(&home, data)?;
+            state.last["daemon"]["mcpServer"] = json!(next);
+            state.startup.daemon.get_or_insert_default().mcp_server = Some(next);
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string().into()))
     }
 
     pub(super) async fn update_listen(

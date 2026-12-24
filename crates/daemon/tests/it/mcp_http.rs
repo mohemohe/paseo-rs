@@ -1,13 +1,27 @@
 use crate::workspace_rpc::{Client, start};
+use paseo_daemon::DaemonHandle;
 use serde_json::{Value, json};
-use std::{fs, net::SocketAddr, time::Duration};
+use std::{fs, net::SocketAddr, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
+use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
 const JSON: &str = "Content-Type: application/json\r\n";
+
+/// Starts a daemon with the password that [`raw`] sends, since TCP callers need one.
+async fn start_protected(home: &Path) -> DaemonHandle {
+    let path = home.join("config.json");
+    let mut config: Value = fs::read(&path)
+        .map(|config| serde_json::from_slice(&config).unwrap())
+        .unwrap_or_else(|_| json!({}));
+    config["daemon"]["auth"]["password"] =
+        paseo_core::auth::bcrypt_hash("correct", 4).unwrap().into();
+    fs::write(path, config.to_string()).unwrap();
+    start(home).await
+}
 
 async fn raw(
     addr: SocketAddr,
@@ -30,8 +44,14 @@ async fn raw(
             } else {
                 format!("Content-Length: {}\r\n", body.len())
             };
-        let request =
-            format!("{method} /mcp/agents{query} HTTP/1.1\r\n{host}{length}{headers}\r\n{body}");
+        let authorization = if headers.contains("Authorization:") {
+            ""
+        } else {
+            "Authorization: Bearer correct\r\n"
+        };
+        let request = format!(
+            "{method} /_internal/mcp/agents{query} HTTP/1.1\r\n{host}{length}{authorization}{headers}\r\n{body}"
+        );
         socket.write_all(request.as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
         let mut response = String::new();
@@ -49,8 +69,20 @@ async fn raw(
     .unwrap()
 }
 
-pub(crate) async fn post(addr: SocketAddr, query: &str, msg: Value) -> Value {
-    let (head, body) = raw(addr, "POST", query, JSON, &msg.to_string(), 200).await;
+async fn post(addr: SocketAddr, query: &str, msg: Value) -> Value {
+    post_with(addr, query, JSON, msg).await
+}
+
+/// Sends a message the way an agent of the daemon does.
+pub(crate) async fn post_as(daemon: &DaemonHandle, agent: &str, msg: Value) -> Value {
+    let authorization = daemon.agent_mcp_authorization_for_tests(agent);
+    let headers = format!("{JSON}Authorization: {authorization}\r\n");
+    let query = format!("?callerAgentId={agent}");
+    post_with(daemon.local_addr(), &query, &headers, msg).await
+}
+
+async fn post_with(addr: SocketAddr, query: &str, headers: &str, msg: Value) -> Value {
+    let (head, body) = raw(addr, "POST", query, headers, &msg.to_string(), 200).await;
     assert!(head.contains("Content-Type: application/json"));
     serde_json::from_str(&body).unwrap()
 }
@@ -65,7 +97,7 @@ async fn scope_and_tools() {
         json!({"agents":{"providers":{"claude":{"command":[fake]}}}}).to_string(),
     )
     .unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     let created = post(
         addr,
@@ -183,7 +215,7 @@ async fn scope_and_tools() {
 #[tokio::test]
 async fn framing_and_errors() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     let init = json!({"jsonrpc":"2.0","method":"initialize","id":1});
     assert_eq!(
@@ -262,13 +294,7 @@ async fn framing_and_errors() {
 #[tokio::test]
 async fn admission_and_cors() {
     let home = tempfile::tempdir().unwrap();
-    let hash = paseo_core::auth::bcrypt_hash("correct", 4).unwrap();
-    fs::write(
-        home.path().join("config.json"),
-        json!({"daemon":{"auth":{"password":hash}}}).to_string(),
-    )
-    .unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     raw(addr, "OPTIONS", "", "Host: invalid.example\r\n", "", 403).await;
     let (head, body) = raw(
@@ -318,7 +344,7 @@ async fn admission_and_cors() {
         assert_eq!(body, r#"{"error":"Origin not allowed"}"#);
     }
     for headers in [
-        "",
+        "Authorization:\r\n",
         "Authorization: Bearer wrong\r\n",
         "Authorization: bearer correct\r\n",
         "Authorization: Bearer correct extra\r\n",
@@ -348,7 +374,7 @@ async fn legacy_disable() {
         r#"{"daemon":{"mcp":{"enabled":false}}}"#,
     )
     .unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     assert_eq!(
         raw(daemon.local_addr(), "POST", "", JSON, "{}", 404)
             .await
@@ -367,7 +393,15 @@ async fn legacy_disable() {
     raw(daemon.local_addr(), "OPTIONS", "", "", "", 204).await;
     // An explicit tools.enabled supersedes the legacy endpoint switch,
     // even when injection into agents is turned off.
-    let mut client = Client::connect_with_options(&daemon, None, false).await.0;
+    let mut request = format!("ws://{}/ws", daemon.local_addr())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", "Bearer correct".parse().unwrap());
+    let (socket, _) = connect_async(request).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::hello(socket, id, None, None).await.0;
     let updated = client
         .request(
             json!({"type":"set_daemon_config_request","config":{"tools":{"enabled":false}}}),
@@ -388,7 +422,7 @@ async fn legacy_disable() {
 #[tokio::test]
 async fn post_media_type_and_origin() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     let ping = r#"{"id":1,"method":"ping","jsonrpc":"2.0"}"#;
     for headers in [
@@ -430,7 +464,7 @@ async fn post_media_type_and_origin() {
 #[tokio::test]
 async fn validates_rpc_envelopes() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     for (message, id) in [
         (
@@ -469,7 +503,7 @@ async fn validates_rpc_envelopes() {
 #[tokio::test]
 async fn chunked_requires_complete_bounded_trailers() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     let headers = "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n";
     let ping = r#"{"id":1,"method":"ping","jsonrpc":"2.0"}"#;
@@ -490,7 +524,7 @@ async fn chunked_requires_complete_bounded_trailers() {
 #[tokio::test]
 async fn modern_discovery_and_catalog_without_initialize() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     for method in ["server/discover", "tools/list"] {
         let headers = format!("{JSON}mcp-protocol-version: 2026-07-28\r\nmcp-method: {method}\r\n");
@@ -550,7 +584,7 @@ async fn modern_discovery_and_catalog_without_initialize() {
 #[tokio::test]
 async fn rejects_ambiguous_framing() {
     let home = tempfile::tempdir().unwrap();
-    let daemon = start(home.path()).await;
+    let daemon = start_protected(home.path()).await;
     let addr = daemon.local_addr();
     let body = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
     let len = body.len();
@@ -594,7 +628,6 @@ async fn rejects_ambiguous_framing() {
 
 mod capability {
     use super::*;
-    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
     #[tokio::test]
     async fn injected_header_authenticates_on_the_bound_listener() {
@@ -639,7 +672,10 @@ mod capability {
         assert_eq!(init["request"]["mcpServers"]["files"], files);
         let server = &init["request"]["mcpServers"]["paseo"];
         let query = format!("?callerAgentId={id}");
-        assert_eq!(server["url"], format!("http://{addr}/mcp/agents{query}"));
+        assert_eq!(
+            server["url"],
+            format!("http://{addr}/_internal/mcp/agents{query}")
+        );
         let header = server["headers"]["Authorization"].as_str().unwrap();
         assert!(header.starts_with("Bearer ") && header != "Bearer secret");
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;

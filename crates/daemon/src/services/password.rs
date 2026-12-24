@@ -105,7 +105,8 @@ pub(crate) use super::password_attempts::Throttled;
 
 pub(crate) struct PasswordStore {
     attempts: super::password_attempts::Attempts,
-    pub(super) mcp_token: String,
+    /// Signs the tokens that agents use for the internal MCP endpoint.
+    pub(super) mcp_key: [u8; 32],
     pub(crate) mcp_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pub(super) clients: Arc<Registry>,
     pub(crate) access: Arc<Access>,
@@ -174,7 +175,7 @@ impl PasswordStore {
         Ok(Self {
             access: Arc::new(Access::open(home, status)?),
             attempts: Default::default(),
-            mcp_token: uuid::Uuid::new_v4().to_string(),
+            mcp_key: paseo_core::auth::random_bytes().map_err(|e| e.to_string())?,
             mcp_addr: Default::default(),
             clients: Arc::default(),
             managed_by_env: password.is_some(),

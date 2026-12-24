@@ -258,7 +258,7 @@ pub(crate) fn decode_cursor(
     Ok(DecodedCursor::Sorted { values, id })
 }
 
-fn base64url_encode(data: &[u8]) -> String {
+pub(in crate::services) fn base64url_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut output = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -278,7 +278,7 @@ fn base64url_encode(data: &[u8]) -> String {
     output
 }
 
-fn base64url_decode(token: &str) -> Option<Vec<u8>> {
+pub(in crate::services) fn base64url_decode(token: &str) -> Option<Vec<u8>> {
     if token.len() % 4 == 1 {
         return None;
     }

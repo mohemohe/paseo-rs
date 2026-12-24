@@ -1,4 +1,5 @@
 use super::{AgentService, AgentServiceInner, ClaudeAgentSession, StoredAgentRecord};
+use crate::services::mcp_server::{base64url_encode, hmac_sha256};
 use crate::services::paseo_tools::plugin_tools::PluginLaunch;
 use crate::services::paseo_tools::{
     ToolCaller, ToolContext, ToolScope,
@@ -282,13 +283,25 @@ impl super::super::password::PasswordStore {
         addr.ip().is_loopback().then_some(addr)
     }
 
+    /// A token that only speaks for this agent, until the daemon stops.
+    pub(crate) fn agent_mcp_token(&self, agent_id: &str) -> String {
+        let signature = hmac_sha256(&self.mcp_key, agent_id.as_bytes());
+        format!("{agent_id}.{}", base64url_encode(&signature))
+    }
+
+    /// The agent an own token belongs to.
+    pub(in crate::services) fn agent_of_mcp_token<'a>(&self, token: &'a str) -> Option<&'a str> {
+        let (agent_id, _) = token.rsplit_once('.')?;
+        paseo_core::auth::tokens_equal(&self.agent_mcp_token(agent_id), token).then_some(agent_id)
+    }
+
     pub(in crate::services) fn runtime_mcp_servers(&self, agent_id: &str) -> Option<Value> {
         let addr = self.loopback_addr()?;
         Some(serde_json::json!({
             "paseo": {
                 "type": "http",
-                "url": format!("http://{addr}/mcp/agents?callerAgentId={agent_id}"),
-                "headers": {"Authorization": format!("Bearer {}", self.mcp_token)}
+                "url": format!("http://{addr}/_internal/mcp/agents?callerAgentId={agent_id}"),
+                "headers": {"Authorization": format!("Bearer {}", self.agent_mcp_token(agent_id))}
             }
         }))
     }

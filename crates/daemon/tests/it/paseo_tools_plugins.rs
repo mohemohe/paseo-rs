@@ -67,15 +67,16 @@ async fn install(f: &mut Fixture, id: &str, code: &str) {
     assert_eq!(reply["plugin"]["status"], "running", "{reply}");
 }
 
-async fn http_lists_echo(f: &Fixture, query: &str) -> bool {
-    http_tools(f, query).await.iter().any(|t| t == "echo_note")
+async fn http_lists_echo(f: &Fixture, agent: &str) -> bool {
+    http_tools(f, agent).await.iter().any(|t| t == "echo_note")
 }
 
-async fn http_tools(f: &Fixture, query: &str) -> Vec<String> {
+async fn http_tools(f: &Fixture, agent: &str) -> Vec<String> {
+    let authorization = f.daemon.agent_mcp_authorization_for_tests(agent);
     let addr = f.daemon.local_addr();
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     let request = format!(
-        "POST /mcp/agents{query} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /_internal/mcp/agents?callerAgentId={agent} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut response = String::new();
@@ -163,8 +164,7 @@ async fn launch_discovery_execution_and_http_scope() {
             "{reply}"
         );
     }
-    assert!(http_lists_echo(&f, &format!("?callerAgentId={id}")).await);
-    assert!(!http_lists_echo(&f, "").await);
+    assert!(http_lists_echo(&f, &id).await);
     f.shutdown().await;
 }
 
@@ -190,7 +190,7 @@ async fn a_running_agent_gets_no_tools_of_a_plugin_with_a_reserved_one() {
     let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;
     install(&mut f, "agent-test", &with_tools(r#"["list_agents"]"#)).await;
     let id = f.id.clone();
-    let names = http_tools(&f, &format!("?callerAgentId={id}")).await;
+    let names = http_tools(&f, &id).await;
     assert!(names.iter().all(|name| name != "echo_note"));
     assert_eq!(
         names.iter().filter(|name| *name == "list_agents").count(),
@@ -269,7 +269,7 @@ async fn refresh_keeps_live_owner() {
     let id = f.create_agent().await;
     let other = with_tools(r#"["extra_note"]"#).replace("note=", "other=");
     install(&mut f, "aaa-test", &other).await;
-    let names = http_tools(&f, &format!("?callerAgentId={id}")).await;
+    let names = http_tools(&f, &id).await;
     assert!(names.iter().all(|name| name != "extra_note"));
     assert!(names.iter().any(|name| name == "echo_note"));
     reports(&mut f, &id, "echo_note from plugin agent-test collides").await;
@@ -292,13 +292,12 @@ async fn first_plugin_after_empty_launch() {
 async fn kill_detaches_http_tools_until_resume() {
     let mut f = installed().await;
     let id = f.create_agent().await;
-    let query = format!("?callerAgentId={id}");
-    assert!(http_lists_echo(&f, &query).await);
+    assert!(http_lists_echo(&f, &id).await);
     let killed = f
         .call_tool(&f.id.clone(), "kill_agent", json!({"agentId":id}))
         .await;
     assert_eq!(killed["structuredContent"]["success"], true, "{killed}");
-    assert!(!http_lists_echo(&f, &query).await);
+    assert!(!http_lists_echo(&f, &id).await);
     let sent = f
         .client
         .request(
@@ -309,7 +308,7 @@ async fn kill_detaches_http_tools_until_resume() {
         )
         .await;
     assert_eq!(sent["accepted"], true, "{sent}");
-    assert!(http_lists_echo(&f, &query).await);
+    assert!(http_lists_echo(&f, &id).await);
     let echo = f.call_tool(&id, "echo_note", json!({"note":"hello"})).await;
     assert_eq!(echo["structuredContent"]["reason"], "resume", "{echo}");
     f.shutdown().await;

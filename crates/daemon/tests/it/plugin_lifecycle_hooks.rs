@@ -338,9 +338,9 @@ async fn an_interrupted_turn_ends_for_the_one_who_started_it() {
 /// What the plugin sees when the agent creates a workspace.
 async fn create_with_tool(f: &mut Fixture, agent: &str, title: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
-    let reply = crate::mcp_http::post(
-        f.daemon.local_addr(),
-        &format!("?callerAgentId={agent}"),
+    let reply = crate::mcp_http::post_as(
+        &f.daemon,
+        agent,
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
             "name":"create_workspace",
             "arguments":{"isolation":"local","path":dir.path(),"title":title}}}),

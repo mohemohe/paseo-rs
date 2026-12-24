@@ -37,6 +37,12 @@ impl super::DaemonConfigStore {
     ) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
         let launched;
         let provider = match scope {
+            // Permissions alone decide here. The tool settings are about Paseo's own agents.
+            ToolScope::Granted(permissions) => {
+                let mut tools = paseo_tools::definitions(true);
+                tools.retain(|tool| permissions.contains(&paseo_tools::permission(tool.name)));
+                return (tools, None);
+            }
             ToolScope::TopLevel => None,
             ToolScope::Agent(caller) => Some(caller.provider_id.as_str()),
             ToolScope::UnknownAgent(id) => {

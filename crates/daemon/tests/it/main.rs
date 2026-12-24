@@ -67,6 +67,7 @@ mod hosts_interop;
 #[path = "../../../desktop/tests/support/upstream.rs"]
 mod interop;
 mod mcp_http;
+mod mcp_server;
 mod network_tunnel;
 mod opencode_agent;
 mod owned_delivery;

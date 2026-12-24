@@ -10,6 +10,7 @@ use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
 use crate::hosts::*;
 use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
+use crate::mcp_server::*;
 use crate::paseo_worktree::*;
 use crate::plugin::*;
 use crate::project_add::*;
@@ -1996,6 +1997,20 @@ pub enum SessionInboundMessage {
     HostsRouteClose(Box<HostsRouteCloseRequestPayload>),
     #[serde(rename = "hosts.link.ack.request")]
     HostsLinkAck(Box<HostsLinkAckRequestPayload>),
+    #[serde(rename = "mcp_server.get_status.request")]
+    McpServerGetStatus(Box<McpServerObserveRequestPayload>),
+    #[serde(rename = "mcp_server.configure.request")]
+    McpServerConfigure(Box<McpServerConfigureRequestPayload>),
+    #[serde(rename = "mcp_server.access.list.request")]
+    McpServerAccessList(Box<McpServerObserveRequestPayload>),
+    #[serde(rename = "mcp_server.tokens.create.request")]
+    McpServerTokensCreate(Box<McpServerTokensCreateRequestPayload>),
+    #[serde(rename = "mcp_server.credentials.revoke.request")]
+    McpServerCredentialsRevoke(Box<McpServerCredentialsRevokeRequestPayload>),
+    #[serde(rename = "mcp_server.approvals.decide.request")]
+    McpServerApprovalsDecide(Box<McpServerApprovalsDecideRequestPayload>),
+    #[serde(rename = "mcp_server.approval_codes.create.request")]
+    McpServerApprovalCodesCreate(Box<McpServerApprovalCodesCreateRequestPayload>),
     #[serde(rename = "tunnel.providers.list.request")]
     TunnelProvidersList(Box<TunnelProvidersListRequestPayload>),
     #[serde(rename = "tunnel.exposures.list.request")]
@@ -2880,6 +2895,42 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "hosts.link.open.response")]
     HostsLinkOpenResponse {
         payload: Box<HostsLinkOpenResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.get_status.response")]
+    McpServerGetStatusResponse {
+        payload: Box<McpServerGetStatusResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.configure.response")]
+    McpServerConfigureResponse {
+        payload: Box<McpServerConfigureResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.access.list.response")]
+    McpServerAccessListResponse {
+        payload: Box<McpServerAccessListResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.tokens.create.response")]
+    McpServerTokensCreateResponse {
+        payload: Box<McpServerTokensCreateResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.credentials.revoke.response")]
+    McpServerCredentialsRevokeResponse {
+        payload: Box<McpServerCredentialsRevokeResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.approvals.decide.response")]
+    McpServerApprovalsDecideResponse {
+        payload: Box<McpServerApprovalsDecideResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.approval_codes.create.response")]
+    McpServerApprovalCodesCreateResponse {
+        payload: Box<McpServerApprovalCodesCreateResponsePayload>,
+    },
+    #[serde(rename = "mcp_server.status.changed")]
+    McpServerStatusChanged {
+        payload: Box<McpServerStatusChangedPayload>,
+    },
+    #[serde(rename = "mcp_server.access.changed")]
+    McpServerAccessChanged {
+        payload: Box<McpServerAccessChangedPayload>,
     },
     #[serde(rename = "tunnel.providers.list.response")]
     TunnelProvidersListResponse {
@@ -5691,6 +5742,13 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "hosts.route.frame.request"
                         | "hosts.route.close.request"
                         | "hosts.link.ack.request"
+                        | "mcp_server.get_status.request"
+                        | "mcp_server.configure.request"
+                        | "mcp_server.access.list.request"
+                        | "mcp_server.tokens.create.request"
+                        | "mcp_server.credentials.revoke.request"
+                        | "mcp_server.approvals.decide.request"
+                        | "mcp_server.approval_codes.create.request"
                         | "tunnel.providers.list.request"
                         | "tunnel.exposures.list.request"
                         | "tunnel.exposure.open.request"
@@ -5979,6 +6037,15 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "hosts.remove.response"
                     | "hosts.route.open.response"
                     | "hosts.link.open.response"
+                    | "mcp_server.get_status.response"
+                    | "mcp_server.configure.response"
+                    | "mcp_server.access.list.response"
+                    | "mcp_server.tokens.create.response"
+                    | "mcp_server.credentials.revoke.response"
+                    | "mcp_server.approvals.decide.response"
+                    | "mcp_server.approval_codes.create.response"
+                    | "mcp_server.status.changed"
+                    | "mcp_server.access.changed"
                     | "tunnel.providers.list.response"
                     | "tunnel.exposures.list.response"
                     | "tunnel.exposure.open.response"
@@ -6434,6 +6501,13 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::HostsRemove(payload) => Some(&payload.request_id),
         SessionInboundMessage::HostsRouteOpen(payload) => Some(&payload.request_id),
         SessionInboundMessage::HostsLinkOpen(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerGetStatus(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerConfigure(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerAccessList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerTokensCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerCredentialsRevoke(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerApprovalsDecide(payload) => Some(&payload.request_id),
+        SessionInboundMessage::McpServerApprovalCodesCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelProvidersList(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelExposuresList(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelExposureOpen(payload) => Some(&payload.request_id),

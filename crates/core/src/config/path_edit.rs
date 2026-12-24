@@ -39,7 +39,7 @@ fn fields(parent: &str) -> &'static str {
             "$schema version daemon app providers pluginRegistries pluginsEnabled plugins worktrees agents features log"
         }
         "daemon" => {
-            "listen hostnames allowedHosts trustedProxies mcp tools usage browserTools git autoArchiveAfterMerge enableTerminalAgentHooks appendSystemPrompt terminalProfiles agentProfiles cors relay serviceProxy auth"
+            "listen hostnames allowedHosts trustedProxies mcp tools usage browserTools git autoArchiveAfterMerge enableTerminalAgentHooks appendSystemPrompt terminalProfiles agentProfiles cors relay serviceProxy auth mcpServer"
         }
         "daemon.mcp" => "enabled injectIntoAgents",
         "daemon.tools" => "enabled groups",
@@ -52,6 +52,8 @@ fn fields(parent: &str) -> &'static str {
         }
         "daemon.serviceProxy" => "enabled listen publicBaseUrl",
         "daemon.auth" => "password",
+        "daemon.mcpServer" => "enabled tunnelProviderId publicUrl auth",
+        "daemon.mcpServer.auth" => "bearerTokens oauth defaultPermissions",
         "app" => "baseUrl",
         "providers" => "local",
         "providers.local" => "modelsDir",

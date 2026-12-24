@@ -1480,10 +1480,22 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::HostsRouteClose(_)
         | SessionInboundMessage::HostsLinkAck(_) => InboundPermissionRequirement::None,
         SessionInboundMessage::TunnelProvidersList(_)
+        | SessionInboundMessage::McpServerGetStatus(_)
         | SessionInboundMessage::TunnelExposuresList(_) => InboundPermissionRequirement::Any(&[
             DaemonPermission::DaemonRead,
             DaemonPermission::TunnelManage,
         ]),
+        SessionInboundMessage::McpServerConfigure(_) => InboundPermissionRequirement::Any(&[
+            DaemonPermission::TunnelManage,
+            DaemonPermission::AccessManage,
+        ]),
+        SessionInboundMessage::McpServerAccessList(_)
+        | SessionInboundMessage::McpServerTokensCreate(_)
+        | SessionInboundMessage::McpServerCredentialsRevoke(_)
+        | SessionInboundMessage::McpServerApprovalsDecide(_)
+        | SessionInboundMessage::McpServerApprovalCodesCreate(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
+        }
         SessionInboundMessage::NetworkTunnelCreateTicket(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
@@ -1903,6 +1915,17 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::HostsRouteFrame(_) => "hosts.route.frame.request",
         SessionInboundMessage::HostsRouteClose(_) => "hosts.route.close.request",
         SessionInboundMessage::HostsLinkAck(_) => "hosts.link.ack.request",
+        SessionInboundMessage::McpServerGetStatus(_) => "mcp_server.get_status.request",
+        SessionInboundMessage::McpServerConfigure(_) => "mcp_server.configure.request",
+        SessionInboundMessage::McpServerAccessList(_) => "mcp_server.access.list.request",
+        SessionInboundMessage::McpServerTokensCreate(_) => "mcp_server.tokens.create.request",
+        SessionInboundMessage::McpServerCredentialsRevoke(_) => {
+            "mcp_server.credentials.revoke.request"
+        }
+        SessionInboundMessage::McpServerApprovalsDecide(_) => "mcp_server.approvals.decide.request",
+        SessionInboundMessage::McpServerApprovalCodesCreate(_) => {
+            "mcp_server.approval_codes.create.request"
+        }
         SessionInboundMessage::TunnelProvidersList(_) => "tunnel.providers.list.request",
         SessionInboundMessage::TunnelExposuresList(_) => "tunnel.exposures.list.request",
         SessionInboundMessage::TunnelExposureOpen(_) => "tunnel.exposure.open.request",
@@ -3280,6 +3303,15 @@ fn request_handler(
         }
         SessionInboundMessage::HostsLinkAck(payload) => {
             ctx.hosts.ack(*payload);
+        }
+        request @ (SessionInboundMessage::McpServerGetStatus(_)
+        | SessionInboundMessage::McpServerConfigure(_)
+        | SessionInboundMessage::McpServerAccessList(_)
+        | SessionInboundMessage::McpServerTokensCreate(_)
+        | SessionInboundMessage::McpServerCredentialsRevoke(_)
+        | SessionInboundMessage::McpServerApprovalsDecide(_)
+        | SessionInboundMessage::McpServerApprovalCodesCreate(_)) => {
+            Box::pin(services.mcp_server.handle(&ctx, request)).await;
         }
         // tunnels
         SessionInboundMessage::TunnelProvidersList(payload) => {

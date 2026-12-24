@@ -16,7 +16,7 @@ mod base_branch;
 mod branch_queries;
 mod canonical;
 mod creation;
-mod cursor;
+pub(super) mod cursor;
 mod describe;
 pub(crate) mod import_workspace;
 mod labels;

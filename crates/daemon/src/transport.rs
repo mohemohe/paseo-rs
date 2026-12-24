@@ -271,6 +271,13 @@ impl DaemonHandle {
         self.runtime.services.clients.set_retention(retention);
     }
 
+    /// What an agent of this daemon sends to the internal MCP endpoint.
+    #[doc(hidden)]
+    pub fn agent_mcp_authorization_for_tests(&self, agent_id: &str) -> String {
+        let token = self.runtime.services.password.agent_mcp_token(agent_id);
+        format!("Bearer {token}")
+    }
+
     /// Per-daemon outbound queue byte limit override for integration tests.
     #[doc(hidden)]
     pub fn set_outbound_queue_limit_for_tests(&self, bytes: usize) {
@@ -483,6 +490,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
 
     runtime.services.workspace.terminals().shut_down().await;
     runtime.services.workspace.shutdown_scripts().await;
+    runtime.services.mcp_server.stop().await;
     runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
     runtime.services.workspace.stop_reconciliation().await;
@@ -780,7 +788,10 @@ async fn start_daemon_internal(
             sender,
             skills_home,
             provider_installation,
-        );
+        )
+        .map_err(|error| DaemonError::Internal {
+            message: error.to_string(),
+        })?;
         services
             .workspace
             .check_labels()
@@ -854,6 +865,7 @@ async fn start_daemon_internal(
 
     recovery.start();
     services.restore_change_requests().await;
+    services.mcp_server.start().await;
     services.workspace.start_reconciliation();
     services.connected_hosts.connect_saved().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1417,6 +1429,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("networkTunnel".into(), Value::Bool(true)),
                 ("routedNetworkTunnel".into(), Value::Bool(true)),
                 ("tunnelProviders".into(), Value::Bool(true)),
+                ("mcpServer".into(), Value::Bool(true)),
+                ("mcpServerOAuth".into(), Value::Bool(true)),
                 ("workspaceScriptTunnels".into(), Value::Bool(true)),
                 ("tailscale".into(), Value::Bool(true)),
                 ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
