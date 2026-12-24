@@ -1430,6 +1430,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "working-diff",
             "explorer-search",
             "file-tab",
+            "file-markdown",
             "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
@@ -1639,7 +1640,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         let setup_tab = matches!(name, "setup-completed" | "setup-failed");
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
-        let file_tab = matches!(name, "file-tab" | "quit-unsaved" | "file-panel-picker");
+        let file_tab = matches!(
+            name,
+            "file-tab" | "file-markdown" | "quit-unsaved" | "file-panel-picker"
+        );
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
             !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "browser"),
@@ -1652,7 +1656,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         assert_eq!(
             rt.find("explorer").is_some(),
-            name.starts_with("explorer-") || matches!(name, "file-tab" | "working-diff")
+            name.starts_with("explorer-")
+                || matches!(name, "file-tab" | "file-markdown" | "working-diff")
         );
         assert_eq!(
             rt.find("explorer-draft").is_some(),
@@ -1698,6 +1703,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-plugin-tooltip" => {
                 assert!(rt.find("composer-plugin-pill-checks-tps-tooltip").is_some());
             }
+            "file-markdown" => assert!(rt.find("markdown-front-matter").is_some()),
             "file-panel-picker" => assert!(rt.find("file-panel-use").is_some()),
             "composer-subagents" => {
                 assert!(rt.find("provider-row-research").is_some());

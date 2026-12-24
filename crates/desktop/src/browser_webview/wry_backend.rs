@@ -118,17 +118,26 @@ impl BrowserWebviewFactory for WryWebviewFactory {
         document: &Document,
         rect: [f32; 4],
     ) -> Result<Box<dyn BrowserWebview>, String> {
+        let loaded = std::cell::Cell::new(false);
         let view = self
             .window
             .with_raw_handle(|handle| {
-                WebViewBuilder::new()
+                let mut builder = WebViewBuilder::new();
+                if !document.scripts {
+                    builder = builder.with_javascript_disabled();
+                }
+                builder
                     .with_bounds(bounds(rect))
                     .with_visible(false)
                     .with_incognito(true)
-                    .with_javascript_disabled()
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-                    // The document itself loads under this URL; its links go nowhere.
-                    .with_navigation_handler(|url| url == DOCUMENT_URL)
+                    // The document itself loads under this URL, once; its links only move
+                    // within it.
+                    .with_navigation_handler(move |url| match url.strip_prefix(DOCUMENT_URL) {
+                        Some("") => !loaded.replace(true),
+                        Some(rest) => rest.starts_with('#'),
+                        None => false,
+                    })
                     .with_devtools(cfg!(debug_assertions))
                     .build_as_child(&handle)
             })?

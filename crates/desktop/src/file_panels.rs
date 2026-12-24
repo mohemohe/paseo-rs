@@ -5,17 +5,20 @@
 //! the panel remembered for that kind of file. It asks once when a plugin's panel is one of several.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use paseo_plugin_ui::{FilePanelInput, NeutralUiTree, PluginFilePanel, PluginFileTarget};
+use paseo_plugin_ui::{
+    FilePanelInput, NeutralUiTree, PluginFilePanel, PluginFileTarget, PluginIcon,
+};
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit, Menu, MenuEntry, MenuItem};
 
 use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::i18n::{Lang, tr, trf};
-use crate::state::file_tab::Model;
+use crate::state::file_tab::{self, Model};
 use crate::state::{ActiveTab, Page, WorkspaceTab, WorkspaceTabSlot, update_settings};
 use crate::theme::{Theme, type_scale};
 use crate::{icons, plugin_icons, view::action_button};
@@ -132,6 +135,10 @@ pub(crate) struct TabPanel {
     /// The panel selected in the picker, unless it is still the one the tab shows.
     picked: Option<String>,
     remember: bool,
+    /// Whether a panel with a preview shows the file's source instead.
+    source: bool,
+    /// How far the Markdown preview is scrolled.
+    pub(crate) preview_offset: Rc<Cell<f32>>,
     /// A panel stays mounted from the first time its tab is on screen.
     shown: Cell<bool>,
     modified: bool,
@@ -139,13 +146,14 @@ pub(crate) struct TabPanel {
 }
 
 impl TabPanel {
-    fn tab_id(&self) -> String {
+    pub(crate) fn tab_id(&self) -> String {
         format!("file:{}", self.id.0)
     }
 
     pub(crate) fn opened(&mut self, line: bool) {
         self.revision += 1;
         if line {
+            self.source = true;
             self.choose(Choice::Builtin);
             self.forget_report();
         }
@@ -170,17 +178,35 @@ impl TabPanel {
     }
 }
 
+/// The rendered view of a text file, which its panel shows instead of the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    Markdown,
+    Html,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FilePanel<'a> {
+    /// A text file with a preview.
+    Rendered(Preview),
     Image,
     Source,
     Plugin(&'a str, &'a PluginFilePanel),
 }
 
+/// The built-in panels that render a file, which come before those of plugins.
+const RENDERING: [FilePanel<'static>; 3] = [
+    FilePanel::Rendered(Preview::Markdown),
+    FilePanel::Rendered(Preview::Html),
+    FilePanel::Image,
+];
+
 impl FilePanel<'_> {
     /// As upstream stores it in `filePanelAssociations`.
     pub(crate) fn id(&self) -> String {
         match self {
+            Self::Rendered(Preview::Markdown) => "builtin:markdown".into(),
+            Self::Rendered(Preview::Html) => "builtin:html".into(),
             Self::Image => "builtin:image".into(),
             Self::Source => "builtin:source".into(),
             Self::Plugin(plugin, panel) => format!("plugin:{plugin}/{}", panel.id),
@@ -193,6 +219,8 @@ impl FilePanel<'_> {
 
     fn label(&self, lang: Lang) -> String {
         let (title, owner) = match self {
+            Self::Rendered(Preview::Markdown) => ("Markdown", "Paseo"),
+            Self::Rendered(Preview::Html) => ("HTML", "Paseo"),
             Self::Image => (tr(lang, "画像"), "Paseo"),
             Self::Source => (tr(lang, "ソース"), "Paseo"),
             Self::Plugin(plugin, panel) => (panel.title.as_str(), *plugin),
@@ -202,6 +230,13 @@ impl FilePanel<'_> {
 
     fn glyph(&self, state: &State, t: &Theme) -> El {
         match self {
+            Self::Rendered(Preview::Markdown) => {
+                icon(&icons::FILE_TEXT, 16.).color(t.foreground_muted)
+            }
+            Self::Rendered(Preview::Html) => {
+                let code = PluginIcon::Named("FileCode".into());
+                plugin_icons::glyph(state, Some(&code), 16., t.foreground_muted)
+            }
             Self::Image => icon(&icons::IMAGE, 16.).color(t.foreground_muted),
             Self::Source => icon(&icons::CODE, 16.).color(t.foreground_muted),
             Self::Plugin(_, panel) => {
@@ -212,6 +247,8 @@ impl FilePanel<'_> {
 
     fn matches(&self, name: &str, extension: &str) -> bool {
         match self {
+            Self::Rendered(Preview::Markdown) => ["md", "markdown"].contains(&extension),
+            Self::Rendered(Preview::Html) => ["html", "htm"].contains(&extension),
             Self::Image => IMAGE_EXTENSIONS.contains(&extension),
             Self::Source => true,
             Self::Plugin(_, panel) => {
@@ -279,12 +316,17 @@ fn resolve<'a>(
     choice: &Choice,
 ) -> Resolution<'a> {
     let (name, extension) = (basename(path), extension(path));
-    let mut candidates = Vec::new();
-    if kind == FileKind::Image {
-        candidates.push(FilePanel::Image);
-    }
+    let builtin = match kind {
+        FileKind::Image => Some(FilePanel::Image),
+        FileKind::Text => RENDERING.into_iter().find(|panel| {
+            matches!(panel, FilePanel::Rendered(_)) && panel.matches(name, &extension)
+        }),
+        FileKind::Binary => None,
+    };
+    let mut candidates = Vec::from_iter(builtin);
     candidates.extend(plugins.filter(|panel| panel.matches(name, &extension)));
-    if kind == FileKind::Text {
+    // A panel that renders a text file shows its source too.
+    if kind == FileKind::Text && builtin.is_none() {
         candidates.push(FilePanel::Source);
     }
     let by_name = candidates.iter().any(|panel| {
@@ -309,6 +351,18 @@ fn resolve<'a>(
         associated: associated.map(|panel| panel.id()),
         chosen: chosen.is_some(),
     }
+}
+
+/// The scroll container key of the file's Markdown preview.
+pub(crate) fn preview_viewport_key(workspace: &str, path: &str) -> String {
+    format!("file-preview-{workspace}-{path}")
+}
+
+/// The directory the relative links and images of a file are in.
+pub(crate) fn directory(file: &Model) -> String {
+    let path = absolute_path(&file.target());
+    let end = path.rfind(['/', '\\']).unwrap_or_default();
+    path[..end.max(1).min(path.len())].to_owned()
 }
 
 /// Names the file from its root: a relative path is one of the directory the tab reads it from.
@@ -347,6 +401,48 @@ impl State {
 
     pub(crate) fn file_resolution(&self, path: &str) -> Option<Resolution<'_>> {
         self.resolve_file(path, self.file_tab(path)?)
+    }
+
+    /// The preview the file's panel has, and whether it shows that instead of the source.
+    pub(crate) fn file_preview(&self, path: &str) -> Option<(Preview, bool)> {
+        let FilePanel::Rendered(preview) = self.file_resolution(path)?.panel? else {
+            return None;
+        };
+        // Only a native web view renders a page.
+        if preview == Preview::Html && !self.browser_webview_available {
+            return None;
+        }
+        Some((preview, !self.file_tab(path)?.panel.source))
+    }
+
+    /// Whether the tab is open and would render its file as a page.
+    pub(crate) fn renders_page(&self, tab_id: &str) -> bool {
+        let mut files = self.files.iter();
+        files.any(|((_, path), file)| {
+            file.panel.tab_id() == tab_id
+                && self
+                    .resolve_file(path, file)
+                    .is_some_and(|now| now.panel == Some(FilePanel::Rendered(Preview::Html)))
+        })
+    }
+
+    /// Switches a file between its preview and its source, each where it was scrolled.
+    pub(crate) fn show_file_source(&mut self, path: &str, source: bool, tx: &mut Tx) {
+        let workspace = self.selected_workspace.clone();
+        let Some(file) = self.files.get_mut(&(workspace.clone(), path.to_owned())) else {
+            return;
+        };
+        if file.panel.source == source {
+            return;
+        }
+        file.panel.source = source;
+        if source {
+            let offset = file.viewport.get().map_or(0., |viewport| viewport.offset);
+            tx.scroll_to_y(file_tab::source_viewport_key(&workspace, path), offset);
+        } else {
+            let offset = file.panel.preview_offset.get();
+            tx.scroll_to_y(preview_viewport_key(&workspace, path), offset);
+        }
     }
 
     /// What the plugin's panel draws in the file's tab, when one shows it. The tree is missing
@@ -790,7 +886,7 @@ fn settings_rows<'a>(
         };
         let matches = |panel: &FilePanel<'_>| panel.matches(name, &extension);
         let mut candidates = Vec::new();
-        candidates.extend(Some(FilePanel::Image).filter(matches));
+        candidates.extend(RENDERING.into_iter().filter(matches));
         let builtin = !candidates.is_empty();
         candidates.extend(plugins.iter().copied().filter(matches));
         candidates.extend((!builtin).then_some(FilePanel::Source));
@@ -892,7 +988,7 @@ fn settings_row(
     crate::view::settings::setting_row(&label, None, Some(controls), t)
 }
 
-/// A plugin's panel over a file that Source opens too, asking which one to use.
+/// A file that a plugin's panel opens too, asking which one to use.
 pub(crate) fn scene(state: &mut State) {
     const PATH: &str = "docs/notes.md";
     *state = State::default();
@@ -923,15 +1019,19 @@ pub(crate) fn scene(state: &mut State) {
     let panel = PluginFilePanel {
         id: "notes".into(),
         title: "リッチ Markdown".into(),
-        icon: Some(paseo_plugin_ui::PluginIcon::Named("FileText".into())),
+        icon: Some(PluginIcon::Named("FileText".into())),
         extensions: vec!["md".into()],
         filenames: Vec::new(),
     };
     state.open_file_tab(PATH);
+    crate::scenes::load_file(
+        state,
+        PATH,
+        "# リリースノート\n\nPaseo が描画しています。\n",
+    );
     let Some(tab) = state.file_panel_mut(PATH) else {
         return;
     };
-    tab.kind = Some(FileKind::Text);
     let key = (panel.id.clone(), tab.tab_id());
     state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
         plugin_id: "markdown-panel".into(),

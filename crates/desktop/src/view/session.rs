@@ -1495,6 +1495,177 @@ mod prompt_preview;
 
 /// Upstream `AssistantMessage`: the reply's Markdown, unboxed, 12 above and below (none below
 /// when a turn footer follows). Built once per version of the text.
+/// Markdown with the links, images and frames of a reply.
+struct Prose<'a> {
+    /// Keys what the frames draw.
+    id: &'a str,
+    reply_id: u64,
+    source: &'a str,
+    server: Option<&'a str>,
+    /// Where relative links and images are.
+    cwd: &'a str,
+    /// Whether it is a file, whose images may be anywhere in the workspace.
+    file: bool,
+    /// What the find panel looks for.
+    find: (&'a str, Option<usize>),
+    streaming: bool,
+    controls: (Option<u64>, Option<usize>),
+    references: Option<crate::forge_url::References>,
+}
+
+fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
+    let Prose {
+        id,
+        reply_id,
+        source,
+        server,
+        cwd,
+        file,
+        find: (query, active),
+        streaming,
+        controls,
+        references,
+    } = prose;
+    let lang = state.settings.lang();
+    let kit = theme::kit(t.dark);
+    let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
+    let reply = id.to_owned();
+    // Source highlights give linked and unlinked code the same rounded chip.
+    let body = crate::markdown_html::to_markdown(source);
+    let chips: Vec<_> = file_links::inline_code_ranges(&body)
+        .into_iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let chip = Highlight::new()
+                .bg(t.surface2)
+                .pad(4.0)
+                .radius(3.0)
+                .vpad(1.0)
+                .key(format!("code-chip-{id}-{index}"));
+            (range, chip)
+        })
+        .collect();
+    let workspace = state.selected_workspace().map(|w| w.path.clone());
+    let (root, base) = match workspace.as_deref().filter(|_| file) {
+        Some(root) => (root, Some(cwd)),
+        None => (cwd, None),
+    };
+    let images = &state.compose.markdown_images;
+    let resolve = images.resolver_from(reply_id, server, root, base, state);
+    let link_host = server.map(str::to_owned);
+    let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
+    let link_help_cwd = link_cwd.clone();
+    let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
+    let markdown = Markdown::new(body.to_string())
+        .images(resolve)
+        .highlights(highlights::assistant(&body, query, active, t, chips))
+        .streaming(streaming)
+        .hard_breaks(true)
+        .selectable(true)
+        .copy_source(true)
+        .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+            crate::sidebar_actions::open_timeline_link_at(
+                state,
+                link_host.as_deref(),
+                url,
+                link_cwd.as_deref(),
+            );
+        })
+        .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
+            crate::link_menu::open(state, menu_host.clone(), url, menu_cwd.clone(), point);
+        })
+        .link_help(move |target| {
+            file_links::file_link_help_at(
+                workspace.as_deref(),
+                link_help_cwd.as_deref().and_then(std::path::Path::to_str),
+                target,
+            )
+        })
+        .code_link(t.accent_bright, file_links::inline_code_target)
+        .text_links(references.clone(), move |run: &str| {
+            file_links::prose_links(run, references.as_ref())
+        })
+        .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover, lang))
+        .code_frame_key((lang == Lang::En, t.dark, theme::appearance_revision(), id));
+    let markdown = markdown::frames(markdown, reply_id, controls, lang, *t);
+    render_reply(markdown, t, &kit, (&body, query, active))
+}
+
+/// A Markdown file with its front matter, whose relative links and images are in `directory`.
+pub(super) fn document(state: &State, key: String, source: &str, directory: &str, t: &Theme) -> El {
+    let reply_id = body_digest(&key);
+    let controls = markdown::version(state, reply_id);
+    let references = crate::sidebar_actions::forge_references(state);
+    let server = crate::state::displayed_host(state);
+    let version = (
+        (controls, state.settings.lang() == Lang::En),
+        references.clone(),
+        rune_kit::math::version(&key),
+        (
+            server,
+            directory,
+            state.compose.markdown_images.version(reply_id),
+        ),
+        state.selected_workspace().map(|w| w.path.as_str()),
+        body_digest(source),
+        t.dark,
+        theme::appearance_revision(),
+    );
+    memo(key.clone(), version, || {
+        rune_kit::math::collect(&key, || {
+            let (entries, source) = crate::front_matter::split(source);
+            let body = Prose {
+                id: &key,
+                reply_id,
+                source,
+                server,
+                cwd: directory,
+                file: true,
+                find: ("", None),
+                streaming: false,
+                controls,
+                references,
+            };
+            let mut document = col().w_full().gap(24.0);
+            if !entries.is_empty() {
+                document.push_child(front_matter(entries, t));
+            }
+            document.child(prose(state, body, t))
+        })
+    })
+}
+
+fn front_matter(entries: Vec<(String, String)>, t: &Theme) -> El {
+    let rows = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (key, value))| {
+            let cell = |value: String, font, color| {
+                let value = text(value).font(font).color(color).selectable(true).wrap();
+                col().px(12.0).py(8.0).child(value)
+            };
+            let key = cell(key, type_scale::code(), t.foreground_muted);
+            let value = cell(value, type_scale::base(), t.foreground);
+            let row = row()
+                .w_full()
+                .items_stretch()
+                .child(key.w_frac(0.3).max_w(180.0).fill(t.surface2))
+                .child(value.grow(1.0).shrink().min_w(0.0));
+            if index == 0 {
+                row
+            } else {
+                row.border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+            }
+        });
+    col()
+        .key("markdown-front-matter")
+        .w_full()
+        .radius(8.0)
+        .border(1.0, t.border)
+        .clip_rounded(8.0)
+        .children(rows)
+}
+
 fn assistant_message(
     state: &State,
     entry: &TimelineEntry,
@@ -1534,75 +1705,25 @@ fn assistant_message(
     // The memo keys what it returns with its id: the row's key.
     memo(key.clone(), version, || {
         rune_kit::math::collect(&key, || {
-            let kit = theme::kit(t.dark);
-            let (ink, hover) = (t.foreground_muted, t.interaction_highlight);
-            let reply = entry.id.clone();
-            // Source highlights give linked and unlinked code the same rounded chip.
-            let body = crate::markdown_html::to_markdown(&entry.body);
-            let chips: Vec<_> = file_links::inline_code_ranges(&body)
-                .into_iter()
-                .enumerate()
-                .map(|(index, range)| {
-                    let chip = Highlight::new()
-                        .bg(t.surface2)
-                        .pad(4.0)
-                        .radius(3.0)
-                        .vpad(1.0)
-                        .key(format!("code-chip-{}-{index}", entry.id));
-                    (range, chip)
-                })
-                .collect();
-            let workspace = workspace.map(str::to_owned);
-            let link_host = server.map(str::to_owned);
-            let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
-            let link_help_cwd = link_cwd.clone();
-            let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
-            let resolve = images.resolver(reply_id, server, cwd, state);
-            let markdown = Markdown::new(body.to_string())
-                .images(resolve)
-                .highlights(highlights::assistant(&body, query, active, t, chips))
-                .streaming(streaming)
-                .hard_breaks(true)
-                .selectable(true)
-                .copy_source(true)
-                .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
-                    crate::sidebar_actions::open_timeline_link_at(
-                        state,
-                        link_host.as_deref(),
-                        url,
-                        link_cwd.as_deref(),
-                    );
-                })
-                .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
-                    crate::link_menu::open(state, menu_host.clone(), url, menu_cwd.clone(), point);
-                })
-                .link_help(move |target| {
-                    file_links::file_link_help_at(
-                        workspace.as_deref(),
-                        link_help_cwd.as_deref().and_then(std::path::Path::to_str),
-                        target,
-                    )
-                })
-                .code_link(t.accent_bright, file_links::inline_code_target)
-                .text_links(references.clone(), move |run: &str| {
-                    file_links::prose_links(run, references.as_ref())
-                })
-                .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover, lang))
-                .code_frame_key((
-                    lang == Lang::En,
-                    t.dark,
-                    theme::appearance_revision(),
-                    &entry.id,
-                ));
-            let markdown = markdown::frames(markdown, reply_id, controls, lang, *t);
-            let markdown = render_reply(markdown, t, &kit, (&body, query, active));
+            let markdown = Prose {
+                id: &entry.id,
+                reply_id,
+                source: &entry.body,
+                server,
+                cwd,
+                file: false,
+                find: (query, active),
+                streaming,
+                controls,
+                references,
+            };
             col()
                 .role("article")
                 .label(format!("{} message", entry.title))
                 .w_full()
                 .pt(12.0)
                 .pb(if footer_below { 0.0 } else { 12.0 })
-                .child(markdown)
+                .child(prose(state, markdown, t))
         })
     })
 }

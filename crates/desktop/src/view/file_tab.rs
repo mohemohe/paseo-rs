@@ -1,14 +1,16 @@
 //! The source panel for an open workspace file.
 use crate::i18n::{Lang, tr};
 use crate::{
-    State, icons,
+    State,
+    file_panels::{Preview, directory, preview_viewport_key},
+    icons,
     plugin_view::{PluginPalette, panel_error, render_panel_tree},
     state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
-    theme::{Theme, type_scale},
+    theme::{Theme, metrics, type_scale},
     view::{ScrollBarExt, action_button, pane_key},
 };
-use rune::{El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
-use rune_kit::{Kit, TextArea, TextAreaMetrics};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics};
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
@@ -88,6 +90,19 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             |s, _| s.save_file(false),
         ));
     }
+    let preview = state.file_preview(path).filter(|_| file.loaded());
+    if let Some((_, shown)) = preview {
+        let path = path.to_owned();
+        let labels = [tr(lang, "プレビュー"), tr(lang, "ソース")];
+        toolbar.push_child(
+            SegmentedControl::new(&labels, Some(usize::from(!shown)))
+                .fit()
+                .label(tr(lang, "表示"))
+                .on_pick(move |s: &mut State, index, tx| s.show_file_source(&path, index == 1, tx))
+                .build(kit)
+                .key(pane_key(id, "file-preview-mode")),
+        );
+    }
     body.push_child(toolbar);
     if let Some(conflict) = &file.conflict {
         body.push_child(alert(lang, file, conflict, state.is_connected(), t, id));
@@ -131,6 +146,15 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             );
         }
         return body;
+    }
+    match preview {
+        Some((Preview::Markdown, true)) => return body.child(markdown(state, path, file, t)),
+        Some((Preview::Html, true)) => {
+            let page = crate::document_frame::page(state, file.panel.tab_id(), &file.edit.text);
+            let page = page.grow(1.).shrink().min_h(0.).w_full();
+            return body.child(page.fill(Color::WHITE));
+        }
+        _ => {}
     }
     let mut kit = kit.clone();
     kit.metrics.text_area = Some(TextAreaMetrics {
@@ -177,6 +201,28 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             .child(input)
             .with_scroll_bar(t),
     )
+}
+
+/// The rendered file, in the column a chat has.
+fn markdown(state: &State, path: &str, file: &Model, t: &Theme) -> El {
+    let workspace = &state.selected_workspace;
+    let key = format!("markdown-{workspace}-{path}");
+    let document = super::session::document(state, key, &file.edit.text, &directory(file), t);
+    let mut frame = col().w_full().self_center().px(8.).child(document);
+    if let Some(width) = metrics::content_max_width() {
+        frame = frame.max_w(width);
+    }
+    let offset = file.panel.preview_offset.clone();
+    col()
+        .key(preview_viewport_key(workspace, path))
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset(move |pos| offset.set(pos.offset[1]))
+        .child(col().w_full().px(16.).py(16.).child(frame))
+        .with_scroll_bar(t)
 }
 
 fn alert(

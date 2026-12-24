@@ -16,7 +16,7 @@ type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
 /// Padding between the source viewport and the editor text, shared with the view.
 pub(crate) const EDITOR_PADDING: f32 = 12.0;
 
-fn is_home_relative_path(value: &str) -> bool {
+pub(crate) fn is_home_relative_path(value: &str) -> bool {
     value == "~" || value.starts_with("~/") || value.starts_with("~\\")
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn resolve_file_preview_read_target(
 
 /// `value` with `.` and `..` folded lexically, using `/` separators. UNC paths keep their
 /// `\\server\share` root, which `filesystem_root` needs to recognise the share.
-fn collapsed_absolute(value: &str) -> String {
+pub(crate) fn collapsed_absolute(value: &str) -> String {
     if let Some(collapsed) = collapsed_unc(value) {
         return collapsed;
     }
@@ -636,6 +636,7 @@ impl State {
         // The external editor opens files on this machine; a remote host's path must stay in the tab.
         let local = self.row_actions.local && !self.plugin_opens_file(path);
         let mut external = false;
+        let previewed = matches!(self.file_preview(path), Some((_, true)));
         if let Some(file) = self
             .files
             .get_mut(&(self.selected_workspace.clone(), path.into()))
@@ -643,8 +644,9 @@ impl State {
             file.from_timeline_link = timeline_link;
             file.opened_lines = line;
             file.panel.opened(line.is_some());
-            if !was_active {
-                // Rune discards a hidden tab's scroll state, so the last measurement is stale.
+            if !was_active || (line.is_some() && previewed) {
+                // Rune discards the scroll state of what is hidden, so the last measurement is
+                // stale.
                 file.viewport.set(None);
             }
             if let Some((start, end)) = line {

@@ -39,6 +39,7 @@ unicode-width = { workspace = true }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 url = { workspace = true }
 vt100 = { workspace = true }
+yaml_serde = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wry = { workspace = true }

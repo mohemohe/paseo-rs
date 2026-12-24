@@ -3,6 +3,7 @@
 use crate::bridge::{BridgeCommand, MarkdownImageRequest, ProjectReply};
 use crate::bridge_composer::{MAX_MESSAGE_IMAGE_BYTES, image_root};
 use crate::file_links;
+use crate::state::file_tab;
 use base64::prelude::*;
 use rune::{Image, ImageCache, ImageLimits};
 use sha2::{Digest, Sha256};
@@ -77,13 +78,20 @@ fn load_preview(cache: &ImageCache, bytes: Vec<u8>) -> Image {
     cache.load_scaled_with_limits(bytes, 960.0, 2.0, limits)
 }
 
-fn file_target(source: &str, cwd: &str) -> Option<(String, String)> {
+/// What the daemon reads for `source`: a relative path is one of `base`, which is `cwd` unless given.
+fn file_target(source: &str, cwd: &str, base: Option<&str>) -> Option<(String, String)> {
     let mut path = file_links::file_link_path(source)?;
     // A Windows file URL spells the drive as file:///C:/...
     if source.starts_with("file:")
         && matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
     {
         path.remove(0);
+    }
+    if let Some(base) = base
+        && !file_tab::is_home_relative_path(&path)
+        && !file_links::is_absolute_link_path(&path)
+    {
+        path = file_tab::collapsed_absolute(&format!("{base}/{path}"));
     }
     let root = image_root(&path);
     let normalized = path.replace('\\', "/");
@@ -278,6 +286,19 @@ impl Images {
         cwd: &str,
         state: &crate::State,
     ) -> impl Fn(&str) -> Option<Image> + 'static {
+        self.resolver_from(reply_id, server, cwd, None, state)
+    }
+
+    /// [`Self::resolver`] for a file in `cwd`, whose relative images are in its directory `base`.
+    pub(crate) fn resolver_from(
+        &self,
+        reply_id: u64,
+        server: Option<&str>,
+        cwd: &str,
+        base: Option<&str>,
+        state: &crate::State,
+    ) -> impl Fn(&str) -> Option<Image> + 'static {
+        let base = base.map(str::to_owned);
         let image_cache = state.compose.image_cache.clone();
         let images = self.clone();
         let commands = state.bridge_commands.clone();
@@ -299,7 +320,7 @@ impl Images {
                 if src.starts_with("data:") || src.starts_with("blob:") {
                     return None;
                 }
-                let (cwd, path) = file_target(src, &cwd)?;
+                let (cwd, path) = file_target(src, &cwd, base.as_deref())?;
                 Source::File {
                     server_id: server.clone()?,
                     cwd,
@@ -503,16 +524,34 @@ fn daemon_read_targets() {
         ("file:///D:/shots/x.png", "D:/", "D:/shots/x.png"),
     ] {
         assert_eq!(
-            file_target(src, "/repo"),
+            file_target(src, "/repo", None),
             Some((expected_cwd.into(), expected_path.into()))
         );
     }
-    assert!(file_target("file://foreign/x.png", "/repo").is_none());
-    assert!(file_target("a.png", "").is_none());
+    assert!(file_target("file://foreign/x.png", "/repo", None).is_none());
+    assert!(file_target("a.png", "", None).is_none());
     assert_eq!(
-        file_target("/tmp/a.png", ""),
+        file_target("/tmp/a.png", "", None),
         Some(("/".into(), "/tmp/a.png".into()))
     );
+    // An image of a file in `docs` may be anywhere in the workspace, or outside of it.
+    for (src, base, expected_cwd, expected_path) in [
+        ("a%20b.png", "/repo/docs", "/repo", "/repo/docs/a b.png"),
+        (
+            "../assets/x.png",
+            "/repo/docs",
+            "/repo",
+            "/repo/assets/x.png",
+        ),
+        ("../../x.png", "/repo/docs", "/", "/x.png"),
+        ("/tmp/x.png", "/repo/docs", "/", "/tmp/x.png"),
+        ("../x.png", "~/docs", "~", "~/x.png"),
+    ] {
+        assert_eq!(
+            file_target(src, "/repo", Some(base)),
+            Some((expected_cwd.into(), expected_path.into()))
+        );
+    }
 }
 
 #[test]

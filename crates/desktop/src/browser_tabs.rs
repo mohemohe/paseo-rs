@@ -2,7 +2,7 @@
 //! State can issue commands synchronously, even when Rune skips an unchanged frame.
 //! Only geometry and tab lifetime depend on the presented frame. Native callbacks
 //! enqueue AppHandle updates, so they never re-enter a borrowed controller.
-use crate::document_frame::{Document, Frame};
+use crate::document_frame::{Content, Frame};
 use crate::{
     State,
     browser_webview::{
@@ -123,8 +123,8 @@ pub(crate) struct BrowserTabs {
     pending_ipc: Arc<AtomicUsize>,
     /// Proxy routes by host server id. Each host keeps its own route and live views.
     proxies: BTreeMap<String, BrowserProxyRoute>,
-    /// The document frames of plugins with their URLs; no view when it could not be made.
-    documents: BTreeMap<String, (Arc<str>, Option<Live>)>,
+    /// The document frames with what they show; no view when it could not be made.
+    documents: BTreeMap<String, (Content, Option<Live>)>,
     /// The host each live or failed webview was created for.
     hosts: BTreeMap<String, String>,
 }
@@ -231,13 +231,14 @@ impl BrowserTabs {
         }
     }
 
-    /// Makes, moves and drops the views of plugins' document frames.
+    /// Makes, moves and drops the views of document frames.
     pub fn reconcile_documents(&mut self, frames: &[Frame]) -> Result<(), String> {
-        let current = |id: &String, url: &Arc<str>| {
+        let current = |id: &String, content: &Content| {
             let mut frames = frames.iter();
-            frames.any(|frame| frame.id == *id && Arc::ptr_eq(&frame.url, url))
+            frames.any(|frame| frame.id == *id && frame.content.is(content))
         };
-        self.documents.retain(|id, (url, _)| current(id, url));
+        self.documents
+            .retain(|id, (content, _)| current(id, content));
         let Some(factory) = &self.factory else {
             return Ok(());
         };
@@ -246,7 +247,9 @@ impl BrowserTabs {
             if let Some(rect) = frame.rect
                 && !self.documents.contains_key(&frame.id)
             {
-                let view = Document::parse(&frame.url)
+                let view = frame
+                    .content
+                    .document()
                     .ok_or_else(|| "Invalid document URL".to_owned())
                     .and_then(|document| factory.create_document(&frame.id, &document, rect));
                 let live = match view {
@@ -261,7 +264,7 @@ impl BrowserTabs {
                         None
                     }
                 };
-                let document = (frame.url.clone(), live);
+                let document = (frame.content.clone(), live);
                 self.documents.insert(frame.id.clone(), document);
             }
             if let Some((_, Some(live))) = self.documents.get_mut(&frame.id) {
@@ -553,7 +556,7 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
         if !rt.state.document_frames.is_empty() || controller.borrow().has_documents() {
             let frames = crate::document_frame::frames(rt);
             if let Err(error) = controller.borrow_mut().reconcile_documents(&frames) {
-                eprintln!("paseo-desktop: cannot show a plugin's document: {error}");
+                eprintln!("paseo-desktop: cannot show a document: {error}");
             }
         }
         let tabs = tab_views(rt);

@@ -2103,6 +2103,55 @@ fn workspace_scripts_scene(state: &mut State) {
     state.open_menu = Some(ShellMenu::Scripts);
 }
 
+/// The daemon's answer to reading an open file.
+pub(crate) fn load_file<'a>(
+    state: &'a mut State,
+    path: &str,
+    content: &str,
+) -> &'a mut crate::state::file_tab::Model {
+    let key = (state.selected_workspace.clone(), path.to_owned());
+    let cache = state.compose.image_cache.clone();
+    let file = state.files.get_mut(&key).expect("open file");
+    let content = paseo_protocol::FileExplorerFile {
+        path: key.1,
+        kind: "text".into(),
+        encoding: "utf-8".into(),
+        content: Some(content.to_owned()),
+        mime_type: None,
+        size: content.len() as _,
+        modified_at: "2026-01-01T00:00:00Z".into(),
+        revision: Some("1".into()),
+    };
+    let reply = crate::bridge::FileReply::Content(content);
+    file.reply(Ok(reply), Some(&cache));
+    file
+}
+
+const FILE_MARKDOWN: &str = "\
+---
+title: リリース計画
+tags: [desktop, docs]
+owner:
+  name: Paseo
+---
+# リリース計画
+
+`src/main.rs` を直してから、[手順](./steps.md) のとおりに進めます。
+
+- [x] プレビューを追加
+- [ ] リリースノートを書く
+
+| 項目 | 状態 |
+| --- | --- |
+| 実装 | 完了 |
+
+```rust
+fn main() {
+    println!(\"Hello, Paseo!\");
+}
+```
+";
+
 pub(crate) fn explorer_files(s: &mut State) {
     use crate::explorer::{Entry, Kind, Listing, ROOT};
     default_scene(s);
@@ -2314,25 +2363,18 @@ pub(crate) static SCENES: SceneTable = &[
     ("file-tab", |s| {
         explorer_files(s);
         s.explorer_press_row("src/main.rs");
-        let key = (s.selected_workspace.clone(), "src/main.rs".into());
-        let cache = s.compose.image_cache.clone();
-        let file = s.files.get_mut(&key).unwrap();
-        file.reply(
-            Ok(crate::bridge::FileReply::Content(
-                paseo_protocol::FileExplorerFile {
-                    path: key.1,
-                    kind: "text".into(),
-                    encoding: "utf-8".into(),
-                    content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
-                    mime_type: None,
-                    size: 38,
-                    modified_at: "2026-01-01T00:00:00Z".into(),
-                    revision: Some("1".into()),
-                },
-            )),
-            Some(&cache),
+        let file = load_file(
+            s,
+            "src/main.rs",
+            "fn main() {\n    println!(\"Hello!\");\n}\n",
         );
         file.edit = rune::TextEdit::new("fn main() {\n    println!(\"Hello, Paseo!\");\n}\n");
+    }),
+    ("file-markdown", |s| {
+        explorer_files(s);
+        let path = "docs/plan.md";
+        s.open_file_tab(path);
+        load_file(s, path, FILE_MARKDOWN);
     }),
     ("explorer-rename", |s| {
         explorer_files(s);

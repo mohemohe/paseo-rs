@@ -22,6 +22,7 @@ rust-version = "1.99.1"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+yaml_serde = "0.10.7"
 # Embed the browser tab as a native child webview on macOS.
 wry = { version = "0.58.2", features = ["devtools", "mac-proxy"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["segmenter-dictionaries"] }

@@ -39,6 +39,7 @@ mod file_links;
 mod file_panels;
 mod find;
 mod forge_url;
+mod front_matter;
 mod host_appearance;
 pub mod i18n;
 pub mod icons;

@@ -201,7 +201,8 @@ pub trait BrowserWebviewFactory {
         spec: WebviewSpec,
         events: WebviewEventSink,
     ) -> Result<Box<dyn BrowserWebview>, String>;
-    /// A view of one local document: without scripts, storage or navigation.
+    /// A view of one local document: without storage or navigation, and with scripts only when
+    /// the document is to run its own.
     fn create_document(
         &self,
         id: &str,
