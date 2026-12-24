@@ -17,6 +17,52 @@ use paseo_protocol::CheckoutDiffMode;
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
 
+/// Asks before a tab with unsaved changes closes.
+fn discard_tab_dialog(
+    lang: Lang,
+    title: &str,
+    resolve: fn(&mut State, bool),
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let message = "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。";
+    Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
+        .open(true)
+        .width(480.)
+        .fit()
+        .child(
+            text(trf(lang, message, &[title]))
+                .wrap()
+                .w_full()
+                .color(t.foreground),
+        )
+        .footer(
+            row()
+                .gap(8.)
+                .child(action_button(
+                    "tab-cancel",
+                    tr(lang, "キャンセル"),
+                    tr(lang, "キャンセル"),
+                    true,
+                    t.surface3,
+                    t.foreground,
+                    move |s, _| resolve(s, false),
+                ))
+                .child(action_button(
+                    "tab-archive",
+                    tr(lang, "保存せずに閉じる"),
+                    tr(lang, "保存せずに閉じる"),
+                    true,
+                    t.destructive,
+                    Color::WHITE,
+                    move |s, _| resolve(s, true),
+                )),
+        )
+        .on_close(move |s: &mut State| resolve(s, false))
+        .build(kit, layer);
+}
+
 /// `available` is the width the Explorer shares with the workspace, unless it covers it.
 pub(super) fn panel(
     s: &State,
@@ -28,47 +74,17 @@ pub(super) fn panel(
     let overlay = available.is_none();
     let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
-        Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
-            .open(true)
-            .width(480.)
-            .fit()
-            .child(
-                text(trf(
-                    lang,
-                    "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。",
-                    &[&pending.path],
-                ))
-                .wrap()
-                .w_full()
-                .color(t.foreground),
-            )
-            .footer(
-                row()
-                    .gap(8.)
-                    .child(action_button(
-                        "tab-cancel",
-                        tr(lang, "キャンセル"),
-                        tr(lang, "キャンセル"),
-                        true,
-                        t.surface3,
-                        t.foreground,
-                        |s, _| s.resolve_file_discard(false),
-                    ))
-                    .child(action_button(
-                        "tab-archive",
-                        tr(lang, "保存せずに閉じる"),
-                        tr(lang, "保存せずに閉じる"),
-                        true,
-                        t.destructive,
-                        Color::WHITE,
-                        |s, _| s.resolve_file_discard(true),
-                    )),
-            )
-            .on_close(|s: &mut State| s.resolve_file_discard(false))
-            .build(kit, layer);
+        let resolve = State::resolve_file_discard;
+        discard_tab_dialog(lang, &pending.path, resolve, t, kit, layer);
         if !pending.explorer_was_open {
             return el().w(0.);
         }
+    }
+    if let Some((_, tab)) = &s.explorer_discard {
+        let panel = s.explorer_agent_panel(tab);
+        let title = panel.map_or(&tab.1.panel_id, |panel| &panel.title);
+        let resolve = State::resolve_explorer_discard;
+        discard_tab_dialog(lang, title, resolve, t, kit, layer);
     }
     let current = s.explorer_tab();
     let tab = |key: String, title: String, glyph: El, id: ExplorerTab| {
@@ -253,7 +269,7 @@ pub(super) fn panel(
                 t.foreground_muted,
                 t,
             )
-            .on_press(move |s: &mut State| s.close_explorer_agent_tab(&opened)),
+            .on_press(move |s: &mut State| s.request_explorer_agent_tab_close(&opened)),
         );
     }
     if let ExplorerTab::Plugin {

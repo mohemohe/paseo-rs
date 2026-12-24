@@ -70,9 +70,9 @@ pub(crate) struct AppUpdate {
     quiet: bool,
     /// The user chose to download and install, so do both without asking again.
     install_when_ready: bool,
-    /// The user is being asked about unsaved files before the installation or restart.
+    /// The user is being asked about unsaved tabs before the installation or restart.
     confirming: bool,
-    /// How many unsaved files the user chose to discard for the installation.
+    /// How many unsaved tabs the user chose to discard for the installation.
     discarded: usize,
 }
 
@@ -337,7 +337,7 @@ fn worked(state: &mut State, work: Work, tx: &mut Tx) -> bool {
         Work::Installed(Ok(())) => {
             state.update.stage = Stage::Installed;
             // More files may have been edited while the app was being replaced.
-            if crate::tab_menu::unsaved_files(state) > state.update.discarded {
+            if crate::tab_menu::unsaved_tabs(state) > state.update.discarded {
                 request_restart(state, tx);
             } else {
                 restart(state, tx);
@@ -372,7 +372,7 @@ pub(crate) fn act(state: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Updating ends in a restart, so it asks about unsaved files as quitting does.
+/// Updating ends in a restart, so it asks about unsaved tabs as quitting does.
 fn request_restart(state: &mut State, tx: &mut Tx) {
     state.update.discarded = 0;
     match crate::tab_menu::request_quit(state) {
@@ -381,11 +381,11 @@ fn request_restart(state: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Continues after the question about unsaved files. Returns whether it was about an update.
+/// Continues after the question about unsaved tabs. Returns whether it was about an update.
 pub(crate) fn confirmed(state: &mut State, tx: &mut Tx) -> bool {
     let confirming = std::mem::take(&mut state.update.confirming);
     if confirming {
-        state.update.discarded = crate::tab_menu::unsaved_files(state);
+        state.update.discarded = crate::tab_menu::unsaved_tabs(state);
         restart(state, tx);
     }
     confirming

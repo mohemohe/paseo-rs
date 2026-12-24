@@ -465,7 +465,7 @@ impl State {
         if let Some(title) = update.title {
             file.panel.title = Some(title).filter(|title| !title.is_empty());
         }
-        self.quit_guard.publish(&self.files);
+        self.publish_unsaved();
     }
 
     /// Forgets what panels that are gone said about their tabs.
@@ -480,7 +480,7 @@ impl State {
             changed |= !mounted && file.panel.forget_report();
         }
         if changed {
-            self.quit_guard.publish(&self.files);
+            self.publish_unsaved();
         }
     }
 
@@ -490,7 +490,7 @@ impl State {
         for file in self.files.values_mut() {
             file.panel.forget_report();
         }
-        self.quit_guard.publish(&self.files);
+        self.publish_unsaved();
     }
 
     fn file_panel_mut(&mut self, path: &str) -> Option<&mut TabPanel> {
@@ -507,7 +507,7 @@ impl State {
             if !kept {
                 tab.forget_report();
             }
-            self.quit_guard.publish(&self.files);
+            self.publish_unsaved();
         }
     }
 

@@ -562,10 +562,36 @@ impl State {
             .flatten()
     }
 
-    pub(crate) fn close_explorer_agent_tab(
+    /// Asks first when the panel has unsaved changes.
+    pub(crate) fn request_explorer_agent_tab_close(
         &mut self,
         tab: &(String, crate::state::PluginPanelTarget),
     ) {
+        if self.explorer_agent_panel(tab).is_some_and(|p| p.modified) {
+            self.explorer_discard = Some((self.selected_workspace.clone(), tab.clone()));
+        } else {
+            self.close_explorer_agent_tab(tab);
+        }
+    }
+
+    pub(crate) fn resolve_explorer_discard(&mut self, discard: bool) {
+        if let Some((workspace, tab)) = self.explorer_discard.take()
+            && discard
+            && workspace == self.selected_workspace
+        {
+            self.close_explorer_agent_tab(&tab);
+        }
+    }
+
+    pub(crate) fn explorer_agent_panel(
+        &self,
+        (plugin, target): &(String, crate::state::PluginPanelTarget),
+    ) -> Option<&crate::state::PluginWorkspacePanelSnapshot> {
+        let agent = target.agent_id.as_deref();
+        self.plugin_panel(plugin, &target.panel_id, agent, "explorer")
+    }
+
+    fn close_explorer_agent_tab(&mut self, tab: &(String, crate::state::PluginPanelTarget)) {
         if let Some(tabs) = self.explorer_agent_tabs.get_mut(&self.selected_workspace) {
             tabs.remove(tab);
         }

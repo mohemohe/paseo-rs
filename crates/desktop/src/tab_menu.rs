@@ -507,15 +507,13 @@ impl QuitGuard {
         }
     }
 
-    pub(crate) fn publish(&mut self, files: &crate::state::file_tab::Files) -> usize {
-        let count = files.values().filter(|file| file.unsaved()).count();
+    fn publish(&mut self, count: usize) {
         if count > self.local {
             self.total.fetch_add(count - self.local, Ordering::Relaxed);
         } else if count < self.local {
             self.total.fetch_sub(self.local - count, Ordering::Relaxed);
         }
         self.local = count;
-        count
     }
 }
 
@@ -535,18 +533,30 @@ pub(crate) fn request_window_close(s: &mut State) -> rune::QuitResponse {
     if s.quit_guard.role == crate::live::WindowRole::Primary {
         return request_quit(s);
     }
-    let count = s.quit_guard.publish(&s.files);
+    let count = s.publish_unsaved();
     request_discard(s, QuitConfirmation::Window(count))
 }
 
-/// The files with unsaved edits in every window.
-pub(crate) fn unsaved_files(s: &mut State) -> usize {
-    s.quit_guard.publish(&s.files);
+impl State {
+    /// Counts the files and plugin panels of this window that have unsaved edits.
+    pub(crate) fn publish_unsaved(&mut self) -> usize {
+        let files = self.files.values().filter(|file| file.unsaved()).count();
+        let plugins = self.plugin_runtime_snapshots.iter();
+        let panels = plugins.flat_map(|plugin| &plugin.panels);
+        let count = files + panels.filter(|panel| panel.modified).count();
+        self.quit_guard.publish(count);
+        count
+    }
+}
+
+/// The files and plugin panels with unsaved edits in every window.
+pub(crate) fn unsaved_tabs(s: &mut State) -> usize {
+    s.publish_unsaved();
     s.quit_guard.total.load(Ordering::Relaxed)
 }
 
 pub(crate) fn request_quit(s: &mut State) -> rune::QuitResponse {
-    let count = unsaved_files(s);
+    let count = unsaved_tabs(s);
     request_discard(s, QuitConfirmation::App(count))
 }
 

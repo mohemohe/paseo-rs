@@ -989,11 +989,29 @@ fn explorer_plugin_agent_tabs_stay_mounted_until_closed() {
     s.select_explorer_tab(ExplorerTab::Files);
     assert_eq!(mounted(), 2);
     s.select_explorer_tab(tab("b"));
-    s.close_explorer_agent_tab(&tabs[0]);
+    s.request_explorer_agent_tab_close(&tabs[0]);
     assert_eq!(s.explorer_tab(), tab("b"));
     assert_eq!(mounted(), 1);
-    s.close_explorer_agent_tab(&tabs[1]);
-    assert_eq!(s.explorer_tab(), ExplorerTab::Files);
+    // Unsaved changes are asked about, and keep the app from quitting unasked.
+    let mut panel = s.plugin_runtime_snapshots[0].panels[0].clone();
+    panel.panel_id = "details".into();
+    panel.agent_id = Some("b".into());
+    panel.modified = true;
+    s.plugin_runtime_snapshots[0].panels.push(panel);
+    s.request_explorer_agent_tab_close(&tabs[1]);
+    assert_eq!(s.explorer_tab(), tab("b"));
+    let quit = crate::tab_menu::request_quit(&mut s);
+    assert_eq!(quit, rune::QuitResponse::Defer);
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.state.quit_confirmation = None;
+    rt.frame(0.);
+    rt.click("tab-cancel");
+    assert!(rt.state.explorer_discard.is_none());
+    assert_eq!(rt.state.explorer_tab(), tab("b"));
+    rt.state.request_explorer_agent_tab_close(&tabs[1]);
+    rt.frame(1.);
+    rt.click("tab-archive");
+    assert_eq!(rt.state.explorer_tab(), ExplorerTab::Files);
     assert_eq!(mounted(), 0);
 }
 

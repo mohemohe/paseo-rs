@@ -330,7 +330,7 @@ fn a_panel_labels_its_tab_until_it_is_gone() {
     assert!(!state.file_tab("a.md").unwrap().unsaved());
     state.apply_file_tab_update(update(PLUGIN, Some(true), Some("Draft")));
     state.replace_plugin_runtime_snapshots(vec![plugin]);
-    assert_eq!(crate::tab_menu::unsaved_files(state), 1);
+    assert_eq!(crate::tab_menu::unsaved_tabs(state), 1);
     rt.update(|_, _| ());
     settle(&mut rt);
     assert!(shows(&rt, "● Draft"));
@@ -340,11 +340,11 @@ fn a_panel_labels_its_tab_until_it_is_gone() {
     assert!(state.active_host.is_none() && state.visible_error.take().is_some());
     // Picking the panel that is already shown leaves its edits alone.
     state.open_file_with("a.md", PANEL.into());
-    assert_eq!(crate::tab_menu::unsaved_files(state), 1);
+    assert_eq!(crate::tab_menu::unsaved_tabs(state), 1);
     state.apply_file_tab_update(update(PLUGIN, None, Some("")));
     assert_eq!(state.file_tab("a.md").unwrap().panel.title(), None);
     state.replace_plugin_runtime_snapshots(vec![snapshot(Vec::new())]);
-    assert_eq!(crate::tab_menu::unsaved_files(state), 0);
+    assert_eq!(crate::tab_menu::unsaved_tabs(state), 0);
 }
 
 #[test]

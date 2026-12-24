@@ -542,7 +542,7 @@ fn commit(state: &mut State) {
         file.close(state.bridge_commands.as_ref());
         false
     });
-    state.quit_guard.publish(&state.files);
+    state.publish_unsaved();
     state.archive.selection = None;
     for row in std::mem::take(&mut state.workspaces) {
         if batch.pending.contains(&row.id) {

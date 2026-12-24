@@ -910,7 +910,7 @@ impl State {
         if let Some(path) = external.filter(|path| !self.plugin_opens_file(path)) {
             crate::sidebar_actions::open_file_external(self, path, None);
         }
-        self.quit_guard.publish(&self.files);
+        self.publish_unsaved();
     }
 
     pub(crate) fn file_update(&mut self, update: FsFileUpdatePayload) {
@@ -1043,7 +1043,7 @@ pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
         String::new(),
     ));
     file.edit = TextEdit::new("edited");
-    s.quit_guard.publish(&s.files);
+    s.publish_unsaved();
 }
 
 #[cfg(test)]

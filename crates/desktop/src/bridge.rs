@@ -1828,6 +1828,8 @@ impl std::fmt::Debug for BridgeCommand {
 pub enum PluginGalleryUpdate {
     Config(Option<bool>),
     Registry(Option<Vec<crate::state::PluginRegistryEntry>>),
+    /// Every category of the registry, in its order.
+    Categories(Vec<String>),
     Descriptions(BTreeMap<String, String>),
     Clients(BTreeSet<String>),
     RuntimeDetails(String, crate::plugin_panel::PendingRuntimeDetails),
@@ -12906,7 +12908,7 @@ fn plugin_error_message(lang: &LangHandle, error: paseo_client::ClientError) -> 
 }
 
 async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> Vec<ControlEvent> {
-    use PluginGalleryUpdate::{Config, LoadFailed, Registry};
+    use PluginGalleryUpdate::{Categories, Config, LoadFailed, Registry};
     // The config is delivered after the registry below, so a save can finish in between.
     let read_at = Some(Instant::now());
     let mut events = match client.get_daemon_config().await {
@@ -12951,6 +12953,8 @@ async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> V
                 .iter()
                 .map(|category| (category.slug.clone(), category.label.clone()))
                 .collect();
+            let labels = categories.iter().map(|(_, label)| label.clone());
+            events.push(gallery_event(Categories(labels.collect())));
             let review_policy_url = index.registry.review_policy_url.clone();
             let featured = index.featured;
             Registry(Some(
@@ -13334,14 +13338,6 @@ fn plugin_registry_entry(
             .map(|slug| {
                 let known = categories.iter().find(|(known, _)| known == slug);
                 known.map_or(slug, |(_, label)| label).clone()
-            })
-            .collect(),
-        category_ranks: listing
-            .categories
-            .iter()
-            .map(|slug| {
-                let place = categories.iter().position(|(known, _)| known == slug);
-                place.unwrap_or(usize::MAX)
             })
             .collect(),
         artifact_kind: listing.artifact.kind.clone(),

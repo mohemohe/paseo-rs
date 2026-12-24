@@ -1465,6 +1465,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "settings-devices-access",
             "settings-devices-invite",
             "settings-devices-invite-link",
+            "settings-mcp-server",
+            "settings-mcp-server-connect",
+            "mcp-server-approval",
             "host-refusal",
             "settings-agent-profiles",
             "settings-remote-daemon",
@@ -8514,6 +8517,8 @@ fn the_plugin_directory_is_sorted_filtered_and_paged() {
         ..Default::default()
     });
     state.plugin_registry = Some(entries.collect());
+    // The registry's order, with the categories that nothing is in.
+    state.plugin_categories = vec!["Providers".into(), "Tools".into()];
     state.set_plugin_tab(PluginTab::Discover);
     let mut rt = rune::Runtime::new(
         state,
@@ -8551,6 +8556,10 @@ fn the_plugin_directory_is_sorted_filtered_and_paged() {
     rt.click("plugin-category-filter");
     rt.frame(3.0);
     rt.click("plugin-category-filter-1");
+    assert!(shown(&mut rt).is_empty());
+    rt.click("plugin-category-filter");
+    rt.frame(4.0);
+    rt.click("plugin-category-filter-3");
     assert_eq!(shown(&mut rt), ["p02", "p01", "p00"]);
     assert!(rt.find("plugin-featured-p05").is_none());
 }

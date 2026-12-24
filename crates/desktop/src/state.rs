@@ -1268,8 +1268,6 @@ pub struct PluginRegistryEntry {
     pub requirements_paseo: Option<String>,
     pub requirements_app: Option<String>,
     pub categories: Vec<String>,
-    /// Each category's place in the registry's list.
-    pub category_ranks: Vec<usize>,
     pub artifact_kind: String,
     pub artifact_commit: Option<String>,
     pub review_policy_url: Option<String>,
@@ -2406,6 +2404,8 @@ pub struct State {
     plugin_approval_completed: usize,
     pub(crate) confirm_plugin_approval_bypass: bool,
     pub plugin_registry: Option<Vec<PluginRegistryEntry>>,
+    /// Every category of the registry, in its order.
+    pub(crate) plugin_categories: Vec<String>,
     pub plugins_enabled: Option<bool>,
     pub plugin_updates: std::collections::HashMap<String, paseo_protocol::PluginUpdatePreview>,
     pub plugin_update_preview_pending: bool,
@@ -2425,6 +2425,8 @@ pub struct State {
     pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
     pub(crate) file_discard: Option<file_tab::Discard>,
+    /// The Explorer tab to ask about before it closes with unsaved changes, and its workspace.
+    pub(crate) explorer_discard: Option<(String, (String, PluginPanelTarget))>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
     pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
@@ -2939,6 +2941,7 @@ impl Default for State {
             plugin_approval_completed: 0,
             confirm_plugin_approval_bypass: false,
             plugin_registry: None,
+            plugin_categories: Vec::new(),
             plugins_enabled: None,
             plugin_updates: Default::default(),
             plugin_update_preview_pending: false,
@@ -2959,6 +2962,7 @@ impl Default for State {
             quit_confirmation: None,
             files: Default::default(),
             file_discard: None,
+            explorer_discard: None,
             file_events: None,
             explorer_agent_tabs: BTreeMap::new(),
             explorer_panels: BTreeMap::new(),
@@ -3211,7 +3215,7 @@ impl State {
         self.explorer_open = false;
         self.explorers.clear();
         self.files.clear();
-        self.quit_guard.publish(&self.files);
+        self.publish_unsaved();
         self.explorer_agent_tabs.clear();
         self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
@@ -3508,8 +3512,8 @@ impl State {
         self.plugin_compact.set(false);
         self.close_plugin_pill();
         self.plugin_pills.reset();
-        self.reset_file_panels();
         self.plugin_runtime_snapshots.clear();
+        self.reset_file_panels();
         self.plugin_surfaces.clear();
         self.plugin_back_stack.clear();
         self.plugin_text_inputs.clear();
@@ -3842,6 +3846,7 @@ impl State {
         let mut snapshots = std::mem::take(&mut self.plugin_runtime_snapshots);
         snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
         self.plugin_runtime_snapshots = snapshots;
+        self.publish_unsaved();
         self.sync_settings_screen();
         for tabs in self.explorer_agent_tabs.values_mut() {
             tabs.retain(|(id, _)| allowed(id));
@@ -4003,6 +4008,7 @@ impl State {
         match update {
             Config(enabled) => self.plugins_enabled = enabled,
             Registry(entries) => self.plugin_registry = entries,
+            Categories(categories) => self.plugin_categories = categories,
             Descriptions(descriptions) => self.plugin_descriptions = descriptions,
             Clients(clients) => {
                 self.client_plugins = clients;
@@ -4260,6 +4266,7 @@ impl State {
             self.plugin_runtime_snapshots = snapshots;
             self.reconcile_plugin_pill();
             self.reconcile_file_panels();
+            self.publish_unsaved();
             crate::plugin_view::sync_plugin_text_inputs(
                 &self.plugin_runtime_snapshots,
                 &self.plugin_surfaces,
@@ -4487,9 +4494,9 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
-        self.quit_guard.publish(&self.files);
         self.explorer_agent_tabs.retain(|id, _| retained(id));
         self.explorer_panels.retain(|id, _| retained(id));
+        self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
                 .iter()
@@ -8616,6 +8623,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         state.plugin_runtime_details.clear();
         state.mounted_settings_screen = None;
         state.plugin_registry = None;
+        state.plugin_categories.clear();
         state.plugins_enabled = None;
         state.plugin_descriptions.clear();
         state.client_plugins.clear();
@@ -9268,7 +9276,6 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
             .remove(&(state.selected_workspace.clone(), path.clone()))
     {
         file.close(state.bridge_commands.as_ref());
-        state.quit_guard.publish(&state.files);
     }
     if state.active_tab == ActiveTab::Other(tab.clone()) {
         state.active_tab = match tabs[..index].last() {
@@ -9281,6 +9288,7 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         state.forget_pane_toolbar_density(&workspace, pane_id);
         state.pane_changed();
     }
+    state.publish_unsaved();
     state.sync_composer_owner();
     if matches!(tab, WorkspaceTab::PluginPanel { .. }) {
         state.notify_plugin_workspace();

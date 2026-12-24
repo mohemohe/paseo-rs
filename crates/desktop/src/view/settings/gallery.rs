@@ -640,15 +640,12 @@ fn filters(
 ) -> El {
     let lang = state.settings.lang();
     let shown = &state.plugin_browse;
-    // In the registry's order.
-    let categories: std::collections::BTreeSet<_> = entries
+    let known = &state.plugin_categories;
+    // A listing may name a category that the registry does not list.
+    let others: std::collections::BTreeSet<_> = entries
         .iter()
-        .flat_map(|entry| {
-            let ranks = entry.category_ranks.iter().copied();
-            ranks
-                .chain(std::iter::repeat(usize::MAX))
-                .zip(&entry.categories)
-        })
+        .flat_map(|entry| &entry.categories)
+        .filter(|category| !known.contains(category))
         .collect();
     let category = |label: &str, category: Option<String>| {
         let browse = PluginBrowse {
@@ -660,9 +657,10 @@ fn filters(
     };
     let categories = std::iter::once(category(tr(lang, "すべてのカテゴリ"), None))
         .chain(
-            categories
-                .into_iter()
-                .map(|(_, c)| category(c, Some(c.clone()))),
+            known
+                .iter()
+                .chain(others)
+                .map(|label| category(label, Some(label.clone()))),
         )
         .collect();
     let sorts = [
