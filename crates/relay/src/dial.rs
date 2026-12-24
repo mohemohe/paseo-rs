@@ -9,6 +9,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
+use crate::proxy::{self, Proxies};
+
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 pub type WebSocket = WebSocketStream<Box<dyn Io>>;
@@ -17,8 +19,55 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connects to a `ws://` or `wss://` URL. `tls` replaces the trust of the system. The request
 /// says nothing about the daemon but the route: whatever else there is to say is for the other
-/// end alone.
+/// end alone. A proxy of the environment (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) is used.
 pub async fn dial(
+    url: &str,
+    tls: Option<Arc<ClientConfig>>,
+    config: WebSocketConfig,
+) -> Result<WebSocket, String> {
+    dial_through(&proxy::ENVIRONMENT, url, tls, config).await
+}
+
+async fn open(host: &str, port: u16) -> Result<TcpStream, String> {
+    let address = format!("{host}:{port}");
+    let tcp = TcpStream::connect(&address)
+        .await
+        .map_err(|error| format!("{address}: {error}"))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+async fn encrypt(
+    host: &str,
+    stream: impl Io + 'static,
+    tls: Option<Arc<ClientConfig>>,
+) -> Result<Box<dyn Io>, String> {
+    let name = paseo_core::tls::server_name(host).map_err(|error| error.to_string())?;
+    let config = match tls {
+        Some(config) => config,
+        None => paseo_core::tls::client_config().map_err(|error| error.to_string())?,
+    };
+    let stream = tokio_rustls::TlsConnector::from(config)
+        .connect(name, stream)
+        .await
+        .map_err(|error| format!("TLS handshake with {host} failed: {error}"))?;
+    Ok(Box::new(stream))
+}
+
+async fn open_through(proxy: &url::Url, address: &str) -> Result<Box<dyn Io>, String> {
+    let host = proxy.host_str().unwrap_or_default();
+    let port = proxy.port_or_known_default().unwrap_or(80);
+    let tcp = open(host, port).await?;
+    let mut stream: Box<dyn Io> = match proxy.scheme() {
+        "https" => encrypt(host, tcp, None).await?,
+        _ => Box::new(tcp),
+    };
+    proxy::connect(&mut stream, proxy, address).await?;
+    Ok(stream)
+}
+
+async fn dial_through(
+    proxies: &Proxies,
     url: &str,
     tls: Option<Arc<ClientConfig>>,
     config: WebSocketConfig,
@@ -32,24 +81,18 @@ pub async fn dial(
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let connect = async {
         let address = format!("{host}:{port}");
-        let tcp = TcpStream::connect(&address)
-            .await
-            .map_err(|error| format!("cannot connect to relay at {address}: {error}"))?;
-        let _ = tcp.set_nodelay(true);
-        let stream: Box<dyn Io> = if secure {
-            let name = paseo_core::tls::server_name(&host).map_err(|error| error.to_string())?;
-            let config = match tls {
-                Some(config) => config,
-                None => paseo_core::tls::client_config().map_err(|error| error.to_string())?,
-            };
-            let stream = tokio_rustls::TlsConnector::from(config)
-                .connect(name, tcp)
+        let mut stream: Box<dyn Io> = match proxies.proxy_for(secure, &host, port) {
+            Some(proxy) => open_through(proxy, &address)
                 .await
-                .map_err(|error| format!("TLS handshake with {address} failed: {error}"))?;
-            Box::new(stream)
-        } else {
-            Box::new(tcp)
+                .map_err(|error| format!("cannot reach relay at {address} by proxy: {error}"))?,
+            None => {
+                let tcp = open(&host, port).await;
+                Box::new(tcp.map_err(|error| format!("cannot connect to relay at {error}"))?)
+            }
         };
+        if secure {
+            stream = encrypt(&host, stream, tls).await?;
+        }
         client_async_with_config(request, stream, Some(config))
             .await
             .map(|(socket, _)| socket)
@@ -58,4 +101,50 @@ pub async fn dial(
     tokio::time::timeout(TIMEOUT, connect)
         .await
         .unwrap_or_else(|_| Err(format!("connecting to relay at {host}:{port} timed out")))
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_proxy_connects_to_the_relay_and_alone_learns_its_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!(
+            "http://me%40work:p+w&x=1@{}",
+            listener.local_addr().unwrap()
+        );
+        let (proxies, _) = Proxies::read(|name| (name == "HTTP_PROXY").then(|| proxy.clone()));
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let answer = b"HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.close(None).await.unwrap();
+            let (mut refused, _) = listener.accept().await.unwrap();
+            let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n";
+            refused.write_all(answer).await.unwrap();
+            while refused.read_u8().await.is_ok() {}
+            String::from_utf8(request).unwrap()
+        });
+        let url = "ws://relay.example/ws?v=2";
+        let dial = || dial_through(&proxies, url, None, Default::default());
+        let mut socket = dial().await.unwrap();
+        assert!(socket.next().await.unwrap().unwrap().is_close());
+        let refused = dial().await.err().unwrap();
+        assert!(refused.contains("407"), "{refused}");
+        assert_eq!(
+            served.await.unwrap(),
+            "CONNECT relay.example:80 HTTP/1.1\r\nHost: relay.example:80\r\n\
+             Proxy-Authorization: Basic bWVAd29yazpwK3cmeD0x\r\n\r\n"
+        );
+    }
 }

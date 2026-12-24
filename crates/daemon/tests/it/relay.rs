@@ -198,8 +198,23 @@ async fn the_relay_is_switched_on_and_off_while_the_daemon_runs() {
     send(&mut socket, hello("phone")).await;
     receive(&mut socket).await;
 
-    call(&daemon, switch(false)).await;
+    // Also a client of the relay itself gets its answer before it goes.
+    let mut off = switch(false);
+    off["requestId"] = json!("off");
+    send(&mut socket, json!({"type": "session", "message": off})).await;
+    let answer = loop {
+        let answer = receive(&mut socket).await;
+        if answer["message"]["payload"]["requestId"] == "off" {
+            break answer;
+        }
+    };
+    assert_eq!(answer["message"]["type"], "set_daemon_config_response");
+    assert_eq!(receive_close(&mut socket).await.1, "Relay stopped");
     until(|| !relay.is_daemon_waiting()).await;
+    let report = call(&daemon, json!({"type": "diagnostics.request"})).await;
+    let report = report["diagnostic"].as_str().unwrap();
+    assert!(report.contains("Relay enabled: false\n  Relay endpoint configured: true"));
+    assert!(!report.contains(&relay.addr.to_string()), "{report}");
     // It stays off when the setting goes away, and can still be switched on.
     let config = json!({"version": 1, "daemon": {}});
     std::fs::write(_home.path().join("config.json"), config.to_string()).unwrap();

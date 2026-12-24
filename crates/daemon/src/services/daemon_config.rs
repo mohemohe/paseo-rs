@@ -48,6 +48,8 @@ pub(crate) struct DaemonConfigStore {
 
 struct Relay {
     enabled: tokio::sync::watch::Sender<bool>,
+    /// What the config asks for, which takes effect with [`Self::apply`].
+    wanted: bool,
     overrides: paseo_relay::Overrides,
     /// What a config without the setting means.
     fallback: bool,
@@ -182,6 +184,7 @@ impl DaemonConfigStore {
             apply_agent_hooks(agent_hooks.as_ref(), true);
         }
         let relay_state = Relay {
+            wanted: *relay_enabled.borrow(),
             enabled,
             overrides: overrides.unwrap_or_default(),
             fallback: paseo_relay::saved_enabled(&initial.persisted).is_none(),
@@ -519,6 +522,7 @@ impl DaemonConfigStore {
                 if let Some(plugin) = plugin.filter(|_| toggle) {
                     if let Err(error) = plugin.reconcile_plugins(&state.view).await {
                         ctx.send_handler_error(id, kind, &error).await;
+                        state.relay.apply();
                         return;
                     }
                     state.plugins_enabled = !state.plugins_enabled;
@@ -530,7 +534,10 @@ impl DaemonConfigStore {
                 if disconnect {
                     // As in tailscale.set, drain the reply before ending the reader.
                     ctx.outbound().send_close(1001, "Listener stopped").await;
+                } else if ctx.peer == super::clients::Peer::Relay && !state.relay.wanted {
+                    ctx.outbound().send_close(1001, "Relay stopped").await;
                 }
+                state.relay.apply();
                 drop(removed);
                 if changed || toggle {
                     self.broadcast(&state.view).await;
@@ -644,6 +651,12 @@ impl Relay {
         self.overrides.enabled(config, self.fallback)
     }
 
+    fn apply(&self) {
+        let wanted = self.wanted;
+        self.enabled
+            .send_if_modified(|current| std::mem::replace(current, wanted) != wanted);
+    }
+
     /// Clients see what is in effect, which is not always what is saved.
     fn show(&self, view: &mut Value, config: &PersistedConfig) {
         view["relay"]["enabled"] = json!(self.is_enabled(config));
@@ -661,7 +674,7 @@ impl Snapshots {
         }
     }
 
-    fn update_policy(&self, config: &PersistedConfig) {
+    fn update_policy(&mut self, config: &PersistedConfig) {
         let merge = config
             .daemon
             .as_ref()
@@ -676,10 +689,7 @@ impl Snapshots {
             .unwrap_or(true);
         self.idle_runtime_cleanup
             .send_if_modified(|current| std::mem::replace(current, enabled) != enabled);
-        let relay = self.relay.is_enabled(config);
-        self.relay
-            .enabled
-            .send_if_modified(|current| std::mem::replace(current, relay) != relay);
+        self.relay.wanted = self.relay.is_enabled(config);
         self.policy.send_replace(RequestPolicy::resolve(
             config,
             self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),

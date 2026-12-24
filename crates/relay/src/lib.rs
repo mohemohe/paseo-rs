@@ -11,6 +11,7 @@ mod dial;
 mod keys;
 mod noise;
 mod offer;
+mod proxy;
 mod settings;
 mod socket;
 

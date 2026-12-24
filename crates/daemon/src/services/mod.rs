@@ -388,8 +388,14 @@ impl DaemonServices {
     pub(crate) async fn diagnostics(&self) -> String {
         // Only emit known fields. Avoid log contents, config values and arbitrary errors.
         let home = "[redacted]";
+        let relay = self.daemon_config.relay();
+        let relay = relay.as_ref();
+        let of_relay = |own: fn(&paseo_relay::Settings) -> bool| relay.is_some_and(own);
+        let tls = |own: fn(&paseo_relay::Settings) -> bool| {
+            relay.map_or("n/a".to_owned(), |relay| own(relay).to_string())
+        };
         format!(
-            "Paseo diagnostics\nDaemon process\n  Version: {}\n  PID: {}\n  Uptime: {}s\n  Platform: {}/{}\n  PASEO_HOME: {home}\n  Default daemon log: {home}/daemon.log\n  Listening: {}\n  Connected clients: {}\n{}",
+            "Paseo diagnostics\nDaemon process\n  Version: {}\n  PID: {}\n  Uptime: {}s\n  Platform: {}/{}\n  PASEO_HOME: {home}\n  Default daemon log: {home}/daemon.log\n  Listening: {}\n  Connected clients: {}\nRuntime config\n  Relay enabled: {}\n  Relay endpoint configured: {}\n  Relay public endpoint configured: {}\n  Relay TLS: {}\n  Relay public TLS: {}\n{}",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             self.started.elapsed().as_secs(),
@@ -397,6 +403,11 @@ impl DaemonServices {
             std::env::consts::ARCH,
             self.listen,
             self.clients.live_count(),
+            of_relay(|relay| relay.enabled),
+            of_relay(|relay| !relay.endpoint.is_empty()),
+            of_relay(|relay| !relay.public_endpoint.is_empty()),
+            tls(|relay| relay.use_tls),
+            tls(|relay| relay.public_use_tls),
             self.agent.diagnostic_summary().await
         )
     }
