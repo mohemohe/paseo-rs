@@ -33,6 +33,7 @@ mod diff_highlight;
 mod editors;
 mod explorer;
 mod external_links;
+mod file_dialog;
 mod file_links;
 mod file_panels;
 mod find;

@@ -109,7 +109,6 @@ impl Icons {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn upload(bytes: &[u8]) -> Result<ProjectIconSource, String> {
     if bytes.len() > 512 * 1024 {
         return Err("Project icons must be 512 KiB or smaller".into());
@@ -124,7 +123,6 @@ pub(crate) type Picker = Receiver<Result<Option<ProjectIconSource>, String>>;
 /// The bytes of the image the user picked, cut off just past the size a host accepts.
 pub(crate) type ImagePicker = Receiver<Result<Option<Vec<u8>>, String>>;
 
-#[cfg(target_os = "macos")]
 fn choose(title: &str) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     let selected = rfd::FileDialog::new()
@@ -142,7 +140,6 @@ fn choose(title: &str) -> Result<Option<Vec<u8>>, String> {
         .transpose()
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn pick() -> Picker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -153,7 +150,6 @@ pub(crate) fn pick() -> Picker {
     rx
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn pick_image(title: &'static str) -> ImagePicker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

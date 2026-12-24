@@ -1014,7 +1014,6 @@ fn profile_dialog(state: &State, form: &ProfileForm, t: &Theme, kit: &Kit, layer
     };
     let idle = !form.saving && !form.picking();
     let mut image = row().w_full().gap(8.).center_y().child(mark);
-    #[cfg(target_os = "macos")]
     image.push_child(button(
         "profile-choose-image".into(),
         tr(lang, "画像を選択"),

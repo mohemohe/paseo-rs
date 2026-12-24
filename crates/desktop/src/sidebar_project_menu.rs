@@ -189,21 +189,18 @@ pub(crate) fn button(
                     }),
             );
             if project.headers.icons {
-                #[cfg(target_os = "macos")]
-                {
-                    let key = id.clone();
-                    menu = menu.item(
-                        MenuItem::new(tr(lang, "アイコンを変更…"))
-                            .key(format!("project-menu-change-icon-{id}"))
-                            .disabled(busy)
-                            .on_select_tx(move |s: &mut State, tx| {
-                                close(s);
-                                s.row_actions.project.picker =
-                                    Some((key.clone(), project_icons::pick()));
-                                tx.wake_after(WAIT);
-                            }),
-                    );
-                }
+                let key = id.clone();
+                menu = menu.item(
+                    MenuItem::new(tr(lang, "アイコンを変更…"))
+                        .key(format!("project-menu-change-icon-{id}"))
+                        .disabled(busy)
+                        .on_select_tx(move |s: &mut State, tx| {
+                            close(s);
+                            s.row_actions.project.picker =
+                                Some((key.clone(), project_icons::pick()));
+                            tx.wake_after(WAIT);
+                        }),
+                );
                 if project.headers.revisions.get(&id).is_some_and(|v| v.1) {
                     let key = id.clone();
                     menu = menu.item(
@@ -874,10 +871,7 @@ mod tests {
                 .revisions
                 .insert("proj-awayuki".into(), (revision.map(String::from), custom));
             rt.click("project-proj-awayuki-menu-button");
-            assert_eq!(
-                rt.find("project-menu-change-icon-proj-awayuki").is_some(),
-                cfg!(target_os = "macos")
-            );
+            assert!(rt.find("project-menu-change-icon-proj-awayuki").is_some());
             assert_eq!(
                 rt.find("project-menu-reset-icon-proj-awayuki").is_some(),
                 custom

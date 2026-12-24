@@ -33,11 +33,13 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 unicode-width = { workspace = true }
+# Native file dialogs: the Open panel of macOS, the common dialogs of Windows and the desktop
+# portal (or zenity) on Linux. Rune's own `native-file-dialog` feature wraps the same crate, but
+# does not build at the pinned Rune rev.
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 url = { workspace = true }
 vt100 = { workspace = true }
 
-# The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's
-# own `native-file-dialog` feature wraps; that feature does not build at the pinned Rune rev).
 [target.'cfg(target_os = "macos")'.dependencies]
 wry = { workspace = true }
 objc2-foundation = { workspace = true }
@@ -46,7 +48,6 @@ block2 = { workspace = true }
 objc2-core-foundation = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-web-kit = { workspace = true }
-rfd = { version = "0.17", default-features = false }
 
 [lints]
 workspace = true

@@ -124,7 +124,7 @@ The desktop remembers the sidebar width (320 pt by default, draggable from 200 t
 
 The header’s editor button uses upstream’s target list: application bundles and commands on macOS, commands on `PATH`, in the usual install directories and in Flatpak exports elsewhere, plus the system file manager (Finder, Explorer or Files). With a file tab shown it opens that file at the line its link named. The macOS list also has Terminal. The Linux and Windows launchers have unit tests for detection and arguments but have not been run on those systems.
 
-The sidebar shows custom project icons and falls back to a colored initial. The project menu opens a new window or the local folder, renames the project, changes (macOS) or resets its icon and asks for confirmation before removal.
+The sidebar shows custom project icons and falls back to a colored initial. The project menu opens a new window or the local folder, renames the project, changes or resets its icon and asks for confirmation before removal.
 
 新しいウィンドウで開く opens an independent Rune window with the full sidebar. It selects the project's first workspace in sidebar order, falling back to its first pinned workspace. For an empty project, ⌘N targets that project. Each additional window connects to the same daemon, starts with a fresh layout and keeps changes to preferences and drafts in memory. Only the primary window writes `desktop-layout.json` and `desktop/storage.json`. Closing an additional window disconnects its bridge. Closing the primary quits the app.
 

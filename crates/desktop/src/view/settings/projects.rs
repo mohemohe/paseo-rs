@@ -651,22 +651,19 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
         let enabled = d.icon_picker.is_none()
             && d.icon_response.is_none()
             && (state.managed_host.is_some() || !state.row_actions.project.is_saving());
-        #[cfg(target_os = "macos")]
-        {
-            let label = tr(lang, "アイコンを変更…");
-            icons.push_child(action_button(
-                "project-change-icon",
-                label,
-                label,
-                enabled,
-                t.surface3,
-                t.foreground,
-                |s, tx| {
-                    s.remote_settings.project.icon_picker = Some(crate::project_icons::pick());
-                    tx.wake_after(ICON_WAIT);
-                },
-            ));
-        }
+        let label = tr(lang, "アイコンを変更…");
+        icons.push_child(action_button(
+            "project-change-icon",
+            label,
+            label,
+            enabled,
+            t.surface3,
+            t.foreground,
+            |s, tx| {
+                s.remote_settings.project.icon_picker = Some(crate::project_icons::pick());
+                tx.wake_after(ICON_WAIT);
+            },
+        ));
         if custom {
             let label = tr(lang, "アイコンをリセット");
             icons.push_child(action_button(
@@ -1053,7 +1050,6 @@ mod tests {
         });
         rt.frame(0.);
         assert!(rt.find("project-icon-preview").is_some());
-        #[cfg(target_os = "macos")]
         assert!(rt.find("project-change-icon").is_some());
         assert!(rt.find("project-reset-icon").is_none());
         rt.update(|s, _| {

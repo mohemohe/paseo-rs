@@ -87,26 +87,28 @@ fn listing(rx: &Receiver<BridgeCommand>, expected: &str) -> u64 {
 }
 
 #[test]
-fn download_uses_basename_and_respects_cancellation() {
+fn a_download_goes_where_the_user_chose() {
     let (mut state, rx) = fixture();
-    state.explorer_download_with("src/test.txt", |_| None);
-    assert!(rx.try_recv().is_err());
-    state.explorer_download_with("src/test.txt", |name| {
-        assert_eq!(name, "test.txt");
-        Some("copy.txt".into())
-    });
+    let workspace = state.explorer_workspace().unwrap();
+    // Another workspace may be selected by the time the dialog closes.
+    state.selected_workspace = "elsewhere".into();
+    state.explorer_download_to(workspace.clone(), "src/test.txt", "copy.txt".into());
+    assert!(!state.explorers[&workspace.0].mutations.is_empty());
     let BridgeCommand::ExplorerDownload {
-        path, destination, ..
+        workspace: id,
+        path,
+        destination,
+        ..
     } = rx.try_recv().unwrap()
     else {
         panic!("expected download")
     };
-    assert_eq!(path, "src/test.txt");
+    assert_eq!((id, path.as_str()), (workspace.0.clone(), "src/test.txt"));
     assert_eq!(destination, std::path::Path::new("copy.txt"));
 
     // Outside the workspace the daemon reads from the filesystem root, or from home.
     for (outside, root) in [("/tmp/report.csv", "/"), ("~/report.csv", "~")] {
-        state.explorer_download_with(outside, |_| Some("copy.csv".into()));
+        state.explorer_download_to(workspace.clone(), outside, "copy.csv".into());
         let BridgeCommand::ExplorerDownload { cwd, path, .. } = rx.try_recv().unwrap() else {
             panic!("expected download")
         };

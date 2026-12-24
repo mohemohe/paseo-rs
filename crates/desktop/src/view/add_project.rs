@@ -108,7 +108,6 @@ fn set_path(form: &mut Form, path: &str) {
     form.directories.clear();
 }
 
-#[cfg(target_os = "macos")]
 fn choose(state: &mut State, tx: &mut Tx) {
     let lang = state.settings.lang();
     let Some(form) = &mut state.add_project_dialog else {
@@ -371,7 +370,6 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .min_w(0.)
         .autofocus();
     let location = row().w_full().center_y().gap(8.).child(path);
-    #[cfg(target_os = "macos")]
     let location = location.child(action_button(
         "add-project-choose",
         tr(lang, "フォルダを選択…"),

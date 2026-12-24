@@ -1213,45 +1213,42 @@ impl State {
     }
 
     pub(crate) fn explorer_download(&mut self, path: &str) {
-        if !self.live_mode || rune::is_headless() {
+        if !self.live_mode {
             return;
         }
-        #[cfg(target_os = "macos")]
-        self.explorer_download_with(path, |name| {
-            rfd::FileDialog::new().set_file_name(name).save_file()
-        });
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path;
-            let error = tr(self.settings.lang(), "保存ダイアログが利用できません");
-            self.explorer_model_mut().error = Some(error.into());
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn explorer_download_with(
-        &mut self,
-        path: &str,
-        choose: impl FnOnce(&str) -> Option<std::path::PathBuf>,
-    ) {
-        let Some(destination) = choose(path.rsplit('/').next().unwrap_or(path)) else {
+        let Some(workspace) = self.explorer_workspace() else {
             return;
         };
+        let path = path.to_owned();
+        let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+        crate::file_dialog::open(
+            self,
+            move || rfd::FileDialog::new().set_file_name(name).save_file(),
+            move |state, destination| state.explorer_download_to(workspace, &path, destination),
+        );
+    }
+
+    fn explorer_download_to(
+        &mut self,
+        workspace: (String, String),
+        path: &str,
+        destination: std::path::PathBuf,
+    ) {
         // A path outside the workspace is read from its filesystem root or from home.
         let root = if path.starts_with('~') {
             Some("~".to_owned())
         } else {
             crate::sidebar_actions::filesystem_root(path)
         };
-        self.mutate_explorer(
-            |workspace, cwd, generation| BridgeCommand::ExplorerDownload {
+        self.mutate_explorer_of(workspace, |workspace, cwd, generation| {
+            BridgeCommand::ExplorerDownload {
                 workspace,
                 cwd: root.unwrap_or(cwd),
                 generation,
                 path: path.into(),
                 destination,
-            },
-        );
+            }
+        });
     }
 
     pub(crate) fn explorer_duplicate(&mut self, path: &str) {
@@ -1433,22 +1430,34 @@ impl State {
         })
     }
 
+    /// The ID and the directory of the selected workspace.
+    fn explorer_workspace(&self) -> Option<(String, String)> {
+        let workspace = self.selected_workspace()?;
+        Some((workspace.id.clone(), workspace.path.clone()))
+    }
+
     fn mutate_explorer(&mut self, make: impl FnOnce(String, String, u64) -> BridgeCommand) {
-        if !self.live_mode {
-            return;
+        if self.live_mode
+            && let Some(workspace) = self.explorer_workspace()
+        {
+            self.mutate_explorer_of(workspace, make);
         }
-        let Some(ws) = self.selected_workspace() else {
-            return;
-        };
+    }
+
+    fn mutate_explorer_of(
+        &mut self,
+        (workspace, cwd): (String, String),
+        make: impl FnOnce(String, String, u64) -> BridgeCommand,
+    ) {
         let generation = self.explorer_generation + 1;
-        let command = make(ws.id.clone(), ws.path.clone(), generation);
+        let command = make(workspace.clone(), cwd, generation);
         self.explorer_generation = generation;
         let sent = self
             .bridge_commands
             .as_ref()
             .is_some_and(|tx| tx.send(command).is_ok());
         let lang = self.settings.lang();
-        let m = self.explorer_model_mut();
+        let m = self.explorers.entry(workspace).or_default();
         if sent {
             m.error = None;
             m.mutations.insert(generation);

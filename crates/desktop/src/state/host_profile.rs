@@ -127,7 +127,6 @@ impl State {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn pick_profile_image(&mut self) {
         let title = tr(self.settings.lang(), "画像を選択");
         if let Some(form) = self.profile()

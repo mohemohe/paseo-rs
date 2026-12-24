@@ -1738,6 +1738,10 @@ impl ComposerStore {
         self.waker = Some(waker);
     }
 
+    pub(crate) fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
+    }
+
     fn next_attachment_id(&mut self) -> u64 {
         let id = self.next_attachment_id;
         self.next_attachment_id += 1;
@@ -4579,7 +4583,6 @@ pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn native_picker(lang: Lang, images_only: bool) -> Option<Vec<PathBuf>> {
     let mut dialog = rfd::FileDialog::new().set_title(if images_only {
         tr(lang, "画像を追加")
@@ -4592,8 +4595,7 @@ fn native_picker(lang: Lang, images_only: bool) -> Option<Vec<PathBuf>> {
     dialog.pick_files()
 }
 
-/// The macOS Open panel through rfd, off the UI thread: rfd runs the panel on the main thread
-/// and blocks only this picker thread until it closes.
+/// The system's dialog through rfd, off the UI thread: only this picker thread waits for it.
 fn spawn_picker(
     lang: Lang,
     key: ComposerDraftKey,
@@ -4602,16 +4604,8 @@ fn spawn_picker(
     waker: Option<Waker>,
     picker: Option<FilePicker>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
     let picker =
         picker.unwrap_or_else(|| Arc::new(move |images_only| native_picker(lang, images_only)));
-    #[cfg(not(target_os = "macos"))]
-    let picker = picker.ok_or_else(|| {
-        tr(
-            lang,
-            "ネイティブのファイル選択ダイアログはmacOSでのみ利用できます",
-        )
-    })?;
     std::thread::Builder::new()
         .name("paseo-file-picker".to_owned())
         .spawn(move || {

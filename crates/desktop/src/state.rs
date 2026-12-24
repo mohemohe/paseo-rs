@@ -2685,6 +2685,7 @@ pub struct State {
     pub(crate) bridge_done: Option<Receiver<()>>,
     /// The composer's attachments, draft configs, optimistic control changes and catalogue.
     pub compose: ComposerStore,
+    pub(crate) dialogs: crate::file_dialog::Dialogs,
     next_timeline_seq: u32,
 }
 
@@ -3175,6 +3176,7 @@ impl Default for State {
             bridge_events: None,
             bridge_done: None,
             compose: ComposerStore::mock(),
+            dialogs: Default::default(),
             next_timeline_seq: 6,
         };
         state.reconcile_workspace_tabs();
@@ -3959,27 +3961,12 @@ impl State {
         if !self.live_mode || self.plugin_busy || rune::is_headless() {
             return;
         }
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            let lang = self.settings.lang();
-            self.install_plugin_from_folder_with(|| {
-                rfd::FileDialog::new()
-                    .set_title(tr(lang, "フォルダからインストール"))
-                    .pick_folder()
-            });
-        }
-        #[cfg(test)]
-        self.install_plugin_from_folder_with(|| None);
-        #[cfg(all(not(target_os = "macos"), not(test)))]
-        {
-            self.plugin_error = Some(
-                tr(
-                    self.settings.lang(),
-                    "このプラットフォームではフォルダを選択できません。",
-                )
-                .into(),
-            );
-        }
+        let title = tr(self.settings.lang(), "フォルダからインストール");
+        crate::file_dialog::open(
+            self,
+            move || rfd::FileDialog::new().set_title(title).pick_folder(),
+            |state, folder| state.install_plugin_from_folder_with(|| Some(folder)),
+        );
     }
 
     /// Inject the chooser so headless tests can exercise the same path validation and install.
