@@ -107,6 +107,8 @@ pub enum PluginHostCommand {
         settings_directory: Option<PathBuf>,
     },
     /// Who causes the next command, as `{account, origin}`. Without it, that is the daemon.
+    /// With a `scope`, the handler gets a `paseo` of its own, whose events are
+    /// [`PluginHostEvent::Scoped`] by that number.
     Caller {
         caller: Value,
     },
@@ -446,6 +448,11 @@ pub enum PluginHostEvent {
     },
     PaseoRelease {
         subscription_id: u64,
+    },
+    /// What the plugin wants for the caller of a call.
+    Scoped {
+        call: u64,
+        event: Box<PluginHostEvent>,
     },
     SubscriptionEvent {
         subscription_id: u64,

@@ -92,6 +92,7 @@ struct PendingRpc {
     lifecycle: Option<u64>,
     method: String,
     promise: JsPromise,
+    paseo: Option<JsObject>,
     respond: InvocationReply,
 }
 
@@ -776,16 +777,22 @@ fn worker_main(
                 method,
                 input,
                 respond,
-            } => match worker.start_rpc(&method, input, lifecycle) {
-                Ok(HandlerReturn::Promise(promise)) => pending.push(PendingRpc {
-                    lifecycle,
-                    method,
-                    promise,
-                    respond,
-                }),
-                Ok(HandlerReturn::Value(value)) => worker.finish_rpc(&method, Ok(value), respond),
-                Err(error) => worker.finish_rpc(&method, Err(error), respond),
-            },
+            } => {
+                let mut paseo = None;
+                match worker.start_rpc(&method, input, lifecycle, &mut paseo) {
+                    Ok(HandlerReturn::Promise(promise)) => pending.push(PendingRpc {
+                        lifecycle,
+                        method,
+                        promise,
+                        paseo,
+                        respond,
+                    }),
+                    Ok(HandlerReturn::Value(value)) => {
+                        worker.finish_rpc(&method, Ok(value), paseo, respond);
+                    }
+                    Err(error) => worker.finish_rpc(&method, Err(error), paseo, respond),
+                }
+            }
             ControlMessage::Subscribe {
                 subscription_id,
                 method,
@@ -1173,7 +1180,7 @@ impl PluginWorker {
                     )),
                 };
                 let rpc = pending.swap_remove(i);
-                self.finish_rpc(&rpc.method, result, rpc.respond);
+                self.finish_rpc(&rpc.method, result, rpc.paseo, rpc.respond);
             }
             if pending.len() == before || pending.is_empty() {
                 break;
@@ -1185,12 +1192,14 @@ impl PluginWorker {
         &mut self,
         method: &str,
         value: Result<JsValue, PluginError>,
+        paseo: Option<JsObject>,
         respond: InvocationReply,
     ) {
         let result = value.and_then(|value| self.serialize_rpc(method, value));
         if result.is_err() {
             self.executor.clear();
         }
+        self.dispose_api(paseo);
         if let Err(error) = &result
             && matches!(
                 error,
@@ -1210,6 +1219,23 @@ impl PluginWorker {
             );
         }
         respond(result);
+    }
+
+    /// Ends what a call opened and did not close.
+    fn dispose_api(&mut self, paseo: Option<JsObject>) {
+        let Some(paseo) = paseo else { return };
+        let disposed = paseo
+            .get(js_string!("dispose"), &mut self.context)
+            .ok()
+            .and_then(|dispose| dispose.as_callable())
+            .map(|dispose| dispose.call(&paseo.into(), &[], &mut self.context));
+        if let Some(Err(error)) = disposed {
+            self.log_runtime(format!(
+                "Paseo API cleanup failed: {}",
+                describe_js_error(&error)
+            ));
+        }
+        let _ = pump_jobs(&mut self.context, &self.executor, "paseo API cleanup");
     }
 
     fn prepare_handler(
@@ -1260,6 +1286,7 @@ impl PluginWorker {
         method: &str,
         input: Option<Value>,
         lifecycle: Option<u64>,
+        paseo: &mut Option<JsObject>,
     ) -> Result<HandlerReturn, PluginError> {
         let caller = self.caller.take();
         let (handler, input_js) = if lifecycle.is_some() {
@@ -1270,7 +1297,8 @@ impl PluginWorker {
             let (handler, input, _) = self.prepare_handler(method, input, false)?;
             (handler, input)
         };
-        let handler_context = create_handler_context(&mut self.context, caller)?;
+        let (handler_context, scoped) = create_handler_context(&mut self.context, caller)?;
+        *paseo = scoped;
         let args = [
             input_js,
             handler_context.into(),

@@ -68,6 +68,7 @@ pub(crate) struct PluginHostState {
     /// The plugin's single `PaseoApi` instance, shared by every RPC and
     /// subscription handler invocation on this Boa context.
     pub paseo_api: Option<JsObject>,
+    paseo_factory: Option<JsFunction>,
     pub log_sink: PluginLogSink,
 }
 
@@ -96,6 +97,7 @@ impl PluginHostState {
             paseo_subscriptions: BTreeMap::new(),
             next_paseo_subscription: 0,
             paseo_api: None,
+            paseo_factory: None,
             cleanup_invoked: false,
             log_sink,
         }
@@ -2081,20 +2083,30 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
     server.build()
 }
 
-fn create_paseo_api(context: &mut Context) -> JsObject {
+/// `scope` is the call that the API is for.
+fn create_paseo_api(context: &mut Context, scope: Option<u64>) -> JsObject {
     let agents_ref = NativeFunction::from_copy_closure(agent_ref).to_js_function(context.realm());
-    let request = NativeFunction::from_copy_closure(paseo_request).to_js_function(context.realm());
-    let subscribe =
-        NativeFunction::from_copy_closure(paseo_subscribe).to_js_function(context.realm());
-    let release = NativeFunction::from_copy_closure(paseo_release).to_js_function(context.realm());
-    let factory = context
-        .eval(boa_engine::Source::from_bytes(include_str!(
-            "runtime/paseo.js"
-        )))
-        .expect("paseo API factory evaluates");
+    let request = NativeFunction::from_copy_closure_with_captures(paseo_request, scope)
+        .to_js_function(context.realm());
+    let subscribe = NativeFunction::from_copy_closure_with_captures(paseo_subscribe, scope)
+        .to_js_function(context.realm());
+    let release = NativeFunction::from_copy_closure_with_captures(paseo_release, scope)
+        .to_js_function(context.realm());
+    let state = HostStateHandle::get(context).expect("plugin host state is installed");
+    let known = state.0.borrow().paseo_factory.clone();
+    let factory = known.unwrap_or_else(|| {
+        let factory = context
+            .eval(boa_engine::Source::from_bytes(include_str!(
+                "runtime/paseo.js"
+            )))
+            .expect("paseo API factory evaluates")
+            .as_object()
+            .and_then(JsFunction::from_object)
+            .expect("paseo API factory is callable");
+        state.0.borrow_mut().paseo_factory = Some(factory.clone());
+        factory
+    });
     let paseo = factory
-        .as_callable()
-        .expect("paseo API factory is callable")
         .call(
             &JsValue::undefined(),
             &[
@@ -2102,6 +2114,7 @@ fn create_paseo_api(context: &mut Context) -> JsObject {
                 request.into(),
                 subscribe.into(),
                 release.into(),
+                scope.is_some().into(),
             ],
             context,
         )
@@ -2111,11 +2124,12 @@ fn create_paseo_api(context: &mut Context) -> JsObject {
         .expect("paseo API factory returns an object")
 }
 
-/// `caller` is `{account, origin}`. Without it, the daemon itself calls.
+/// `caller` is `{account, origin, scope}`. Without it, the daemon itself calls. The second object
+/// is the API of this call alone, to dispose of after the call.
 pub(crate) fn create_handler_context(
     context: &mut Context,
     caller: Option<serde_json::Value>,
-) -> Result<JsObject, crate::PluginError> {
+) -> Result<(JsObject, Option<JsObject>), crate::PluginError> {
     let mut caller = caller.unwrap_or_else(|| {
         serde_json::json!({
             "account": {"id": "system", "service": true, "label": "System",
@@ -2123,29 +2137,49 @@ pub(crate) fn create_handler_context(
             "origin": {},
         })
     });
+    let scope = caller["scope"].as_u64();
     let mut part = |name: &str| {
         JsValue::from_json(&caller[name].take(), context)
             .map_err(|error| crate::PluginError::transport(error.to_string()))
     };
     let (account, origin) = (part("account")?, part("origin")?);
     let state = HostStateHandle::get(context).expect("plugin host state is installed");
-    let cached = state.0.borrow().paseo_api.clone();
+    let scoped = scope.map(|scope| create_paseo_api(context, Some(scope)));
+    let cached = scoped
+        .clone()
+        .or_else(|| state.0.borrow().paseo_api.clone());
     let paseo = match cached {
         Some(paseo) => paseo,
         None => {
-            let paseo = create_paseo_api(context);
+            let paseo = create_paseo_api(context, None);
             state.0.borrow_mut().paseo_api = Some(paseo.clone());
             paseo
         }
     };
-    Ok(ObjectInitializer::new(context)
+    let object = ObjectInitializer::new(context)
         .property(js_string!("paseo"), paseo, Attribute::all())
         .property(js_string!("account"), account, Attribute::all())
         .property(js_string!("origin"), origin, Attribute::all())
-        .build())
+        .build();
+    Ok((object, scoped))
 }
 
-fn paseo_subscribe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn in_scope(scope: Option<u64>, event: crate::PluginHostEvent) -> crate::PluginHostEvent {
+    match scope {
+        Some(call) => crate::PluginHostEvent::Scoped {
+            call,
+            event: Box::new(event),
+        },
+        None => event,
+    }
+}
+
+fn paseo_subscribe(
+    _this: &JsValue,
+    args: &[JsValue],
+    scope: &Option<u64>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let method = args
         .first()
         .and_then(JsValue::as_string)
@@ -2191,11 +2225,14 @@ fn paseo_subscribe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
             .insert(subscription_id, PaseoSubscriptionCallbacks { emit, closed });
         (sink, subscription_id)
     };
-    let event = crate::PluginHostEvent::PaseoSubscribe {
-        request_id: subscription_id,
-        method,
-        payload,
-    };
+    let event = in_scope(
+        *scope,
+        crate::PluginHostEvent::PaseoSubscribe {
+            request_id: subscription_id,
+            method,
+            payload,
+        },
+    );
     if let Some(sink) = sink {
         sink(&event);
     } else {
@@ -2212,7 +2249,12 @@ fn paseo_subscribe(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     Ok(result.into())
 }
 
-fn paseo_release(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn paseo_release(
+    _this: &JsValue,
+    args: &[JsValue],
+    scope: &Option<u64>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let Some(subscription_id) = args
         .first()
         .and_then(JsValue::as_number)
@@ -2238,12 +2280,18 @@ fn paseo_release(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             .or_else(|| state.daemon_sink.clone())
     };
     if let Some(sink) = sink {
-        sink(&crate::PluginHostEvent::PaseoRelease { subscription_id });
+        let event = crate::PluginHostEvent::PaseoRelease { subscription_id };
+        sink(&in_scope(*scope, event));
     }
     Ok(JsValue::undefined())
 }
 
-fn paseo_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+fn paseo_request(
+    _this: &JsValue,
+    args: &[JsValue],
+    scope: &Option<u64>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let result = (|| -> JsResult<JsValue> {
         let Some(method) = args.first().and_then(JsValue::as_string) else {
             return Err(type_error("Expected a Paseo API method name"));
@@ -2258,10 +2306,13 @@ fn paseo_request(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 context,
             )?,
         };
-        timeline_request(context, |request_id| crate::PluginHostEvent::PaseoCall {
-            request_id,
-            method,
-            payload,
+        timeline_request(context, |request_id| {
+            let event = crate::PluginHostEvent::PaseoCall {
+                request_id,
+                method,
+                payload,
+            };
+            in_scope(*scope, event)
         })
     })();
     promise_or_rejection(result, context)

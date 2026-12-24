@@ -156,7 +156,10 @@ async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement(
     controller.start(ID, &fixture).await.unwrap();
     let pid = process(&controller).pid().unwrap();
     let (sink, events) = Events::channel(1024);
-    let old = controller.subscribe(ID, "watch", None, sink).await.unwrap();
+    let old = controller
+        .subscribe(ID, "watch", None, None, sink)
+        .await
+        .unwrap();
     assert!(!events.is_closed());
     assert!(signal(pid, "-KILL"));
     wait_until(|| process(&controller).finished()).await;
@@ -164,7 +167,10 @@ async fn crash_closes_subscriptions_and_late_release_cannot_abort_a_replacement(
     assert!(events.is_closed(), "crash must end the old event stream");
 
     let (sink, events) = Events::channel(1024);
-    let new = controller.subscribe(ID, "watch", None, sink).await.unwrap();
+    let new = controller
+        .subscribe(ID, "watch", None, None, sink)
+        .await
+        .unwrap();
     drop(old);
     let stats = || controller.invoke(ID, "stats", Some(json!({})));
     assert_eq!(
@@ -342,7 +348,7 @@ async fn queue_overflow_releases_worker_before_session_drains_events() {
     // "mixed" consumes seven JSON bytes, then the three binary bytes overflow.
     let (sink, mut events) = Events::channel(9);
     let _release = controller
-        .subscribe(ID, "watch", Some(json!("mixed")), sink)
+        .subscribe(ID, "watch", Some(json!("mixed")), None, sink)
         .await
         .unwrap();
     // The host acknowledges setup before sending its early pushes.

@@ -1060,7 +1060,7 @@ function daemonRequest(buildEvent) {
   });
 }
 
-function agentsRef(agent) {
+function agentsRef(agent, request = paseoRequest) {
   const id = typeof agent === "string" ? agent : agent?.id;
   if (typeof id !== "string") throw new Error("Expected an agent id");
   const handle = {
@@ -1106,14 +1106,14 @@ function agentsRef(agent) {
       }));
     },
     refresh: async (requestId) => {
-      const result = await paseoRequest(
+      const result = await request(
         "agents.refresh",
         requestId === undefined ? { agentId: id } : { agentId: id, requestId },
       );
       return result ?? null;
     },
     reload: async (options) => {
-      await paseoRequest(
+      await request(
         "agents.reload",
         options?.requestId === undefined
           ? { agentId: id }
@@ -1126,36 +1126,52 @@ function agentsRef(agent) {
   return handle;
 }
 
-function paseoRequest(method, payload) {
-  return daemonRequest((requestId) => ({
-    type: "paseoCall",
-    request_id: requestId,
-    method,
-    payload: payload ?? {},
-  }));
+// The daemon does what an event wants for the caller of the call `scope`.
+function inScope(scope, event) {
+  return scope === undefined ? event : { type: "scoped", call: scope, event };
 }
 
-function subscribePaseo(method, payload, emit, closed) {
+function paseoRequest(method, payload, scope) {
+  return daemonRequest((requestId) =>
+    inScope(scope, {
+      type: "paseoCall",
+      request_id: requestId,
+      method,
+      payload: payload ?? {},
+    }),
+  );
+}
+
+function subscribePaseo(scope, method, payload, emit, closed) {
   const subscriptionId = nextPaseoSubscription++;
   const promise = new Promise((resolve, reject) => {
     pendingPaseoSubscriptions.set(subscriptionId, { resolve, reject, emit, closed });
   });
-  writeEvent({
-    type: "paseoSubscribe",
-    request_id: subscriptionId,
-    method,
-    payload: payload ?? {},
-  });
+  writeEvent(
+    inScope(scope, {
+      type: "paseoSubscribe",
+      request_id: subscriptionId,
+      method,
+      payload: payload ?? {},
+    }),
+  );
   return { id: subscriptionId, promise };
 }
 
-function releasePaseo(subscriptionId) {
+function releasePaseo(scope, subscriptionId) {
   pendingPaseoSubscriptions.delete(subscriptionId);
-  writeEvent({ type: "paseoRelease", subscription_id: subscriptionId });
+  writeEvent(inScope(scope, { type: "paseoRelease", subscription_id: subscriptionId }));
 }
 
-function createPaseo() {
-  return __paseoFactory(agentsRef, paseoRequest, subscribePaseo, releasePaseo);
+// With a scope, the API of that call alone.
+function createPaseo(scope) {
+  return __paseoFactory(
+    agentsRef,
+    (method, payload) => paseoRequest(method, payload, scope),
+    (...args) => subscribePaseo(scope, ...args),
+    (subscriptionId) => releasePaseo(scope, subscriptionId),
+    scope !== undefined,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1377,13 +1393,18 @@ let nextCaller;
 
 // Read before the first await: the next command has a caller of its own.
 function takeCaller() {
-  const { account = SYSTEM_ACCOUNT, origin = NO_ORIGIN } = nextCaller ?? {};
+  const { account = SYSTEM_ACCOUNT, origin = NO_ORIGIN, scope } = nextCaller ?? {};
   nextCaller = undefined;
-  return { account, origin };
+  return { paseo: scope === undefined ? paseoApi : createPaseo(scope), account, origin };
+}
+
+// Ends what a call opened and did not close.
+async function disposeCall({ paseo }) {
+  if (paseo !== paseoApi) await paseo.dispose();
 }
 
 function lifecycleContext(signal) {
-  return { paseo: paseoApi, signal, ...takeCaller() };
+  return { signal, ...takeCaller() };
 }
 
 // Upstream `checkArchive`. Checks only add warnings, so they run together. One failure
@@ -2535,7 +2556,12 @@ async function handleInvoke(command) {
   }
   try {
     const input = await registered.contract.input.parseAsync(command.input);
-    const output = await registered.handler(input, { paseo: paseoApi, ...caller });
+    let output;
+    try {
+      output = await registered.handler(input, caller);
+    } finally {
+      await disposeCall(caller);
+    }
     sendResult(command.request_id, output);
   } catch (error) {
     if (error instanceof ZodError) {
@@ -2570,11 +2596,12 @@ async function handleSubscribe(command) {
     return;
   }
   const controller = new AbortController();
-  const active = { controller, cleanup: null, closed: false, requestId: command.request_id };
+  const active = { controller, caller, cleanup: null, closed: false, requestId: command.request_id };
   const finish = (error) => {
     if (active.closed) return;
     active.closed = true;
     activeSubscriptions.delete(command.request_id);
+    void disposeCall(caller);
     writeEvent({
       type: "subscriptionClosed",
       subscription_id: command.request_id,
@@ -2599,7 +2626,6 @@ async function handleSubscribe(command) {
     }
   };
   const context = {
-    paseo: paseoApi,
     ...caller,
     signal: controller.signal,
     push: async (event) => {
@@ -2629,6 +2655,7 @@ async function handleSubscribe(command) {
     writeEvent({ type: "result", request_id: command.request_id, output: null });
   } catch (error) {
     controller.abort(error);
+    void disposeCall(caller);
     sendRpcError(command.request_id, hostError("rpcHandler", { method: command.method, message: errorMessage(error) }));
   }
 }
@@ -2646,6 +2673,7 @@ async function handleRelease(subscriptionId) {
       console.error("Plugin subscription cleanup failed", error);
     }
   }
+  await disposeCall(active.caller);
 }
 
 async function handleProviderMessage(command) {

@@ -1762,7 +1762,12 @@ impl PluginService {
         } = request;
         let output = self
             .runtime
-            .invoke(plugin_id.as_str(), method.as_str(), rpc_input(input))
+            .invoke_for(
+                Some(ctx.clone()),
+                plugin_id.as_str(),
+                method.as_str(),
+                rpc_input(input),
+            )
             .await
             .map_err(OperationError::upstream)?;
         match output {

@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{PluginError, PluginHostEvent, PluginHostEventSink, PluginOutput, PluginSchemaShape};
 use boa_engine::object::builtins::JsFunction;
-use boa_engine::{Context, JsNativeError, JsResult, JsValue, NativeFunction, Source};
+use boa_engine::{
+    Context, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string,
+};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ struct Subscription {
     schema: PluginSchemaShape,
     sink: Arc<PluginHostEventSink>,
     release: JsFunction,
+    paseo: Option<JsObject>,
 }
 
 type Active = Rc<RefCell<BTreeMap<u64, Rc<Subscription>>>>;
@@ -90,6 +93,12 @@ impl PluginWorker {
                 let error = args
                     .first()
                     .map(|reason| describe_js_value(reason, context));
+                if let Some(paseo) = &subscription.paseo {
+                    let dispose = paseo.get(js_string!("dispose"), context)?;
+                    if let Some(dispose) = dispose.as_callable() {
+                        dispose.call(&paseo.clone().into(), &[], context)?;
+                    }
+                }
                 (subscription.sink)(&PluginHostEvent::SubscriptionClosed {
                     subscription_id,
                     error,
@@ -98,7 +107,7 @@ impl PluginWorker {
             Ok(JsValue::undefined())
         })
         .to_js_function(self.context.realm());
-        let context = create_handler_context(&mut self.context, caller)?;
+        let (context, paseo) = create_handler_context(&mut self.context, caller)?;
         let release = self.subscriptions.start.call(
             &JsValue::undefined(),
             &[
@@ -125,6 +134,7 @@ impl PluginWorker {
                         rpc_handler_error(method, reason)
                     });
                 let _ = pump_jobs(&mut self.context, &self.executor, "subscription abort");
+                self.dispose_api(paseo);
                 return Err(error);
             }
         };
@@ -134,6 +144,7 @@ impl PluginWorker {
                 schema,
                 sink,
                 release,
+                paseo,
             }),
         );
         ack();
@@ -164,6 +175,7 @@ impl PluginWorker {
                 message: error.to_string(),
             });
         let jobs = pump_jobs(&mut self.context, &self.executor, "subscription cleanup");
+        self.dispose_api(subscription.paseo.clone());
         self.timers.borrow_mut().owner = None;
         self.timers.borrow_mut().cancel(subscription_id);
         if error.is_some() {

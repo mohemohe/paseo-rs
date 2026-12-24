@@ -16,7 +16,7 @@ use paseo_plugin_runtime::{
     PluginTunnelProviderMetadata, PluginUsageSourceMetadata, RpcMethodDescriptor,
     RuntimePluginBundle,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -208,6 +208,8 @@ struct Request {
     method: String,
     command: Box<PluginHostCommand>,
     caller: Option<Box<Caller>>,
+    /// Limits what the plugin does for the call.
+    session: Option<Box<SessionContext>>,
     events: Option<Events>,
     /// Gets what the plugin reports before it answers.
     reports: Option<mpsc::UnboundedSender<Value>>,
@@ -222,6 +224,9 @@ pub(crate) enum InstallationCall {
     CheckUpdates,
     Update,
 }
+
+/// What a plugin hears that uses the API of a call after the call.
+const API_DISPOSED: &str = "Paseo API is disposed";
 
 enum Cancellation {
     Hook,
@@ -413,6 +418,7 @@ impl Process {
                     method: method.to_owned(),
                     command: Box::new(build(request_id)),
                     caller: caller::current().map(Box::new),
+                    session: None,
                     events: None,
                     reports,
                     deadline: Instant::now() + timeout,
@@ -698,6 +704,7 @@ impl Process {
                 method: method.into(),
                 command: Box::new(command),
                 caller: caller::current().map(Box::new),
+                session: None,
                 events: None,
                 reports: None,
                 deadline: Instant::now() + timeout,
@@ -786,6 +793,7 @@ impl Process {
                     .into(),
                     command: Box::new(command),
                     caller: caller::current().map(Box::new),
+                    session: None,
                     events: None,
                     reports: None,
                     deadline: Instant::now() + timeout,
@@ -801,10 +809,11 @@ impl Process {
         id: &str,
         method: &str,
         input: Option<Value>,
+        session: Option<SessionContext>,
         timeout: Duration,
     ) -> Result<PluginOutput, String> {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.request(id, method, input, timeout, request_id, None)
+        self.request(id, method, input, session, timeout, request_id, None)
             .await
     }
 
@@ -813,6 +822,7 @@ impl Process {
         id: &str,
         method: &str,
         input: Option<Value>,
+        session: Option<SessionContext>,
         timeout: Duration,
         events: Events,
     ) -> Result<SubscriptionRelease, String> {
@@ -823,16 +833,26 @@ impl Process {
         let release = SubscriptionRelease::new(move || {
             let _ = calls.send(Call::Release(request_id));
         });
-        self.request(id, method, input, timeout, request_id, Some(events))
-            .await?;
+        self.request(
+            id,
+            method,
+            input,
+            session,
+            timeout,
+            request_id,
+            Some(events),
+        )
+        .await?;
         Ok(release)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         id: &str,
         method: &str,
         input: Option<Value>,
+        session: Option<SessionContext>,
         timeout: Duration,
         request_id: u64,
         events: Option<Events>,
@@ -880,6 +900,7 @@ impl Process {
                         }
                     }),
                     caller: caller::current().map(Box::new),
+                    session: session.map(Box::new),
                     events,
                     reports: None,
                     deadline: Instant::now() + timeout,
@@ -986,7 +1007,7 @@ const DEFAULT_TIMELINE_REFETCH_TIMEOUT_MS: f64 = 60_000.0;
 /// Upstream `DaemonClient.fetchAgentTimeline` passes `options.timeout` (milliseconds,
 /// default 60s, `<= 0` disables the deadline) to `sendRequest`, which rejects with
 /// `No response to fetch_agent_timeline_request after <ms>ms`.
-fn refetch_timeout(
+pub(super) fn refetch_timeout(
     options: &mut serde_json::Map<String, Value>,
 ) -> Result<Option<(Duration, String)>, String> {
     let milliseconds = match options.remove("timeout") {
@@ -1259,11 +1280,14 @@ impl Supervisor {
             ))
         };
         let mut subscriptions = BTreeMap::<u64, Events>::new();
+        // What the plugin does for the calls that are not over.
+        let mut scopes = BTreeMap::<u64, Arc<super::paseo::PaseoHost>>::new();
         let mut links = BTreeMap::<String, ProviderLink>::new();
         let mut next_acceptance = 0_u64;
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
+            scopes.retain(|id, _| pending.contains_key(id) || subscriptions.contains_key(id));
             let first = pending
                 .iter()
                 .min_by_key(|(_, p)| p.deadline)
@@ -1330,6 +1354,12 @@ impl Supervisor {
                         Ok(Some(line)) => serde_json::from_str::<PluginHostEvent>(&line).ok(),
                         Ok(None) => break,
                         Err(_) => None,
+                    };
+                    let (api, event) = match event {
+                        Some(PluginHostEvent::Scoped { call, event }) => {
+                            (scopes.get(&call).cloned(), Some(*event))
+                        }
+                        event => (Some(Arc::clone(&paseo_host)), event),
                     };
                     match event {
                         Some(PluginHostEvent::Ready {
@@ -1417,16 +1447,20 @@ impl Supervisor {
                         }
                         Some(PluginHostEvent::PaseoCall { request_id, method, payload })
                             if initialized && stopping.is_none() => {
+                            let Some(api) = api else {
+                                let result = Err(API_DISPOSED.to_owned());
+                                let _ = commands.send(PluginHostCommand::PaseoCallResult { request_id, result });
+                                continue;
+                            };
                             let services = Arc::clone(&self.services);
                             let plugin_id = self.bundle.plugin_id.clone();
-                            let paseo_host = Arc::clone(&paseo_host);
                             host_calls.spawn(async move {
                                 // Detach accepted daemon work from this plugin's
                                 // lifetime: a call such as config.patch may stop
                                 // the caller, cancelling only this relay.
                                 let (sender, receiver) = oneshot::channel();
                                 tokio::spawn(async move {
-                                    let result = super::paseo::call(paseo_host, services, &plugin_id, method, payload).await;
+                                    let result = super::paseo::call(api, services, &plugin_id, method, payload).await;
                                     let _ = sender.send(result);
                                 });
                                 let result = receiver.await.unwrap_or_else(|_| {
@@ -1437,11 +1471,21 @@ impl Supervisor {
                         }
                         Some(PluginHostEvent::PaseoSubscribe { request_id, method, payload })
                             if initialized && stopping.is_none() => {
-                            paseo_host.subscribe(request_id, method, payload);
+                            match api {
+                                Some(api) => api.subscribe(request_id, method, payload),
+                                None => {
+                                    let _ = commands.send(PluginHostCommand::PaseoSubscribeResult {
+                                        subscription_id: request_id,
+                                        result: Err(API_DISPOSED.to_owned()),
+                                    });
+                                }
+                            }
                         }
                         Some(PluginHostEvent::PaseoSubscribe { .. }) => {}
                         Some(PluginHostEvent::PaseoRelease { subscription_id }) => {
-                            paseo_host.release(subscription_id);
+                            if let Some(api) = api {
+                                api.release(subscription_id);
+                            }
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),
                         Some(PluginHostEvent::Result { request_id, output }) => {
@@ -1607,7 +1651,7 @@ impl Supervisor {
                         })));
                         continue;
                     }
-                    let Request { request_id, method, command, caller, events, reports, deadline, reply, .. } = call;
+                    let Request { request_id, method, command, caller, session, events, reports, deadline, reply, .. } = call;
                     let cancellation = match &*command {
                         PluginHostCommand::AgentToolCall { .. } |
                         PluginHostCommand::AgentOpen { .. } | PluginHostCommand::AgentToolDetach { .. } |
@@ -1632,7 +1676,11 @@ impl Supervisor {
                         subscriptions.insert(request_id, events);
                     }
                     if let Some(caller) = caller {
-                        let caller = serde_json::to_value(caller).unwrap_or_default();
+                        let mut caller = serde_json::to_value(caller).unwrap_or_default();
+                        if let Some(session) = session {
+                            scopes.insert(request_id, Arc::new(paseo_host.for_caller(*session)));
+                            caller["scope"] = json!(request_id);
+                        }
                         let _ = commands.send(PluginHostCommand::Caller { caller });
                     }
                     let _ = commands.send(*command);

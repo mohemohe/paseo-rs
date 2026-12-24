@@ -24,6 +24,7 @@ use super::paseo::PaseoDelivery;
 use super::subscriptions::Events;
 use super::supervisor::{Host, InstallationCall, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
+use crate::router::SessionContext;
 use crate::services::usage::plugin_sources::PluginUsageSource;
 
 mod agent_tools;
@@ -1087,12 +1088,13 @@ impl PluginRuntimeController {
         plugin_id: &str,
         method: &str,
         input: Option<Value>,
+        session: Option<SessionContext>,
         events: Events,
     ) -> Result<SubscriptionRelease, String> {
         let runtime = match self.worker(plugin_id, "subscription", method)? {
             Worker::Process(process) => {
                 return process
-                    .subscribe(plugin_id, method, input, self.rpc_timeout, events)
+                    .subscribe(plugin_id, method, input, session, self.rpc_timeout, events)
                     .await;
             }
             Worker::Thread(runtime, _) => runtime,
@@ -1136,8 +1138,20 @@ impl PluginRuntimeController {
             .map_err(|error| format!("Plugin subscription setup failed: {error}"))?
     }
 
+    #[cfg(test)]
     pub(crate) async fn invoke(
         &self,
+        plugin_id: &str,
+        method: &str,
+        input: Option<Value>,
+    ) -> InvocationResult {
+        self.invoke_for(None, plugin_id, method, input).await
+    }
+
+    /// While the call runs, the plugin may do for it what `session` may.
+    pub(crate) async fn invoke_for(
+        &self,
+        session: Option<SessionContext>,
         plugin_id: &str,
         method: &str,
         input: Option<Value>,
@@ -1145,7 +1159,7 @@ impl PluginRuntimeController {
         let runtime = match self.worker(plugin_id, "RPC", method)? {
             Worker::Process(process) => {
                 return process
-                    .invoke(plugin_id, method, input, self.rpc_timeout)
+                    .invoke(plugin_id, method, input, session, self.rpc_timeout)
                     .await;
             }
             Worker::Thread(runtime, _) => runtime,
@@ -1408,7 +1422,7 @@ mod tests {
         controller.start(id, &fixture).await.unwrap();
         let (sink, mut events) = Events::channel(1024);
         let release = controller
-            .subscribe(id, "watch", Some(json!("mixed")), sink)
+            .subscribe(id, "watch", Some(json!("mixed")), None, sink)
             .await
             .unwrap();
         assert_eq!(

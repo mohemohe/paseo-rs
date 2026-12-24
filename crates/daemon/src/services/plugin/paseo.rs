@@ -10,9 +10,9 @@ use std::time::Duration;
 use crate::services::usage::USAGE_OFF_MESSAGE;
 use paseo_protocol::{
     ClientType, DaemonPermission, HelloCapabilities, HostsRouteCloseRequestPayload,
-    HostsRouteOpenRequestPayload, NonEmptyString, SessionInboundMessage, UsageEntryReport,
-    UsageListReportsResponsePayload, UsageListReportsUpdatePayload, UsageProblem, UsageReportEntry,
-    WS_PROTOCOL_VERSION, WSInboundMessage, encode_ws_inbound,
+    HostsRouteOpenRequestPayload, NonEmptyString, PluginId, SessionInboundMessage,
+    UsageEntryReport, UsageListReportsResponsePayload, UsageListReportsUpdatePayload, UsageProblem,
+    UsageReportEntry, WS_PROTOCOL_VERSION, WSInboundMessage, encode_ws_inbound,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
@@ -95,6 +95,8 @@ pub(super) struct PaseoHost {
     handle: tokio::runtime::Handle,
     active: Mutex<HashMap<u64, ActiveSubscription>>,
     hosts: Mutex<HashMap<String, Arc<HostScope>>>,
+    /// For whom the plugin works. `None` is the plugin itself.
+    session: Option<SessionContext>,
 }
 
 impl PaseoHost {
@@ -106,7 +108,20 @@ impl PaseoHost {
             handle: tokio::runtime::Handle::current(),
             active: Mutex::new(HashMap::new()),
             hosts: Mutex::new(HashMap::new()),
+            session: None,
         }
+    }
+
+    /// The API of one call: it may do what the session that calls may (upstream
+    /// `attachPluginScopedSocket`). Dropping it ends what the call opened.
+    pub(super) fn for_caller(&self, session: SessionContext) -> Self {
+        let mut host = Self::new(
+            Arc::clone(&self.services),
+            self.plugin_id.clone(),
+            Arc::clone(&self.deliver),
+        );
+        host.session = Some(session);
+        host
     }
 
     pub(super) fn release(&self, subscription_id: u64) {
@@ -203,6 +218,7 @@ impl PaseoHost {
             next_subscription_connection_id(),
             &services,
             &self.plugin_id,
+            self.session.as_ref(),
             disconnect_rx,
             outbound,
         );
@@ -368,13 +384,16 @@ impl PaseoHost {
         server_id: &str,
     ) -> Result<String, HostOpenFailure> {
         let scope_id = uuid::Uuid::new_v4().to_string();
-        let opened = open_host_route(services, &self.plugin_id, server_id, &scope_id).await?;
+        let session = self.session.as_ref();
+        let opened =
+            open_host_route(services, &self.plugin_id, session, server_id, &scope_id).await?;
         let host_id = uuid::Uuid::new_v4().to_string();
         let scope = Arc::new(HostScope {
             server_id: server_id.to_owned(),
             scope_id,
             services: Arc::downgrade(services),
             plugin_id: self.plugin_id.clone(),
+            session: self.session.clone(),
             handle: self.handle.clone(),
             route: Mutex::new(None),
             state: Mutex::new(HostScopeState::default()),
@@ -401,13 +420,21 @@ struct OpenedRoute {
 async fn open_host_route(
     services: &Arc<DaemonServices>,
     plugin_id: &str,
+    session: Option<&SessionContext>,
     server_id: &str,
     scope_id: &str,
 ) -> Result<OpenedRoute, HostOpenFailure> {
     let (disconnect, disconnect_rx) = watch::channel(false);
     let (outbound, mut frames) = outbound_channel(256, disconnect_rx.clone());
     let connection_id = next_subscription_connection_id();
-    let ctx = plugin_session_context(connection_id, services, plugin_id, disconnect_rx, outbound);
+    let ctx = plugin_session_context(
+        connection_id,
+        services,
+        plugin_id,
+        session,
+        disconnect_rx,
+        outbound,
+    );
     ctx.hosts
         .set_session_id(format!("plugin-host-{plugin_id}-{scope_id}"));
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -777,6 +804,7 @@ struct HostScope {
     scope_id: String,
     services: Weak<DaemonServices>,
     plugin_id: String,
+    session: Option<SessionContext>,
     handle: tokio::runtime::Handle,
     route: Mutex<Option<ActiveRoute>>,
     state: Mutex<HostScopeState>,
@@ -1714,6 +1742,7 @@ async fn reconnect_host_scope(scope: Arc<HostScope>) {
         match open_host_route(
             &services,
             &scope.plugin_id,
+            scope.session.as_ref(),
             &scope.server_id,
             &scope.scope_id,
         )
@@ -1778,6 +1807,7 @@ enum Backend {
     Local {
         services: Arc<DaemonServices>,
         plugin_id: Arc<str>,
+        session: Option<Box<SessionContext>>,
     },
     Host(Arc<HostScope>),
 }
@@ -1812,7 +1842,7 @@ pub(super) async fn call(
     let (payload, host_id) = extract_paseo_host(payload)?;
     let backend = match host_id {
         Some(host_id) => Backend::Host(host.host_scope(&host_id)?),
-        None if is_remote_agent_handle_method(method.as_str()) => {
+        None if host.session.is_none() && is_remote_agent_handle_method(method.as_str()) => {
             return Err(local_remote_agent_error(method.as_str()));
         }
         None => Backend::Local {
@@ -1821,6 +1851,7 @@ pub(super) async fn call(
                 .and_then(Weak::upgrade)
                 .ok_or_else(|| "Plugin has no daemon connection".to_owned())?,
             plugin_id: Arc::from(plugin_id),
+            session: host.session.clone().map(Box::new),
         },
     };
     match method.as_str() {
@@ -2137,13 +2168,11 @@ fn local_remote_agent_error(method: &str) -> String {
     format!("{method} is only available for remote host clients")
 }
 
-fn require_remote_host<'a>(
-    backend: &'a Backend,
-    method: &str,
-) -> Result<&'a Arc<HostScope>, String> {
+/// On its own daemon, only the API of a call sends these as requests.
+fn require_remote_host(backend: &Backend, method: &str) -> Result<(), String> {
     match backend {
-        Backend::Host(scope) => Ok(scope),
-        Backend::Local { .. } => Err(local_remote_agent_error(method)),
+        Backend::Local { session: None, .. } => Err(local_remote_agent_error(method)),
+        _ => Ok(()),
     }
 }
 
@@ -2189,7 +2218,13 @@ async fn agents_timeline_refetch(backend: &Backend, payload: Value) -> Result<Va
         Some(_) => return Err("Timeline refetch options must be an object".into()),
     };
     let request_id = take_request_id(&mut refetch)?;
-    refetch.remove("timeout");
+    let timeout = match backend {
+        Backend::Local { .. } => super::supervisor::refetch_timeout(&mut refetch)?,
+        Backend::Host(_) => {
+            refetch.remove("timeout");
+            None
+        }
+    };
     refetch.remove("signal");
     let mut message = Map::new();
     message.insert("type".into(), json!("fetch_agent_timeline_request"));
@@ -2211,8 +2246,21 @@ async fn agents_timeline_refetch(backend: &Backend, payload: Value) -> Result<Va
         backend,
         Value::Object(message),
         "fetch_agent_timeline_response",
-    )
-    .await?;
+    );
+    let response = match timeout {
+        Some((duration, milliseconds)) => {
+            let started = tokio::time::Instant::now();
+            match tokio::time::timeout(duration, response).await {
+                Ok(response) if started.elapsed() < duration => response?,
+                _ => {
+                    return Err(format!(
+                        "No response to fetch_agent_timeline_request after {milliseconds}ms"
+                    ));
+                }
+            }
+        }
+        None => response.await?,
+    };
     if let Some(error) = response
         .get("error")
         .and_then(Value::as_str)
@@ -2283,7 +2331,7 @@ async fn agents_send(backend: &Backend, payload: Value) -> Result<Value, String>
 }
 
 async fn agents_respond_to_permission(backend: &Backend, payload: Value) -> Result<Value, String> {
-    let scope = require_remote_host(backend, "agents.respondToPermission")?;
+    require_remote_host(backend, "agents.respondToPermission")?;
     let mut options = object(&payload)?;
     let agent_id = options
         .get("agentId")
@@ -2304,7 +2352,19 @@ async fn agents_respond_to_permission(backend: &Backend, payload: Value) -> Resu
         "response": response,
     }))
     .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
-    send_session_wire(scope, inbound)?;
+    match backend {
+        Backend::Host(scope) => send_session_wire(scope, inbound)?,
+        Backend::Local { services, .. } => {
+            if !services.agent.has_live_agent(&agent_id).await {
+                return Err(format!("Unknown agent '{agent_id}'"));
+            }
+            // The answer does not wait for what the agent does next.
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let _ = start_request(&backend, inbound, &request_id, "").await;
+            });
+        }
+    }
     Ok(json!({}))
 }
 
@@ -2913,10 +2973,12 @@ async fn start_request(
         Backend::Local {
             services,
             plugin_id,
+            session,
         } => {
             let (cancel, disconnect) = watch::channel(false);
             let (outbound, frames) = outbound_channel(256, disconnect.clone());
-            let ctx = plugin_session_context(0, services, plugin_id, disconnect, outbound);
+            let session = session.as_deref();
+            let ctx = plugin_session_context(0, services, plugin_id, session, disconnect, outbound);
             crate::router::dispatch(Arc::clone(services), ctx.clone(), inbound).await;
             Ok(RequestStream::Local {
                 frames,
@@ -2985,10 +3047,17 @@ fn plugin_session_context(
     connection_id: u64,
     services: &Arc<DaemonServices>,
     plugin_id: &str,
+    session: Option<&SessionContext>,
     disconnect: watch::Receiver<bool>,
     outbound: OutboundSender,
 ) -> SessionContext {
-    let ctx = SessionContext::new(connection_id, outbound, disconnect);
+    let mut ctx = SessionContext::new(connection_id, outbound, disconnect);
+    if let Some(session) = session {
+        ctx.act_for(session);
+        ctx.guard_scope(services);
+        ctx.plugin_id = PluginId::new(plugin_id).ok();
+    }
+    // What the caller settled stays.
     ctx.set_auth_method(crate::services::password::AuthMethod::Plugin);
     let plugin_identity = format!("plugin:{plugin_id}");
     ctx.set_client_id(plugin_identity.clone());
@@ -3597,6 +3666,7 @@ mod tests {
             scope_id: "scope-1".into(),
             services: Weak::new(),
             plugin_id: "plugin-test".into(),
+            session: None,
             handle: tokio::runtime::Handle::current(),
             route: Mutex::new(Some(ActiveRoute {
                 route_id: "route-1".into(),
@@ -3726,6 +3796,7 @@ mod tests {
             scope_id: "scope-1".into(),
             services: Weak::new(),
             plugin_id: "plugin-test".into(),
+            session: None,
             handle: tokio::runtime::Handle::current(),
             route: Mutex::new(Some(ActiveRoute {
                 route_id: "route-1".into(),

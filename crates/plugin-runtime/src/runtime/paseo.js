@@ -1,4 +1,4 @@
-((agentsRef, request, subscribePaseo, releasePaseo) => {
+((agentsRef, request, subscribePaseo, releasePaseo, scoped) => {
   const UNSUPPORTED = " is not supported by the paseo-rs plugin runtime";
   const SUBSCRIPTION_RESTORED = "$paseo.subscription.restored";
   function rejected(name) {
@@ -1449,8 +1449,19 @@
   };
   }
 
+  // The API of one call sends everything the same way, so the daemon knows whom it is for.
+  const scopedRef = (agent) => ({
+    ...agentsRef(agent, request),
+    ...remoteAgentHandle(agent, request),
+  });
   return buildApi(
-    { agentsRef, request, subscribePaseo, releasePaseo, cleanupRequest: request },
+    {
+      agentsRef: scoped ? scopedRef : agentsRef,
+      request,
+      subscribePaseo,
+      releasePaseo,
+      cleanupRequest: request,
+    },
     createLifetime(),
     {},
   );

@@ -112,6 +112,7 @@ impl PluginService {
                 request.plugin_id.as_str(),
                 request.method.as_str(),
                 rpc_input(request.input),
+                Some(ctx.clone()),
                 events,
             )
             .await

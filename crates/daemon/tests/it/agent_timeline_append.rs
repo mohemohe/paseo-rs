@@ -279,7 +279,7 @@ async fn supervised_handler_appends_under_the_installed_plugin_identity() {
         error["error"]
             .as_str()
             .unwrap()
-            .contains("append failed: Unknown agent 'missing'"),
+            .contains("append failed: Request failed: Unknown agent 'missing'"),
         "{error}"
     );
     let reply = client

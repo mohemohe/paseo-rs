@@ -761,6 +761,20 @@ impl SessionContext {
         let _ = self.principal.set((principal, access));
     }
 
+    /// From now on this session is as good as `other`: the same person, within the same limits.
+    pub(crate) fn act_for(&self, other: &Self) {
+        if let Some(method) = other.known_auth_method() {
+            self.set_auth_method(method);
+        }
+        if let Some((principal, access)) = other.principal.get() {
+            self.set_principal(principal.clone(), Arc::clone(access));
+        }
+        self.set_effective_permissions(other.permissions());
+        if let Some(limits) = other.session_limits() {
+            self.set_session_limits(limits.clone());
+        }
+    }
+
     pub(crate) fn principal(&self) -> Principal {
         self.principal.get().map_or_else(
             || Principal::owner(None),

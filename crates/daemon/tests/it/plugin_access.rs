@@ -380,6 +380,100 @@ async fn a_session_ends_when_its_time_is_over() {
     f.shutdown().await;
 }
 
+const HELPER: &str = r#"
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+const attempt = defineRpc({ name: "attempt", input: z.string(), output: z.string() });
+const watch = defineSubscription({ name: "watch", input: z.string(), event: z.string() });
+export default function contribute(server) {
+    let own, kept;
+    const attemptAll = async (paseo) => {
+        const said = async (work) => {
+            try { return await work(); } catch (error) { return error.message; }
+        };
+        return JSON.stringify({
+            projects: await said(async () => (await paseo.projects.list()).projects.length),
+            title: await said(() => paseo.workspaces.ref("unknown").setTitle("x")),
+            agent: await said(() => paseo.agents.ref("unknown").send("hi")),
+        });
+    };
+    server.handle(attempt, async (which, { paseo }) => {
+        if (which === "keep") kept = paseo;
+        return attemptAll({ own, kept }[which] ?? paseo);
+    });
+    server.handle(watch, async (_, { paseo, push }) => {
+        await push(await attemptAll(paseo));
+        return () => {};
+    });
+    // The one who installed it is already in.
+    server.addHook("access.admit.before", (_, { paseo }) => {
+        own = paseo;
+        return { type: "allow", scope: { projectIds: [] },
+            permissions: ["daemon.read", "daemon.manage", "workspace.read", "workspace.write"] };
+    });
+    return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugins_do_for_a_caller_what_the_caller_may() {
+    help_a_caller(HELPER).await;
+}
+
+#[tokio::test]
+async fn node_plugins_do_for_a_caller_what_the_caller_may() {
+    help_a_caller(&format!(
+        "import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{HELPER}"
+    ))
+    .await;
+}
+
+async fn help_a_caller(source: &str) {
+    async fn attempt(client: &mut Client, which: &str) -> Value {
+        let request = json!({"type":"plugin.rpc.invoke.request","pluginId":"access-test",
+            "method":"attempt","input":which});
+        let reply = client.request(request, "plugin.rpc.invoke.response").await;
+        let output = reply["output"].as_str();
+        serde_json::from_str(output.unwrap_or_else(|| panic!("{reply}"))).unwrap()
+    }
+    let mut f = Fixture::new(source).await;
+    let project = tempfile::tempdir().unwrap();
+    let add = json!({"type":"project.add.request","cwd":project.path()});
+    f.client.request(add, "project.add.response").await;
+    let (mut guest, _) = f.connect("guest").await;
+
+    let all = attempt(&mut f.client, "").await;
+    assert_eq!(all["projects"], 1, "{all}");
+    let limited = attempt(&mut guest, "").await;
+    assert_eq!(limited["projects"], 0, "{limited}");
+    let refusal = "Session is not authorized for workspace.title.set.request";
+    assert_ne!(all["title"], refusal, "{all}");
+    assert_eq!(limited["title"], refusal, "{limited}");
+    let refusal = "Agent unknown is outside session scope";
+    assert_eq!(limited["agent"], refusal, "{limited}");
+    // What it does on its own account stays unlimited.
+    let own = attempt(&mut guest, "own").await;
+    assert_eq!(
+        (&own["projects"], &own["title"]),
+        (&all["projects"], &all["title"])
+    );
+
+    let watch = json!({"type":"plugin.rpc.subscribe.request","pluginId":"access-test",
+        "method":"watch","input":""});
+    guest.request(watch, "plugin.rpc.subscribe.response").await;
+    let pushed = guest.event("plugin.rpc.event").await;
+    let pushed: Value = serde_json::from_str(pushed["event"].as_str().unwrap()).unwrap();
+    assert_eq!(pushed, limited);
+
+    // The API of a call ends with it.
+    attempt(&mut f.client, "keep").await;
+    let kept = attempt(&mut guest, "kept").await;
+    for what in ["projects", "title", "agent"] {
+        assert_eq!(kept[what], "Paseo API is disposed", "{kept}");
+    }
+    f.shutdown().await;
+}
+
 const RULES: &str = r#"
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
