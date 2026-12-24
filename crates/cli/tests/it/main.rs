@@ -11,6 +11,7 @@ mod offline_daemon;
 #[path = "../../../../tests/support/paths.rs"]
 mod test_paths;
 
+mod access;
 mod agent_import;
 mod agent_logs;
 mod agent_ls_stop;

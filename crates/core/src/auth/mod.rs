@@ -4,7 +4,7 @@ pub mod local_credential;
 pub use bcrypt::*;
 pub use local_credential::*;
 
-fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut bytes = [0; N];
     #[cfg(unix)]
     {

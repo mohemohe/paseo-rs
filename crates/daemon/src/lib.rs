@@ -22,6 +22,7 @@ pub use integrations::{
     PushNotification, PushSender, SystemClaudeUsageBackend,
 };
 pub use paseo_core::agent_hooks::AgentHookFiles;
+pub use services::access::{AccessError, OfflineAccess};
 pub use services::browser::{BrowserExecutionContext, BrowserToolsBroker};
 #[cfg(unix)]
 pub use services::terminal::{close_leftover_terminals, run_terminal_host};

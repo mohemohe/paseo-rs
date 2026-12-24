@@ -367,3 +367,72 @@ async fn a_session_ends_when_its_time_is_over() {
     assert_eq!(closed["reason"], "evicted", "{closed}");
     f.shutdown().await;
 }
+
+const RULES: &str = r#"
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const inspect = defineRpc({ name: "inspect", input: z.string(), output: z.string() });
+export default function contribute(server) {
+    const events = [];
+    let strict = true;
+    server.handle(inspect, (input) => {
+        if (input === "relax") strict = false;
+        return JSON.stringify({ events });
+    });
+    for (const name of ["access.policy.before", "access.invitation.before"])
+        server.addHook(name, ({ request }) => {
+            events.push({ name, request });
+            if (strict) return { type: "deny", message: "Ask IT first" };
+        });
+    for (const name of ["access.policy.change.after", "access.invitation.change.after"])
+        server.addHook(name, (event, { account }) => {
+            events.push({ name, ...event, caller: account.id });
+        });
+    return () => {};
+}
+"#;
+
+#[tokio::test]
+async fn plugins_rule_on_access_changes_and_hear_of_them() {
+    let mut f = Fixture::new(RULES).await;
+    let policy = json!({"type":"access.policy.set.request","relayRequiresAuth":true});
+    let invitation = json!({"type":"access.invitation.create.request",
+        "targetKind":"new_account","targetLabel":"Teammate","targetPermissions":["daemon.read"]});
+    for request in [&policy, &invitation] {
+        let denied = f.client.request(request.clone(), "rpc_error").await;
+        assert_eq!(denied["error"], "Ask IT first", "{denied}");
+        assert_eq!(denied["code"], "policy_denied");
+    }
+    let asked = f
+        .event(|event| event["name"] == "access.policy.before")
+        .await;
+    assert_eq!(
+        asked["request"],
+        json!({"kind":"policy","previousMode":"open","mode":"open",
+            "previousRelayRequiresAuth":false,"relayRequiresAuth":true})
+    );
+    let asked = f
+        .event(|event| event["name"] == "access.invitation.before")
+        .await;
+    assert_eq!(asked["request"]["kind"], "create", "{asked}");
+    assert_eq!(asked["request"]["targetLabel"], "Teammate");
+
+    f.inspect("relax").await;
+    let set = f.client.request(policy, "access.policy.set.response").await;
+    assert_eq!(set["policy"]["relayRequiresAuth"], true, "{set}");
+    let created = f
+        .client
+        .request(invitation, "access.invitation.create.response")
+        .await;
+    let changed = f
+        .event(|event| event["name"] == "access.policy.change.after")
+        .await;
+    assert_eq!(changed["relayRequiresAuth"], true, "{changed}");
+    assert_eq!(changed["caller"], "owner");
+    let changed = f
+        .event(|event| event["name"] == "access.invitation.change.after")
+        .await;
+    assert_eq!(changed["action"], "created", "{changed}");
+    assert_eq!(changed["invitationId"], created["invitation"]["id"]);
+    f.shutdown().await;
+}

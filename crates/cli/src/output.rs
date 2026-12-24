@@ -56,6 +56,27 @@ impl From<paseo_client::TargetError> for CliError {
     }
 }
 
+/// Upstream `describeConnectionRemedy`.
+fn rejected(reason: &str, message: String) -> CliError {
+    let (code, remedy) = match reason {
+        "auth_required" | "invalid_credential" => (
+            "PAIRING_REQUIRED",
+            "This daemon only admits paired devices. Ask its owner to run paseo-rs access invite, \
+             then connect once with the full link it prints: paseo-rs --host '<link>' ls.",
+        ),
+        "invalid_invite" | "invite_expired" => (
+            "INVITE_REJECTED",
+            "The invite was already used, has expired, or was revoked. Ask the owner for a new one.",
+        ),
+        "account_revoked" => (
+            "ACCOUNT_REVOKED",
+            "This account was revoked by the daemon's owner. Ask for a new invite.",
+        ),
+        _ => return CliError::new("DAEMON_UNREACHABLE", message),
+    };
+    CliError::new(code, message).with_details(remedy)
+}
+
 impl From<paseo_client::ClientError> for CliError {
     fn from(error: paseo_client::ClientError) -> Self {
         match error {
@@ -65,6 +86,9 @@ impl From<paseo_client::ClientError> for CliError {
             paseo_client::ClientError::IncorrectPassword => {
                 Self::new("INCORRECT_PASSWORD", error.to_string())
             }
+            paseo_client::ClientError::Rejected {
+                reason, message, ..
+            } => rejected(&reason, message),
             paseo_client::ClientError::Rpc { code, message, .. } => {
                 Self::new(code.unwrap_or_else(|| "RPC_ERROR".to_owned()), message)
             }

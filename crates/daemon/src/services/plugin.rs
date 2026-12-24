@@ -41,7 +41,7 @@ use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
 use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
 mod access;
-pub(crate) use access::{Admission, Limits, Refusal, session_closed};
+pub(crate) use access::{Admission, Connecting, Limits, Refusal, session_closed};
 #[allow(dead_code)]
 mod agent_tools;
 mod archive_checks;

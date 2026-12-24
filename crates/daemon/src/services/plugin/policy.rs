@@ -40,6 +40,19 @@ pub(crate) struct MessagePolicyRequest {
     pub message_id: Option<String>,
 }
 
+/// The first refusal, in the words of the plugin if it gave any.
+fn refusal(decisions: Vec<Decision>, blocked: &str) -> Result<(), String> {
+    for decision in decisions {
+        if let Decision::Deny { message } = decision {
+            return Err(message
+                .map(|message| message.trim().to_owned())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| blocked.to_owned()));
+        }
+    }
+    Ok(())
+}
+
 impl PluginService {
     pub(crate) fn may_decide_permissions(&self) -> bool {
         self.runtime.may_decide(PERMISSION)
@@ -82,15 +95,34 @@ impl PluginService {
                 "Required message policy hook failed",
             )
             .await?;
-        for decision in decisions {
-            if let Decision::Deny { message } = decision {
-                return Err(message
-                    .map(|message| message.trim().to_owned())
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or_else(|| "Message blocked by policy".to_owned()));
-            }
+        refusal(decisions, "Message blocked by policy")
+    }
+
+    /// The error is the refusal to show. `hook` is `access.policy.before` or
+    /// `access.invitation.before`.
+    pub(crate) async fn check_access(
+        &self,
+        hook: &'static str,
+        request: Value,
+    ) -> Result<(), String> {
+        if !self.runtime.may_decide(hook) {
+            return Ok(());
         }
-        Ok(())
+        let (failure, blocked) = if hook == "access.policy.before" {
+            (
+                "Required access policy hook failed",
+                "Access policy change blocked by policy",
+            )
+        } else {
+            (
+                "Required invitation policy hook failed",
+                "Invitation operation blocked by policy",
+            )
+        };
+        let decisions = self
+            .decisions(hook, json!({"request": request}), failure)
+            .await?;
+        refusal(decisions, blocked)
     }
 
     async fn decisions(

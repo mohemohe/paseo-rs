@@ -30,7 +30,6 @@
     "access.admit.after",
     "access.session.close.after",
     "access.denied.after",
-    // This daemon has no accounts, invitations or access policy, so these never run.
     "access.policy.before",
     "access.policy.change.after",
     "access.invitation.before",
@@ -49,6 +48,8 @@
   const decisionHooks = {
     "agent.permission.before": ["passthrough", "allow", "deny"],
     "agent.message.before": ["allow", "deny"],
+    "access.policy.before": ["allow", "deny"],
+    "access.invitation.before": ["allow", "deny"],
   };
   // What a handler leaves out stays as it was. The first handler that selects a wrap owns it, so
   // a later one cannot silently drop a sandbox.

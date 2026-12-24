@@ -11,10 +11,12 @@ name = "paseo_core"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = "0.23.1"
 bcrypt = { workspace = true }
 dirs = "6.0"
 icu_collator = { version = "=2.3.1", default-features = false, features = ["compiled_data"] }
 icu_locale_core = { version = "=2.3.0", features = ["alloc"] }
+ring = "0.17.14"
 rusqlite = { workspace = true }
 rustix = { version = "1.1", features = ["fs", "process", "system"] }
 rustls = { workspace = true }

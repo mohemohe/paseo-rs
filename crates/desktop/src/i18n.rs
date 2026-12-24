@@ -682,6 +682,7 @@ static EN: &[(&str, &str)] = &[
     ("サイドバーを開く", "Open sidebar"),
     ("サイドパネル", "On the side"),
     ("サイドパネルを切り替え", "Toggle Explorer sidebar"),
+    ("サインイン", "Sign in"),
     ("サブエージェント", "Subagent"),
     ("サブエージェント 1 件", "1 subagent"),
     ("サブエージェント {0} 件", "{0} subagents"),

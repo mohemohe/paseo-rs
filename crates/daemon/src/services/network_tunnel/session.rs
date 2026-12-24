@@ -58,7 +58,9 @@ impl Network {
             restricted: false,
             password: Arc::clone(&access.password),
         };
-        let failure = match identity {
+        let mut revoked = identity.as_ref().map(|id| id.grant.revoked());
+        let identity = identity.filter(|id| !*id.grant.revoked().borrow());
+        let failure = match &identity {
             None => Some((
                 "invalid_ticket",
                 "Tunnel ticket is invalid, expired, or already used",
@@ -74,7 +76,11 @@ impl Network {
             }
             Some(id) => {
                 policy.restricted = restricts_self_listener(&id.permissions, &access);
-                tracing::debug!(principal = %id.principal_id, session = id.session_id, "Opening network tunnel");
+                tracing::debug!(
+                    principal = id.grant.key.account_id(),
+                    session = id.session_id,
+                    "Opening network tunnel"
+                );
                 None
             }
         };
@@ -101,6 +107,13 @@ impl Network {
                 out.send_close(1001, "Server shutting down").await;
             }
             _ = disconnect.changed() => {}
+            () = async {
+                if let Some(revoked) = &mut revoked {
+                    let _ = revoked.wait_for(|revoked| *revoked).await;
+                }
+            } => {
+                out.send_close(4401, "Tunnel permission revoked").await;
+            }
             result = session.run(reader) => {
                 if let Err((code, reason)) = result {
                     // The ordinary close queue accepts only static strings. Wait for
@@ -139,7 +152,7 @@ struct SelfListenerPolicy {
 
 impl SelfListenerPolicy {
     fn blocks_dial(&self) -> bool {
-        self.restricted && !self.password.configured()
+        self.restricted && !self.password.access.is_protected()
     }
 }
 

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use crate::services::DaemonServices;
+use crate::services::access::{Access, Principal, Requirement};
 use crate::services::agent::AgentRequest;
 use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
@@ -687,6 +688,8 @@ pub(crate) struct SessionContext {
     pub(crate) plugin_id: Option<paseo_protocol::PluginId>,
     client_id: Arc<OnceLock<String>>,
     auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
+    /// Whom the session acts for, in the accounts of the daemon.
+    principal: Arc<OnceLock<(Principal, Arc<Access>)>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
     /// What plugins allow the session. Another connection of the session can narrow it.
     session_limits: Arc<OnceLock<watch::Receiver<Limits>>>,
@@ -716,6 +719,7 @@ impl SessionContext {
             plugin_id: None,
             client_id: Arc::new(OnceLock::new()),
             auth_method: Arc::new(OnceLock::new()),
+            principal: Arc::default(),
             effective_permissions: Arc::new(OnceLock::new()),
             session_limits: Arc::default(),
             owned_subscriptions: Arc::new(OnceLock::new()),
@@ -740,6 +744,40 @@ impl SessionContext {
 
     pub(crate) fn set_auth_method(&self, method: crate::services::password::AuthMethod) {
         let _ = self.auth_method.set(method);
+    }
+
+    pub(crate) fn set_principal(&self, principal: Principal, access: Arc<Access>) {
+        let _ = self.principal.set((principal, access));
+    }
+
+    pub(crate) fn principal(&self) -> Principal {
+        self.principal.get().map_or_else(
+            || Principal::owner(None),
+            |(principal, _)| principal.clone(),
+        )
+    }
+
+    /// As it looks now. `None` once the account is revoked.
+    pub(crate) fn account(&self) -> Option<crate::services::access::Account> {
+        let (principal, access) = self.principal.get()?;
+        access.account(&principal.account_id)
+    }
+
+    /// The entry of `server_info` for it.
+    pub(crate) fn current_account(&self) -> Option<(String, serde_json::Value)> {
+        let account = self.account()?;
+        let shown = serde_json::json!({
+            "id": account.id,
+            "label": account.label,
+            "avatarRevision": account.avatar_revision,
+        });
+        Some(("currentAccount".to_owned(), shown))
+    }
+
+    pub(crate) fn credential_id(&self) -> Option<String> {
+        let (principal, access) = self.principal.get()?;
+        let device = principal.device.as_ref()?;
+        access.credential(&principal.account_id, &device.public_key_b64)
     }
 
     pub(crate) fn auth_method(&self) -> crate::services::password::AuthMethod {
@@ -1311,6 +1349,17 @@ impl SessionContext {
 }
 
 const DAEMON_READ_PERMISSION: &[DaemonPermission] = &[DaemonPermission::DaemonRead];
+/// Any but `hub.execute`, which the hub holds rather than an account.
+const ACCOUNT_PERMISSIONS: &[DaemonPermission] = &[
+    DaemonPermission::DaemonRead,
+    DaemonPermission::DaemonManage,
+    DaemonPermission::TunnelManage,
+    DaemonPermission::AccessManage,
+    DaemonPermission::WorkspaceRead,
+    DaemonPermission::WorkspaceWrite,
+    DaemonPermission::WorkspaceManage,
+    DaemonPermission::AutomationManage,
+];
 const DAEMON_MANAGE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::DaemonManage];
 const WORKSPACE_MANAGE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::WorkspaceManage];
 const WORKSPACE_WRITE_PERMISSION: &[DaemonPermission] = &[DaemonPermission::WorkspaceWrite];
@@ -1533,7 +1582,21 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
+        // Everyone sees and edits what is their own. The handlers check the rest.
+        SessionInboundMessage::AccessStatusGet(_)
+        | SessionInboundMessage::AccessAccountsList(_)
+        | SessionInboundMessage::AccessAccountUpdate(_)
+        | SessionInboundMessage::AccessCredentialRevoke(_) => {
+            InboundPermissionRequirement::Any(ACCOUNT_PERMISSIONS)
+        }
         SessionInboundMessage::DaemonGetPairingOffer(_)
+        | SessionInboundMessage::AccessPolicySet(_)
+        | SessionInboundMessage::AccessAccountRevoke(_)
+        | SessionInboundMessage::AccessAccountUpsertExternal(_)
+        | SessionInboundMessage::AccessInvitationCreate(_)
+        | SessionInboundMessage::AccessInvitationList(_)
+        | SessionInboundMessage::AccessInvitationRevoke(_)
+        | SessionInboundMessage::AccessSessionEvict(_)
         | SessionInboundMessage::DaemonClientsListRequest(_) => {
             InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
         }
@@ -1637,7 +1700,7 @@ fn required_permission_for_inbound(
     }
 }
 
-fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
+pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
     match message {
         SessionInboundMessage::Ping { .. } => "ping",
         SessionInboundMessage::BrowserHostRegisterRequest(_) => "browser.host.register.request",
@@ -1900,6 +1963,19 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::LoopLogs(_) => "loop/logs",
         SessionInboundMessage::LoopStop(_) => "loop/stop",
         SessionInboundMessage::DaemonClientsListRequest(_) => "daemon.clients.list.request",
+        SessionInboundMessage::AccessStatusGet(_) => "access.status.get.request",
+        SessionInboundMessage::AccessPolicySet(_) => "access.policy.set.request",
+        SessionInboundMessage::AccessAccountsList(_) => "access.accounts.list.request",
+        SessionInboundMessage::AccessAccountUpdate(_) => "access.account.update.request",
+        SessionInboundMessage::AccessAccountRevoke(_) => "access.account.revoke.request",
+        SessionInboundMessage::AccessAccountUpsertExternal(_) => {
+            "access.account.upsert_external.request"
+        }
+        SessionInboundMessage::AccessCredentialRevoke(_) => "access.credential.revoke.request",
+        SessionInboundMessage::AccessInvitationCreate(_) => "access.invitation.create.request",
+        SessionInboundMessage::AccessInvitationList(_) => "access.invitation.list.request",
+        SessionInboundMessage::AccessInvitationRevoke(_) => "access.invitation.revoke.request",
+        SessionInboundMessage::AccessSessionEvict(_) => "access.session.evict.request",
         SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
             "daemon.auth.password.set.request"
         }
@@ -1918,7 +1994,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
     }
 }
 
-fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
+pub(crate) fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
         SessionInboundMessage::BrowserHostRegisterRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
@@ -2014,17 +2090,16 @@ async fn send_authorization_denied(
     ctx: &SessionContext,
     message: &SessionInboundMessage,
 ) {
-    let (kind, permissions) = match required_permission_for_inbound(message) {
-        InboundPermissionRequirement::None => ("any_permission", &[][..]),
-        InboundPermissionRequirement::Any(required) => ("any_permission", required),
-        InboundPermissionRequirement::All(required) => ("all_permissions", required),
+    let requirement = match required_permission_for_inbound(message) {
+        InboundPermissionRequirement::None => Requirement::Any(Vec::new()),
+        InboundPermissionRequirement::Any(required) => Requirement::Any(required.to_vec()),
+        InboundPermissionRequirement::All(required) => Requirement::All(required.to_vec()),
     };
     let operation = inbound_message_type(message);
     services.plugin.denied(
         ctx,
         operation,
-        kind,
-        permissions,
+        requirement.to_json(),
         &format!("Session is not authorized for {operation}"),
     );
     let request_id = inbound_request_id(message).filter(|request_id| !request_id.is_empty());
@@ -3222,7 +3297,10 @@ fn request_handler(
             services.workspace.handle_workspace_script_tunnel_close(&ctx, *payload).await;
         }
         SessionInboundMessage::NetworkTunnelCreateTicket(payload) => {
-            services.network.issue(&services, &ctx, payload.request_id).await;
+            services
+                .network
+                .issue(&ctx, &services.password, payload.request_id)
+                .await;
         }
         SessionInboundMessage::DaemonTailscaleSet(payload) => {
             services.network.set(&services, &ctx, *payload).await;
@@ -3499,6 +3577,19 @@ fn request_handler(
         }
         SessionInboundMessage::DaemonClientsListRequest(request) => {
             services.clients.list(&ctx, *request).await;
+        }
+        SessionInboundMessage::AccessStatusGet(_)
+        | SessionInboundMessage::AccessPolicySet(_)
+        | SessionInboundMessage::AccessAccountsList(_)
+        | SessionInboundMessage::AccessAccountUpdate(_)
+        | SessionInboundMessage::AccessAccountRevoke(_)
+        | SessionInboundMessage::AccessAccountUpsertExternal(_)
+        | SessionInboundMessage::AccessCredentialRevoke(_)
+        | SessionInboundMessage::AccessInvitationCreate(_)
+        | SessionInboundMessage::AccessInvitationList(_)
+        | SessionInboundMessage::AccessInvitationRevoke(_)
+        | SessionInboundMessage::AccessSessionEvict(_) => {
+            crate::services::access::session::handle(&ctx, &services, message).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
             crate::services::password::set(&ctx, &services, *request).await;

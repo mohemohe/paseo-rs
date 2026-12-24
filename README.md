@@ -79,6 +79,8 @@ Listen on TCP (including non-loopback addresses) or a Unix socket (`/path`, `~/p
 
 Use `target/debug/paseo-rs daemon set-password` to protect the selected home, or add `--remove` to clear the password. Enter it twice at the terminal or pipe one line (1–72 UTF-8 bytes). The command prefers the local credential for live changes and saves a bcrypt hash in `daemon.auth.password` when stopped. A nonempty `PASEO_PASSWORD` overrides the saved hash for foreground launches and prevents live changes.
 
+A password turns access control on, and clearing it does not turn access control off. `target/debug/paseo-rs access` manages who may connect: `access enable` and `access disable` switch access control, `access invite --account <name>` creates a single-use invitation for a new person, `access invite --add-device <accountId>` invites one more device, and `access ls` and `access revoke <id>` list and revoke accounts, devices and invitations. An invited client connects once with `tcp://host:port?invite=<token>`; from then on the key in `<home>/client-keypair.json` signs it in. The command also works while the daemon is stopped.
+
 Direct TCP connections are unencrypted and the daemon does not throttle password attempts. For remote access, keep the listener on loopback and use SSH, for example `target/debug/paseo-rs --host 'ssh://user@host?daemonPort=6768' daemon status`.
 
 To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`.
@@ -226,6 +228,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
 - `daemon run`, `daemon restart [--timeout <seconds>]`, `daemon status`
 - `daemon set-password [--remove]` (local home only, rejects `--host`)
+- `access status|enable|disable|require-relay-invites|ls`, `access invite (--account <name> [--role collaborator|owner] | --add-device <accountId>) [--expires <duration>]`, `access revoke <id>`
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
 - `project ls`
 - `schedule create <prompt> --provider <provider[/model]> (--every <duration> | --cron <expr>)`, `schedule ls [--all]`, and `schedule inspect|logs|pause|resume|run-once|update|delete <id>`

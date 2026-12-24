@@ -56,11 +56,12 @@ pub(super) async fn note_turn_caller(
 }
 
 /// Who sent these queued messages, or what the senders have in common.
-pub(super) fn queued_caller(items: &[PersistedQueuedMessage]) -> Caller {
+pub(super) fn queued_caller(inner: &AgentServiceInner, items: &[PersistedQueuedMessage]) -> Caller {
+    let account = |id: &str| inner.paseo_mcp.get()?.config().password.access.account(id);
     items
         .iter()
         .map(|item| match &item.author {
-            Some(sender) => Caller::from_sender(sender.lossy_value()),
+            Some(sender) => Caller::from_sender(sender.lossy_value(), account),
             None => Caller::system(),
         })
         .reduce(|shared, next| shared.intersect(&next))

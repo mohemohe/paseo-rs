@@ -175,6 +175,7 @@ pub fn normalize_host_target(raw: &str) -> Result<String, TargetError> {
         tls: false,
     } = endpoint.transport
         && endpoint.password.is_none()
+        && endpoint.invite.is_none()
         && path == "/ws"
         && parse_authority(&authority)?.1.is_some()
     {
@@ -288,6 +289,8 @@ pub enum DaemonTransport {
 pub struct DaemonEndpoint {
     pub transport: DaemonTransport,
     pub password: Option<String>,
+    /// The token of an invitation to redeem.
+    pub invite: Option<String>,
     pub local: bool,
 }
 
@@ -307,6 +310,7 @@ impl fmt::Debug for DaemonEndpoint {
         f.debug_struct("DaemonEndpoint")
             .field("transport", &self.transport)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("invite", &self.invite.as_ref().map(|_| "[REDACTED]"))
             .field("local", &self.local)
             .finish()
     }
@@ -409,6 +413,7 @@ fn parse_endpoint_with_home(
                 },
             },
             password: None,
+            invite: None,
             local: true,
         });
     }
@@ -428,12 +433,14 @@ fn parse_endpoint_with_home(
     }
 
     let mut password = None;
+    let mut invite: Option<String> = None;
     let mut daemon_port = None;
     let mut retained = Vec::new();
     for pair in query.split('&').filter(|s| !s.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match decode_component(key, true)?.as_str() {
             "password" if password.is_none() => password = Some(decode_component(value, true)?),
+            "invite" if invite.is_none() => invite = Some(decode_component(value, true)?),
             "daemonPort" if scheme == "ssh" && daemon_port.is_none() => {
                 daemon_port = Some(port_number(&decode_component(value, true)?)?)
             }
@@ -449,6 +456,7 @@ fn parse_endpoint_with_home(
     if !websocket {
         password = password.filter(|s| !s.is_empty())
     }
+    let invite = invite.filter(|s| !s.is_empty());
     if scheme == "ssh" {
         let (user, server) = if let Some((name, server)) = authority.split_once('@') {
             if name.contains(':') {
@@ -474,6 +482,7 @@ fn parse_endpoint_with_home(
                 daemon_port: daemon_port.unwrap_or(6767),
             },
             password,
+            invite,
             local: false,
         });
     }
@@ -513,6 +522,7 @@ fn parse_endpoint_with_home(
             tls,
         },
         password,
+        invite,
         local,
     })
 }

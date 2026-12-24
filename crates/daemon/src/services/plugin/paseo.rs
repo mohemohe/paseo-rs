@@ -752,6 +752,8 @@ fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage 
         client_type: ClientType::Cli,
         protocol_version: WS_PROTOCOL_VERSION,
         auth: None,
+        device: None,
+        invite: None,
         app_version,
         client_info: None,
         capabilities: Some(Box::new(capabilities)),

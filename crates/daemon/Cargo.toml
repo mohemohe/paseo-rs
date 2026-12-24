@@ -35,6 +35,7 @@ pulldown-cmark = { workspace = true }
 regex = { workspace = true }
 # The lexers of upstream's highlighter, which the desktop links through rune-kit as well.
 rune-highlights = { workspace = true }
+rusqlite = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }

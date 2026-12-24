@@ -1707,6 +1707,13 @@ pub struct VisibleError {
     pub message: String,
 }
 
+/// A host that does not let this client in, and what it offers instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub message: String,
+    pub action: paseo_client::RejectionAction,
+}
+
 /// Actions the user asked the UI to perform. These are records of intent in mock
 /// state, not delivery receipts from a daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2333,6 +2340,7 @@ pub struct State {
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
     pub visible_error: Option<VisibleError>,
+    pub refusal: Option<Refusal>,
     pub outgoing_actions: Vec<MockOutgoingAction>,
     pub plugin_events: Vec<PluginEvent>,
     /// The page filling the window.
@@ -2846,6 +2854,7 @@ impl Default for State {
                 handled_by: None,
             },
             visible_error: None,
+            refusal: None,
             outgoing_actions: Vec::new(),
             plugin_events: Vec::new(),
             page: Page::Workspace,

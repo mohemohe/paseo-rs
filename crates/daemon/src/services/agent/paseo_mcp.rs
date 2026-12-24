@@ -190,7 +190,7 @@ async fn launch(
             .await
     {
         let password = &mcp.config().password;
-        if password.configured()
+        if password.access.is_protected()
             && takes_servers
             && let Some(Value::Object(paseo)) = password.runtime_mcp_servers(&record.id)
         {

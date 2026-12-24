@@ -1,3 +1,4 @@
+use super::access::session::Principal;
 use super::password::AuthMethod;
 use super::plugin::{Limits, caller::Caller};
 use crate::router::{SessionContext, iso8601_utc_now};
@@ -32,23 +33,51 @@ pub(crate) struct Identity {
     pub limits: Limits,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Key {
     password_exempt: bool,
     client_id: String,
+    account_id: String,
+    /// Two devices of an account may name the same client. Only one that proved the key shares
+    /// the session, so ending the sessions of a device reaches exactly its connections.
+    device: Option<String>,
 }
 
 impl Key {
-    pub(crate) fn new(method: AuthMethod, client_id: &str) -> Self {
+    pub(crate) fn new(method: AuthMethod, client_id: &str, principal: &Principal) -> Self {
+        let device = principal.device.as_ref();
         Self {
             password_exempt: matches!(method, AuthMethod::LocalCredential | AuthMethod::Plugin),
             client_id: client_id.to_owned(),
+            account_id: principal.account_id.clone(),
+            device: device.map(|device| device.public_key_b64.clone()),
         }
+    }
+
+    /// The key of an admitted connection.
+    pub(super) fn of(ctx: &SessionContext) -> Self {
+        let client_id = ctx.known_client_id().unwrap_or_default();
+        Self::new(ctx.auth_method(), client_id, &ctx.principal())
+    }
+
+    pub(super) fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub(super) fn device(&self) -> Option<&str> {
+        self.device.as_deref()
     }
 
     pub(super) fn is_password_exempt(&self) -> bool {
         self.password_exempt
     }
+}
+
+/// A session, or a connection that has none yet.
+pub(crate) struct Held<'a> {
+    pub(super) key: &'a Key,
+    pub(super) method: AuthMethod,
+    pub(super) session: Option<&'a DaemonSessionSummary>,
 }
 
 struct SocketIdentity {
@@ -60,6 +89,7 @@ struct SocketIdentity {
 
 struct Session {
     summary: DaemonSessionSummary,
+    method: AuthMethod,
     client_info: Option<Box<HelloClientInfo>>,
     // Attach order can differ from connection ID order (hello arrives later).
     sockets: Vec<(u64, Arc<SocketIdentity>)>,
@@ -177,6 +207,10 @@ impl Registry {
         let _ = self.home.set(home.to_owned());
     }
 
+    pub(super) fn home(&self) -> Option<&Path> {
+        self.home.get().map(PathBuf::as_path)
+    }
+
     fn closed(&self, session: Option<Session>, reason: &'static str) {
         if let (Some(session), Some(home)) = (session, self.home.get()) {
             let id = &session.summary.session_id;
@@ -196,12 +230,32 @@ impl Registry {
         ))
     }
 
-    pub(super) fn revoke_except(&self, exempt: Option<&Key>) -> HashSet<Key> {
+    /// Whose session it is.
+    pub(super) fn session_account(&self, session_id: &str) -> Option<String> {
+        let sessions = self.sessions.lock().expect("client registry");
+        sessions
+            .iter()
+            .find(|(_, session)| session.summary.session_id == session_id)
+            .map(|(key, _)| key.account_id.clone())
+    }
+
+    /// Forgets the sessions that match.
+    pub(super) fn revoke(
+        &self,
+        reason: &'static str,
+        matches: impl Fn(Held<'_>) -> bool,
+    ) -> HashSet<Key> {
         let mut sessions = self.sessions.lock().expect("client registry");
         let revoked: HashSet<_> = sessions
-            .extract_if(|key, _| !key.is_password_exempt() && Some(key) != exempt)
+            .extract_if(|key, session| {
+                matches(Held {
+                    key,
+                    method: session.method,
+                    session: Some(&session.summary),
+                })
+            })
             .map(|(key, session)| {
-                self.closed(Some(session), "policy_changed");
+                self.closed(Some(session), reason);
                 key
             })
             .collect();
@@ -230,7 +284,8 @@ impl Registry {
         mut identity: Identity,
     ) -> Attachment {
         let method = ctx.auth_method();
-        let key = Key::new(method, &identity.client_id);
+        let principal = ctx.principal();
+        let key = Key::new(method, &identity.client_id, &principal);
         let id = ctx.connection_id();
         let permissions = identity.permissions.clone();
         let limits = std::mem::take(&mut identity.limits);
@@ -250,8 +305,10 @@ impl Registry {
             if identity.client_info.is_some() {
                 session.client_info = identity.client_info.take();
             }
+            session.method = method;
             session.summary = identity.summary(
                 method,
+                &principal.account_id,
                 session.client_info.as_deref(),
                 Some(session.summary),
             );
@@ -261,7 +318,13 @@ impl Registry {
         } else {
             let client_info = identity.client_info.take();
             Session {
-                summary: identity.summary(method, client_info.as_deref(), None),
+                summary: identity.summary(
+                    method,
+                    &principal.account_id,
+                    client_info.as_deref(),
+                    None,
+                ),
+                method,
                 client_info,
                 sockets: Vec::new(),
                 last_identity: socket.clone(),
@@ -409,7 +472,8 @@ fn nullable<T>(value: Option<T>) -> OptionalNullable<T> {
     value.map_or(OptionalNullable::Null, OptionalNullable::Value)
 }
 
-fn clean(value: &str) -> Option<String> {
+/// Text a client chose, fit for one line.
+pub(crate) fn clean(value: &str) -> Option<String> {
     let text: String = value.chars().filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') && (!c.is_ascii_control() || c.is_whitespace())).collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty()).then_some(text)
@@ -419,6 +483,7 @@ impl Identity {
     fn summary(
         self,
         method: AuthMethod,
+        account_id: &str,
         info: Option<&HelloClientInfo>,
         previous: Option<DaemonSessionSummary>,
     ) -> DaemonSessionSummary {
@@ -441,8 +506,8 @@ impl Identity {
         DaemonSessionSummary {
             session_id,
             connected_at,
-            device_key: Some(format!("client:owner:{}", self.client_id)),
-            principal_id: "owner".into(),
+            device_key: Some(format!("client:{account_id}:{}", self.client_id)),
+            principal_id: account_id.into(),
             is_current_session: false,
             name: RequiredNullable(
                 info.and_then(|i| i.name.as_ref())
@@ -622,8 +687,9 @@ mod tests {
     #[tokio::test]
     async fn clients_snapshot_uses_attach_order_then_retains_last_attachment() {
         let registry = Arc::new(Registry::default());
-        let key = Key::new(AuthMethod::Unprotected, "shared");
-        let summary = identity(true).summary(AuthMethod::Unprotected, None, None);
+        let method = AuthMethod::Unprotected;
+        let key = Key::new(method, "shared", &Principal::owner(None));
+        let summary = identity(true).summary(method, "owner", None, None);
         let socket = |peer_ip, host_link| {
             Arc::new(SocketIdentity {
                 peer_ip,
@@ -638,6 +704,7 @@ mod tests {
             key.clone(),
             Session {
                 summary,
+                method,
                 client_info: None,
                 sockets: vec![(9, tcp), (3, ipc.clone())],
                 last_identity: ipc,

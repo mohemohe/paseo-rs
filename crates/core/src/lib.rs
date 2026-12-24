@@ -21,6 +21,7 @@ pub mod auth;
 pub mod bounded_command;
 pub mod config;
 pub mod database;
+pub mod device_key;
 pub mod git_remote;
 pub mod home;
 pub mod http_url;

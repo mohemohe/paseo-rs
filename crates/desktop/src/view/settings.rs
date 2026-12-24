@@ -124,8 +124,8 @@ pub(super) fn settings_page(
                 .h(metrics::HEADER_HEIGHT)
                 .window_drag(),
         );
-    if let Some(error) = &state.visible_error {
-        detail.push_child(error_banner(error, t));
+    if let Some(banner) = error_banner(state, t) {
+        detail.push_child(banner);
     }
     let scroll_key = if state.settings_section == SettingsSection::Plugins && state.plugin_page {
         "plugin-page-scroll"

@@ -134,6 +134,16 @@ impl Limits {
     }
 }
 
+/// Who asks for a session.
+pub(crate) struct Connecting {
+    pub(crate) account: Caller,
+    pub(crate) method: AuthMethod,
+    /// The device they signed in with.
+    pub(crate) credential_id: Option<String>,
+    /// The session they resume.
+    pub(crate) session_id: Option<String>,
+}
+
 /// What a connection may do.
 #[derive(Debug)]
 pub(crate) struct Admission {
@@ -242,15 +252,20 @@ impl Admission {
 
 impl PluginService {
     /// Asks the plugins whether an authenticated connection may have a session, and with what
-    /// limits. `session_id` is the session it resumes, `endpoint` the address it came in on.
+    /// limits. `endpoint` is the address it came in on.
     pub(crate) async fn admit(
         &self,
         network: &Network,
         endpoint: Option<SocketAddr>,
-        method: AuthMethod,
-        session_id: Option<String>,
+        connecting: Connecting,
         permissions: Vec<DaemonPermission>,
     ) -> Result<Admission, Refusal> {
+        let Connecting {
+            account,
+            method,
+            credential_id,
+            session_id,
+        } = connecting;
         let mut admission = Admission::unlimited(permissions);
         if !self.runtime.may_decide(ADMIT) {
             return Ok(admission);
@@ -264,12 +279,15 @@ impl PluginService {
             Some(endpoint) if network.is_tailscale(endpoint).await => "tailscale",
             _ => "direct",
         };
-        let caller = Caller::owner(&admission.permissions, session_id.clone());
+        let caller = match &session_id {
+            Some(session_id) => account.in_session(session_id),
+            None => account,
+        };
         for (id, worker) in self.runtime.workers_for(WorktreeCall::Hook(ADMIT)) {
             let mut request = json!({
                 "authMethod": method.name(),
                 "transport": transport,
-                "credentialId": null,
+                "credentialId": credential_id,
                 "resumed": session_id.is_some(),
                 "permissions": admission.permissions,
             });
@@ -311,33 +329,32 @@ impl PluginService {
                 "outcome": "admitted",
                 "authMethod": ctx.auth_method().name(),
                 "sessionId": ctx.hosts.session_id(),
-                "credentialId": null,
+                "credentialId": ctx.credential_id(),
                 "resumed": resumed,
             })
         });
     }
 
-    pub(crate) fn rejected(&self, method: AuthMethod, reason: &str) {
+    pub(crate) fn rejected(&self, method: &str, reason: &str) {
         self.tell(
             Caller::connecting(),
             "access.admit.after",
-            || json!({"outcome": "rejected", "authMethod": method.name(), "reason": reason}),
+            || json!({"outcome": "rejected", "authMethod": method, "reason": reason}),
         );
     }
 
-    /// `kind` is `any_permission` or `all_permissions`.
+    /// `requirement` is what the session lacks.
     pub(crate) fn denied(
         &self,
         ctx: &SessionContext,
         operation: &str,
-        kind: &str,
-        permissions: &[DaemonPermission],
+        requirement: Value,
         reason: &str,
     ) {
         self.tell(Caller::of(ctx), "access.denied.after", || {
             json!({
                 "operation": operation,
-                "requirement": {"kind": kind, "permissions": permissions},
+                "requirement": requirement,
                 "reason": reason,
             })
         });
@@ -348,7 +365,7 @@ impl PluginService {
     }
 }
 
-/// `reason` is `disconnect`, `evicted` or `policy_changed`. Needs a Tokio runtime.
+/// `reason` is `disconnect`, `evicted`, `revoked` or `policy_changed`. Needs a Tokio runtime.
 pub(crate) fn session_closed(
     home: &std::path::Path,
     caller: Caller,

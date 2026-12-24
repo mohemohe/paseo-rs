@@ -236,7 +236,10 @@ impl Route {
         hello["routed"] = json!(true);
         hello["producer"] = json!({"serverId":self.manager,"sourceId":source});
         hello["sessionPermissions"] = json!(ctx.host_identity().1);
-        hello.as_object_mut().unwrap().remove("auth");
+        // This daemon authenticates to the host, not its client.
+        for proof in ["auth", "device", "invite"] {
+            hello.as_object_mut().unwrap().remove(proof);
+        }
         self.phase = Phase::ServerInfo;
         Ok(Message::text(hello.to_string()))
     }

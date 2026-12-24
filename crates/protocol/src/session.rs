@@ -1,5 +1,6 @@
 //! Session and WebSocket envelopes plus codec entry points.
 
+use crate::access::*;
 use crate::agent::*;
 use crate::agent_queue::*;
 use crate::branch_queries::*;
@@ -546,6 +547,21 @@ pub enum DaemonPermission {
     HubExecute,
 }
 
+impl DaemonPermission {
+    /// What the owner of a daemon may do.
+    pub const ALL: [Self; 9] = [
+        Self::DaemonRead,
+        Self::DaemonManage,
+        Self::TunnelManage,
+        Self::AccessManage,
+        Self::WorkspaceRead,
+        Self::WorkspaceWrite,
+        Self::WorkspaceManage,
+        Self::AutomationManage,
+        Self::HubExecute,
+    ];
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloProducer {
@@ -773,6 +789,30 @@ pub enum HelloAuth {
     LocalCredential { token: String },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloDevice {
+    pub alg: DeviceKeyAlgorithm,
+    pub public_key_b64: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label: Option<MaxUtf16String<128>>,
+}
+
+/// Whoever holds it can sign in, so it never shows up in a log.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct InviteToken(pub String);
+
+impl std::fmt::Debug for InviteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Hello capability object. Named booleans are validated while unknown/future
 /// capability keys are preserved because upstream uses `.passthrough()`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -962,6 +1002,20 @@ pub enum WSInboundMessage {
             skip_serializing_if = "Option::is_none"
         )]
         auth: Option<HelloAuth>,
+        /// The key of the device. The daemon asks it to prove it.
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        device: Option<Box<HelloDevice>>,
+        /// The token of an invitation, for the device to redeem.
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        invite: Option<InviteToken>,
         #[serde(
             default,
             deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -981,6 +1035,12 @@ pub enum WSInboundMessage {
         )]
         capabilities: Option<Box<HelloCapabilities>>,
     },
+    /// The answer to `hello.challenge`.
+    #[serde(rename = "hello.proof")]
+    HelloProof {
+        alg: DeviceKeyAlgorithm,
+        signature_b64: String,
+    },
     #[serde(rename = "recording_state")]
     RecordingState { is_recording: bool },
     #[serde(rename = "session")]
@@ -992,6 +1052,18 @@ pub enum WSInboundMessage {
 pub enum WSOutboundMessage {
     #[serde(rename = "pong")]
     Pong,
+    /// Asks the device to prove that it holds the key its hello named.
+    #[serde(rename = "hello.challenge")]
+    HelloChallenge {
+        nonce: String,
+        daemon_public_key_b64: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        server_id: Option<String>,
+    },
     #[serde(rename = "hello.rejected")]
     HelloRejected {
         reason: NonEmptyString,
@@ -1364,6 +1436,28 @@ pub enum SessionInboundMessage {
     },
     #[serde(rename = "daemon.clients.list.request")]
     DaemonClientsListRequest(Box<DaemonClientsListRequest>),
+    #[serde(rename = "access.status.get.request")]
+    AccessStatusGet(Box<AccessStatusGetRequest>),
+    #[serde(rename = "access.policy.set.request")]
+    AccessPolicySet(Box<AccessPolicySetRequest>),
+    #[serde(rename = "access.accounts.list.request")]
+    AccessAccountsList(Box<AccessAccountsListRequest>),
+    #[serde(rename = "access.account.update.request")]
+    AccessAccountUpdate(Box<AccessAccountUpdateRequest>),
+    #[serde(rename = "access.account.revoke.request")]
+    AccessAccountRevoke(Box<AccessAccountRevokeRequest>),
+    #[serde(rename = "access.account.upsert_external.request")]
+    AccessAccountUpsertExternal(Box<AccessAccountUpsertExternalRequest>),
+    #[serde(rename = "access.credential.revoke.request")]
+    AccessCredentialRevoke(Box<AccessCredentialRevokeRequest>),
+    #[serde(rename = "access.invitation.create.request")]
+    AccessInvitationCreate(Box<AccessInvitationCreateRequest>),
+    #[serde(rename = "access.invitation.list.request")]
+    AccessInvitationList(Box<AccessInvitationListRequest>),
+    #[serde(rename = "access.invitation.revoke.request")]
+    AccessInvitationRevoke(Box<AccessInvitationRevokeRequest>),
+    #[serde(rename = "access.session.evict.request")]
+    AccessSessionEvict(Box<AccessSessionEvictRequest>),
     #[serde(rename = "daemon.auth.password.set.request")]
     DaemonAuthPasswordSetRequest(Box<DaemonAuthPasswordSetRequest>),
     #[serde(rename = "subscription.release.request")]
@@ -2034,6 +2128,54 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "daemon.clients.list.response")]
     DaemonClientsListResponse {
         payload: Box<DaemonClientsListResponsePayload>,
+    },
+    #[serde(rename = "access.status.get.response")]
+    AccessStatusGetResponse {
+        payload: Box<AccessStatusGetResponsePayload>,
+    },
+    #[serde(rename = "access.policy.set.response")]
+    AccessPolicySetResponse {
+        payload: Box<AccessPolicySetResponsePayload>,
+    },
+    #[serde(rename = "access.accounts.list.response")]
+    AccessAccountsListResponse {
+        payload: Box<AccessAccountsListResponsePayload>,
+    },
+    #[serde(rename = "access.account.update.response")]
+    AccessAccountUpdateResponse {
+        payload: Box<AccessAccountUpdateResponsePayload>,
+    },
+    #[serde(rename = "access.account.revoke.response")]
+    AccessAccountRevokeResponse {
+        payload: Box<AccessAccountRevokeResponsePayload>,
+    },
+    #[serde(rename = "access.account.upsert_external.response")]
+    AccessAccountUpsertExternalResponse {
+        payload: Box<AccessAccountUpsertExternalResponsePayload>,
+    },
+    #[serde(rename = "access.credential.revoke.response")]
+    AccessCredentialRevokeResponse {
+        payload: Box<AccessCredentialRevokeResponsePayload>,
+    },
+    #[serde(rename = "access.invitation.create.response")]
+    AccessInvitationCreateResponse {
+        payload: Box<AccessInvitationCreateResponsePayload>,
+    },
+    #[serde(rename = "access.invitation.list.response")]
+    AccessInvitationListResponse {
+        payload: Box<AccessInvitationListResponsePayload>,
+    },
+    #[serde(rename = "access.invitation.revoke.response")]
+    AccessInvitationRevokeResponse {
+        payload: Box<AccessInvitationRevokeResponsePayload>,
+    },
+    #[serde(rename = "access.session.evict.response")]
+    AccessSessionEvictResponse {
+        payload: Box<AccessSessionEvictResponsePayload>,
+    },
+    #[serde(rename = "access.accounts.changed")]
+    AccessAccountsChanged {
+        payload: Box<AccessAccountsChangedPayload>,
     },
     #[serde(rename = "daemon.auth.password.set.response")]
     DaemonAuthPasswordSetResponse {
@@ -5335,7 +5477,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
 pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage>> {
     let value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
     match type_tag(&value) {
-        Some("ping" | "hello" | "recording_state" | "session") => {
+        Some("ping" | "hello" | "hello.proof" | "recording_state" | "session") => {
             if type_tag(&value) == Some("session")
                 && let Some(message) = value.get("message")
             {
@@ -5346,6 +5488,17 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "browser.automation.execute.response"
                         | "daemon.clients.list.request"
                         | "daemon.auth.password.set.request"
+                        | "access.status.get.request"
+                        | "access.policy.set.request"
+                        | "access.accounts.list.request"
+                        | "access.account.update.request"
+                        | "access.account.revoke.request"
+                        | "access.account.upsert_external.request"
+                        | "access.credential.revoke.request"
+                        | "access.invitation.create.request"
+                        | "access.invitation.list.request"
+                        | "access.invitation.revoke.request"
+                        | "access.session.evict.request"
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
@@ -5590,7 +5743,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
 pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessage>> {
     let value = parse_wire_json(text).map_err(WireDecodeError::malformed)?;
     match type_tag(&value) {
-        Some("pong" | "hello.rejected") => Ok(WireRead {
+        Some("pong" | "hello.challenge" | "hello.rejected") => Ok(WireRead {
             data: decode_json_value(value)?,
             skipped: Vec::new(),
         }),
@@ -5608,6 +5761,18 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "browser.automation.execute.request"
                     | "daemon.clients.list.response"
                     | "daemon.auth.password.set.response"
+                    | "access.status.get.response"
+                    | "access.policy.set.response"
+                    | "access.accounts.list.response"
+                    | "access.account.update.response"
+                    | "access.account.revoke.response"
+                    | "access.account.upsert_external.response"
+                    | "access.credential.revoke.response"
+                    | "access.invitation.create.response"
+                    | "access.invitation.list.response"
+                    | "access.invitation.revoke.response"
+                    | "access.session.evict.response"
+                    | "access.accounts.changed"
                     | "daemon.clients.changed"
                     | "subscription.release.response"
                     | "agent.create.response"
@@ -6123,6 +6288,17 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::DaemonClientsListRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonAuthPasswordSetRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessStatusGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessPolicySet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountRevoke(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountUpsertExternal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessCredentialRevoke(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessInvitationCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessInvitationList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessInvitationRevoke(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessSessionEvict(payload) => Some(&payload.request_id),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),

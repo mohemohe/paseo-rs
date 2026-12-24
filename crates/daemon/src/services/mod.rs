@@ -12,6 +12,7 @@ use self::usage::plugin_sources::PluginUsageService;
 use self::workspace::WorkspaceService;
 use crate::integrations::DaemonIntegrations;
 
+pub(crate) mod access;
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
 pub(crate) mod browser;

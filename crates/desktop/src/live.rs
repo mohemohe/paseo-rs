@@ -844,6 +844,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.pending_timeline_link = None;
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
+                    state.refusal = None;
                     if let Some(info) = &state.server_info {
                         state
                             .peer_senders
@@ -1467,6 +1468,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
+            BridgeEvent::Refused { message, action } => {
+                state.refusal = Some(crate::state::Refusal { message, action });
+            }
             BridgeEvent::SelectHostFinished {
                 request_id,
                 result,
@@ -2076,6 +2080,55 @@ mod host_tests {
             command, BridgeCommand::FetchRemoteSettings { server_id } if server_id == "manager"
         )));
         assert!(rt.state.remote_settings.daemon_config_error.is_none());
+    }
+
+    #[test]
+    fn a_refusing_host_offers_a_way_in_until_it_connects() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "refused".into(),
+        };
+        state.bridge_events = Some(incoming);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+            rt.frame(0.);
+        };
+        let url = "https://sso.example.com/";
+        let refused = |label: Option<&str>| BridgeEvent::Refused {
+            message: "Sign in first".into(),
+            action: paseo_client::RejectionAction {
+                url: url.into(),
+                label: label.map(str::to_owned),
+            },
+        };
+        deliver(&mut rt, refused(Some("Open SSO")));
+        assert!(rt.find("host-refusal").is_some());
+        // Record the link instead of opening it.
+        rt.state.live_mode = false;
+        rt.click("refusal-action");
+        rt.state.live_mode = true;
+        assert!(
+            rt.state.outgoing_actions.contains(
+                &crate::state::MockOutgoingAction::ExternalUrlRequested { url: url.into() }
+            )
+        );
+        rt.click("dismiss-error");
+        assert!(rt.find("host-refusal").is_none());
+
+        deliver(&mut rt, refused(None));
+        assert!(rt.find("host-refusal").is_some());
+        let endpoint = "local".into();
+        deliver(
+            &mut rt,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }),
+        );
+        assert!(rt.find("host-refusal").is_none());
     }
 
     #[test]

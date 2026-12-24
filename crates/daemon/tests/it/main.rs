@@ -19,6 +19,7 @@ mod test_paths;
 #[path = "../support/workspace_rpc.rs"]
 mod workspace_rpc;
 
+mod access;
 mod agent_attention;
 mod agent_config;
 mod agent_creation_lifecycle;

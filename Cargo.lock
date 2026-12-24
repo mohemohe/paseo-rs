@@ -4842,11 +4842,13 @@ dependencies = [
 name = "paseo-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bcrypt",
  "dirs 6.0.0",
  "icu_collator",
  "icu_locale_core",
  "rcgen",
+ "ring",
  "rusqlite",
  "rustix 1.1.6",
  "rustls",
@@ -4883,6 +4885,7 @@ dependencies = [
  "rcgen",
  "regex",
  "rune-highlights",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",

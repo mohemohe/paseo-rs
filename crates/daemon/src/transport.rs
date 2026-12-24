@@ -39,9 +39,11 @@ use crate::router::{
     OutboundConnectionReceiver, OutboundFrame, OutboundSender, SessionContext,
     outbound_connection_channel, physical_socket_has_capacity,
 };
+use crate::services::access::{Device, Principal};
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
-use crate::services::plugin::{Admission, Limits, Refusal};
+use crate::services::plugin::caller::Caller;
+use crate::services::plugin::{Admission, Connecting, Limits, Refusal};
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use crate::services::{DaemonServices, ExtraListener};
@@ -62,6 +64,8 @@ use tokio_tungstenite::tungstenite::{self, Error as WsError};
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upstream `CLIENT_CAPS.ownedSubscriptions` hello capability key.
 const OWNED_SUBSCRIPTIONS_CAPABILITY: &str = "owned_subscriptions";
+/// Upstream `CLIENT_CAPS.deviceAuth` hello capability key.
+const DEVICE_AUTH_CAPABILITY: &str = "device_auth";
 /// Upstream server_info feature advertising host-owned subscriptions.
 const OWNED_SUBSCRIPTIONS_FEATURE: &str = "ownedSubscriptions";
 /// Upstream server_info feature: the daemon answers
@@ -1237,36 +1241,53 @@ struct HelloRejections {
     /// The client knows the frame, but only its first three reasons.
     framed: bool,
     /// How the client tried to authenticate.
-    offered: AuthMethod,
+    offered: &'static str,
 }
 
 impl HelloRejections {
-    /// Upstream `rejectHello`. `method` is how the connection authenticated, if it did.
+    async fn deny(&self, outbound: &OutboundSender, services: &DaemonServices, denied: Denied) {
+        match denied {
+            Denied::Throttled => {
+                let (code, reason) = admission::THROTTLED;
+                send_close(outbound, code, reason).await;
+            }
+            // An internal failure says nothing about the credential.
+            Denied::Failed => send_close(outbound, 1011, "Internal error").await,
+            Denied::Refused { refusal, offered } => {
+                self.send(outbound, services, Some(offered), *refusal).await;
+            }
+        }
+    }
+
+    /// Upstream `rejectHello`. `method` is how the connection authenticated or tried to.
     async fn send(
         &self,
         outbound: &OutboundSender,
         services: &DaemonServices,
-        method: Option<AuthMethod>,
+        method: Option<&str>,
         refusal: Refusal,
     ) {
         let known = matches!(
             refusal.reason.as_str(),
             "password_required" | "incorrect_password" | "incompatible_protocol"
         );
-        let accepts = matches!(
-            refusal.reason.as_str(),
-            "password_required" | "incorrect_password"
-        )
-        .then(|| NonEmptyString::new("password").expect("static method"));
+        let mut accepts = services.password.access.accepts(&refusal.reason);
         let reason = if known || self.evolvable {
             refusal.reason
+        } else if accepts.contains(&"password") {
+            accepts = &["password"];
+            "password_required".to_owned()
         } else {
+            accepts = &[];
             "incompatible_protocol".to_owned()
         };
+        let accepts = accepts
+            .iter()
+            .map(|method| NonEmptyString::new(*method).expect("static method"));
         if self.evolvable || self.framed {
             let rejection = WSOutboundMessage::HelloRejected {
                 reason: NonEmptyString::new(reason.clone()).expect("a refusal has a reason"),
-                accepts: Some(accepts.into_iter().collect()),
+                accepts: Some(accepts.collect()),
                 message: refusal.message.filter(|_| self.evolvable),
                 action: refusal.action.filter(|_| self.evolvable),
             };
@@ -1285,6 +1306,10 @@ impl HelloRejections {
             "password_required" => (admission::AUTH_FAILED, "Password required"),
             "incorrect_password" => (admission::AUTH_FAILED, "Incorrect password"),
             "auth_required" => (admission::AUTH_FAILED, "Authentication required"),
+            "invalid_credential" => (admission::AUTH_FAILED, "Invalid credential"),
+            "invalid_invite" => (admission::AUTH_FAILED, "Invalid invite"),
+            "invite_expired" => (admission::AUTH_FAILED, "Invite expired"),
+            "account_revoked" => (admission::AUTH_FAILED, "Account revoked"),
             _ => (admission::AUTH_FAILED, "Connection refused"),
         };
         send_close(outbound, code, close).await;
@@ -1355,17 +1380,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 OptionalNullable::Value(kind.to_owned())
             }),
         source_id: Some("owner".to_owned()),
-        permissions: Some(vec![
-            DaemonPermission::DaemonRead,
-            DaemonPermission::DaemonManage,
-            DaemonPermission::TunnelManage,
-            DaemonPermission::AccessManage,
-            DaemonPermission::WorkspaceRead,
-            DaemonPermission::WorkspaceWrite,
-            DaemonPermission::WorkspaceManage,
-            DaemonPermission::AutomationManage,
-            DaemonPermission::HubExecute,
-        ]),
+        permissions: Some(DaemonPermission::ALL.to_vec()),
         desktop_managed: Some(startup.desktop_managed),
         password_configured: Some(false),
         password_managed_by_env: Some(false),
@@ -1550,17 +1565,17 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
     }
 }
 
+/// What the account may do at most in this session.
 fn effective_permissions(
     base: &ServerInfoStatusPayload,
+    account: &[DaemonPermission],
     session_permissions: Option<&[DaemonPermission]>,
 ) -> Vec<DaemonPermission> {
-    let permissions = base.permissions.clone().unwrap_or_default();
-    if let Some(ceiling) = session_permissions {
-        return permissions
-            .into_iter()
-            .filter(|permission| ceiling.contains(permission))
-            .collect();
-    }
+    let mut permissions = base.permissions.clone().unwrap_or_default();
+    permissions.retain(|permission| {
+        account.contains(permission)
+            && session_permissions.is_none_or(|ceiling| ceiling.contains(permission))
+    });
     permissions
 }
 
@@ -1569,8 +1584,10 @@ fn encode_server_info(
     effective_permissions: &[DaemonPermission],
     configured: bool,
     source: Option<String>,
+    account: Option<(String, Value)>,
 ) -> String {
     let mut payload = base.clone();
+    payload.extra.extend(account);
     payload.password_configured = Some(configured);
     payload.source_id = source;
     payload.permissions = Some(effective_permissions.to_vec());
@@ -1593,6 +1610,7 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
 }
 
 mod admission;
+use admission::{Challenge, Denied, Offer};
 
 async fn accept_loop(
     listener: Listener,
@@ -1757,7 +1775,7 @@ pub(crate) struct SessionAdmission {
     pre_admitted: Option<String>,
     peer_ip: Option<std::net::IpAddr>,
     user_agent: Option<String>,
-    parent: Option<(u64, AuthMethod)>,
+    parent: Option<(u64, AuthMethod, Principal)>,
     via_session_id: Option<String>,
 }
 
@@ -1765,7 +1783,7 @@ impl SessionAdmission {
     pub(crate) fn inherited(ctx: &SessionContext) -> Self {
         Self {
             via_session_id: Some(ctx.hosts.session_id().to_owned()),
-            parent: Some((ctx.connection_id(), ctx.auth_method())),
+            parent: Some((ctx.connection_id(), ctx.auth_method(), ctx.principal())),
             ..Self::default()
         }
     }
@@ -1806,6 +1824,7 @@ pub(crate) async fn run_session(
         decoder: FrameDecoder::new(FrameTransportConfig::plain()),
         admission,
         evict: Some(evict),
+        challenge: None,
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
@@ -1838,8 +1857,8 @@ pub(crate) async fn run_session(
                 break;
             }
             result = &mut eviction, if eviction_open => {
-                if let Ok(reason) = result {
-                    send_close(&outbound, admission::AUTH_FAILED, reason).await;
+                if let Ok((code, reason)) = result {
+                    send_close(&outbound, code, reason).await;
                     break;
                 }
                 eviction_open = false;
@@ -2183,13 +2202,357 @@ tokio::task_local! {
 struct ConnectionState {
     decoder: FrameDecoder,
     admission: SessionAdmission,
-    evict: Option<tokio::sync::oneshot::Sender<&'static str>>,
+    evict: Option<crate::services::password::Evict>,
+    /// The hello waits for the device to prove its key.
+    challenge: Option<Challenge>,
     request_tasks: Arc<AsyncMutex<JoinSet<()>>>,
     gh_program: Arc<PathBuf>,
     receipt: u64,
     client: Option<crate::services::clients::Attachment>,
     limits: Option<watch::Receiver<Limits>>,
     uploads: ConnectionUploads,
+}
+
+/// Admits a connection or refuses it. `proof` answers the challenge this sends to a device.
+async fn receive_hello(
+    message: WSInboundMessage,
+    proof: Option<Result<Device, Denied>>,
+    connection: &mut ConnectionState,
+    server_info: &ServerInfoStatusPayload,
+    outbound: &OutboundSender,
+    services: &Arc<DaemonServices>,
+    ctx: &SessionContext,
+) -> bool {
+    let WSInboundMessage::Hello {
+        ref client_id,
+        client_type,
+        protocol_version,
+        ref capabilities,
+        ref auth,
+        ref device,
+        ref invite,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    let reject = HelloRejections {
+        evolvable: capabilities
+            .as_ref()
+            .and_then(|caps| caps.evolvable_hello_rejection)
+            .unwrap_or(false),
+        framed: auth.is_some()
+            || capabilities
+                .as_ref()
+                .and_then(|caps| caps.hello_rejection)
+                .unwrap_or(false),
+        offered: if invite.is_some() {
+            "invite"
+        } else if device.is_some() {
+            "device_key"
+        } else if matches!(auth, Some(HelloAuth::Password { .. })) {
+            "password"
+        } else {
+            "unprotected"
+        },
+    };
+    if protocol_version < WS_PROTOCOL_VERSION {
+        let refusal = Refusal {
+            reason: "incompatible_protocol".to_owned(),
+            message: None,
+            action: None,
+        };
+        reject.send(outbound, services, None, refusal).await;
+        return false;
+    }
+    let client_id = client_id.as_str().trim();
+    if client_id.is_empty() {
+        send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
+        return false;
+    }
+    // The reserved namespace is available only on the corresponding
+    // daemon-bound socket. A hello alone never grants plugin identity.
+    if client_id.strip_prefix("plugin:") != ctx.plugin_id.as_ref().map(PluginId::as_str) {
+        send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
+        return false;
+    }
+    let device = match proof {
+        Some(Ok(device)) => Some(device),
+        Some(Err(denied)) => {
+            reject.deny(outbound, services, denied).await;
+            return false;
+        }
+        // Whoever was admitted already has nothing to prove.
+        None if connection.admission.parent.is_some()
+            || ctx.plugin_id.is_some()
+            || matches!(auth, Some(HelloAuth::LocalCredential { .. })) =>
+        {
+            None
+        }
+        None => {
+            let named = device.as_deref().filter(|_| {
+                connection.admission.pre_admitted.is_none()
+                    || matches!(auth, Some(HelloAuth::Password { .. }))
+            });
+            if let Some(named) = named {
+                let able = capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.extra.get(DEVICE_AUTH_CAPABILITY))
+                    == Some(&Value::Bool(true));
+                let named = named.clone();
+                match Challenge::new(message, &named, client_type, able) {
+                    Ok(challenge) => {
+                        let frame = challenge.frame(services);
+                        connection.challenge = Some(challenge);
+                        return send_outbound(outbound, &frame).await;
+                    }
+                    Err(denied) => {
+                        reject.deny(outbound, services, denied).await;
+                        return false;
+                    }
+                }
+            }
+            None
+        }
+    };
+    let WSInboundMessage::Hello {
+        client_id,
+        client_info,
+        app_version,
+        capabilities,
+        auth,
+        session_permissions,
+        routed,
+        producer,
+        host_link,
+        invite,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    let client_id = client_id.as_str().trim();
+    let evict = connection
+        .evict
+        .take()
+        .expect("only the first hello registers");
+    let id = ctx.connection_id();
+    let key =
+        |method, principal: &_| crate::services::clients::Key::new(method, client_id, principal);
+    let (method, principal, current) =
+        if let Some((parent, method, principal)) = connection.admission.parent.clone() {
+            let key = key(method, &principal);
+            let password = &services.password;
+            let current = password.register_child(parent, id, key, method, evict);
+            (method, principal, current)
+        } else {
+            let admitted = if ctx.plugin_id.is_some() {
+                Ok(admission::Admitted {
+                    method: AuthMethod::Plugin,
+                    principal: Principal::owner(None),
+                    hash: None,
+                })
+            } else {
+                let offer = Offer {
+                    pre_admitted: connection.admission.pre_admitted.take(),
+                    auth,
+                    invite,
+                };
+                admission::resolve(services, offer, device).await
+            };
+            let admission::Admitted {
+                method,
+                principal,
+                hash,
+            } = match admitted {
+                Ok(admitted) => admitted,
+                Err(denied) => {
+                    reject.deny(outbound, services, denied).await;
+                    return false;
+                }
+            };
+            let key = key(method, &principal);
+            let password = &services.password;
+            let current = password.register(id, key, method, hash.as_deref(), evict);
+            (method, principal, current)
+        };
+    let account = services.password.access.account(&principal.account_id);
+    let Some(account) = account.filter(|_| current) else {
+        // The password or the account changed in the meantime.
+        let reason = match method {
+            AuthMethod::Password | AuthMethod::HeaderBearer => "incorrect_password",
+            AuthMethod::DeviceKey => "invalid_credential",
+            _ if services.password.configured() => "password_required",
+            _ => "auth_required",
+        };
+        let refusal = Refusal {
+            reason: reason.to_owned(),
+            message: None,
+            action: None,
+        };
+        reject
+            .send(outbound, services, Some(method.name()), refusal)
+            .await;
+        return false;
+    };
+    let permissions = effective_permissions(
+        server_info,
+        &account.permissions,
+        session_permissions.as_deref(),
+    );
+    let resumed = services.clients.resumable(&key(method, &principal));
+    let was_resumed = resumed.is_some();
+    let (session_id, session_limits) = resumed.unzip();
+    // The plugins themselves never wait for each other to connect. The local credential
+    // stays a way in when a plugin locks everyone out.
+    let admission = if matches!(method, AuthMethod::Plugin | AuthMethod::LocalCredential) {
+        Admission::unlimited(permissions)
+    } else {
+        let device = principal.device.as_ref();
+        let credential_id = device.and_then(|device| {
+            let access = &services.password.access;
+            access.credential(&principal.account_id, &device.public_key_b64)
+        });
+        let admitted = services.plugin.admit(
+            &services.network,
+            ctx.local_endpoint,
+            Connecting {
+                account: Caller::account(account.clone()),
+                method,
+                credential_id,
+                session_id,
+            },
+            permissions,
+        );
+        match admitted.await {
+            Ok(admission) => admission.resume(session_limits.unwrap_or_default()),
+            Err(refusal) => {
+                reject
+                    .send(outbound, services, Some(method.name()), refusal)
+                    .await;
+                return false;
+            }
+        }
+    };
+    let Admission {
+        permissions: negotiated_permissions,
+        limits,
+    } = admission;
+    let mut info = server_info.clone();
+    if method != AuthMethod::Plugin {
+        info.source_id = Some(principal.account_id.clone());
+    }
+    ctx.set_principal(principal, Arc::clone(&services.password.access));
+    ctx.set_auth_method(method);
+    ctx.set_client_id(client_id.to_owned());
+    ctx.set_owned_subscriptions(
+        capabilities
+            .as_ref()
+            .and_then(|caps| caps.extra.get(OWNED_SUBSCRIPTIONS_CAPABILITY))
+            == Some(&Value::Bool(true)),
+    );
+    set_delivery_capabilities(ctx, capabilities.as_deref());
+    let config = FrameTransportConfig {
+        chunking: capabilities
+            .as_ref()
+            .and_then(|caps| caps.binary_chunking_v1)
+            == Some(true),
+        codec: select_frame_codec(
+            server_info
+                .features
+                .as_ref()
+                .and_then(|features| features.frame_codecs.as_deref())
+                .unwrap_or_default(),
+            capabilities
+                .as_ref()
+                .and_then(|caps| caps.frame_codecs.as_deref())
+                .unwrap_or_default(),
+        ),
+        max_frame_bytes: DAEMON_OUTBOUND_FRAME_BYTES,
+        ..FrameTransportConfig::plain()
+    };
+    let server_info = encode_server_info(
+        server_info,
+        &negotiated_permissions,
+        services.password.configured(),
+        ctx.hosts.hello(&info, routed, producer),
+        ctx.current_account(),
+    );
+    let Some(attachment) = services.password.attach(
+        ctx,
+        crate::services::clients::Identity {
+            client_id: client_id.to_owned(),
+            via_session_id: connection.admission.via_session_id.take(),
+            host_link: connection.admission.parent.is_none() && host_link == Some(true),
+            client_type,
+            client_info,
+            app_version,
+            peer_ip: connection.admission.peer_ip,
+            user_agent: connection.admission.user_agent.take(),
+            permissions: negotiated_permissions.clone(),
+            limits,
+        },
+    ) else {
+        return false;
+    };
+    connection.client = Some(attachment);
+    connection.limits = ctx.session_limits().cloned();
+    ctx.set_effective_permissions(negotiated_permissions);
+    services.plugin.admitted(ctx, was_resumed);
+    // Queue server_info before a concurrent observer can send this
+    // connection its initial checkout snapshot.
+    let send_hello = outbound.send_server_info(server_info, config.clone());
+    if !services
+        .agent
+        .register_agent_event_connection(ctx, send_hello)
+        .await
+    {
+        return false;
+    }
+    connection.decoder = FrameDecoder::new(config);
+    if !ctx.owned_subscriptions()
+        && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
+        && let Some(value) = capabilities
+            .as_ref()
+            .and_then(|caps| caps.browser_host.as_ref())
+        && let Ok(host) =
+            serde_json::from_value::<paseo_protocol::BrowserHostCapability>(value.clone())
+    {
+        services
+            .browser
+            .register(
+                ctx,
+                host.into_request(uuid::Uuid::new_v4().to_string()),
+                false,
+            )
+            .await;
+    }
+    services.workspace.register_script_source(ctx);
+    services.workspace.register_setup_source(
+        ctx,
+        capabilities
+            .as_ref()
+            .and_then(|caps| caps.extra.get("workspace_setup_observation"))
+            == Some(&Value::Bool(true)),
+        capabilities
+            .as_ref()
+            .and_then(|caps| caps.extra.get("workspace_setup_blocked"))
+            == Some(&Value::Bool(true)),
+    );
+    services.agent.bind_provider_events(&services.events);
+    let checkout = ctx.receives_implicit_checkout_updates();
+    // Legacy sources also receive daemon_config_changed and plugin statuses without a subscription.
+    if !ctx.owned_subscriptions()
+        || ctx.receives_implicit_project_updates()
+        || ctx.receives_implicit_provider_updates()
+        || checkout
+    {
+        services.events.register(ctx);
+    }
+    if checkout {
+        services.workspace.kick_observer();
+    }
+    true
 }
 
 async fn handle_text_message(
@@ -2230,248 +2593,45 @@ async fn handle_text_message(
         read.data
     });
     match inbound {
-        Ok(WSInboundMessage::Hello {
-            client_id,
-            client_type,
-            client_info,
-            app_version,
-            protocol_version,
-            capabilities,
-            auth,
-            session_permissions,
-            routed,
-            producer,
-            host_link,
-        }) => {
-            if connection.client.is_some() {
+        Ok(hello @ WSInboundMessage::Hello { .. }) => {
+            if connection.client.is_some() || connection.challenge.is_some() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
                 return false;
             }
-            let reject = HelloRejections {
-                evolvable: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.evolvable_hello_rejection)
-                    .unwrap_or(false),
-                framed: auth.is_some()
-                    || capabilities
-                        .as_ref()
-                        .and_then(|caps| caps.hello_rejection)
-                        .unwrap_or(false),
-                offered: if auth.is_some() {
-                    AuthMethod::Password
-                } else {
-                    AuthMethod::Unprotected
-                },
-            };
-            if protocol_version < WS_PROTOCOL_VERSION {
-                let refusal = Refusal {
-                    reason: "incompatible_protocol".to_owned(),
-                    message: None,
-                    action: None,
-                };
-                reject.send(outbound, services, None, refusal).await;
-                return false;
-            }
-            let client_id = client_id.as_str().trim();
-            if client_id.is_empty() {
-                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
-                return false;
-            }
-            // The reserved namespace is available only on the corresponding
-            // daemon-bound socket. A hello alone never grants plugin identity.
-            if client_id.strip_prefix("plugin:") != ctx.plugin_id.as_ref().map(PluginId::as_str) {
-                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
-                return false;
-            }
-            let supplied = auth.is_some() || connection.admission.pre_admitted.is_some();
-            let evict = connection
-                .evict
-                .take()
-                .expect("only the first hello registers");
-            let id = ctx.connection_id();
-            let key = |method| crate::services::clients::Key::new(method, client_id);
-            let admitted = if let Some((parent, method)) = connection.admission.parent {
-                services
-                    .password
-                    .register_child(parent, id, key(method), evict)
-                    .then_some(method)
-            } else {
-                let resolved = if ctx.plugin_id.is_some() {
-                    Some((AuthMethod::Plugin, None))
-                } else {
-                    match admission::resolve(
-                        services,
-                        connection.admission.pre_admitted.take(),
-                        auth,
-                    )
-                    .await
-                    {
-                        Ok(resolved) => resolved,
-                        Err(_) => {
-                            let (code, reason) = admission::THROTTLED;
-                            send_close(outbound, code, reason).await;
-                            return false;
-                        }
-                    }
-                };
-                resolved.and_then(|(method, hash)| {
-                    services
-                        .password
-                        .register(id, key(method), hash.as_deref(), evict)
-                        .then_some(method)
-                })
-            };
-            let Some(method) = admitted else {
-                let reason = if supplied {
-                    "incorrect_password"
-                } else {
-                    "password_required"
-                };
-                let refusal = Refusal {
-                    reason: reason.to_owned(),
-                    message: None,
-                    action: None,
-                };
-                reject.send(outbound, services, None, refusal).await;
-                return false;
-            };
-            let permissions = effective_permissions(server_info, session_permissions.as_deref());
-            let resumed = services.clients.resumable(&key(method));
-            let was_resumed = resumed.is_some();
-            let (session_id, session_limits) = resumed.unzip();
-            // The plugins themselves never wait for each other to connect. The local credential
-            // stays a way in when a plugin locks everyone out.
-            let admission = if matches!(method, AuthMethod::Plugin | AuthMethod::LocalCredential) {
-                Admission::unlimited(permissions)
-            } else {
-                let admitted = services.plugin.admit(
-                    &services.network,
-                    ctx.local_endpoint,
-                    method,
-                    session_id,
-                    permissions,
-                );
-                match admitted.await {
-                    Ok(admission) => admission.resume(session_limits.unwrap_or_default()),
-                    Err(refusal) => {
-                        reject.send(outbound, services, Some(method), refusal).await;
-                        return false;
-                    }
-                }
-            };
-            let Admission {
-                permissions: negotiated_permissions,
-                limits,
-            } = admission;
-            ctx.set_auth_method(method);
-            ctx.set_client_id(client_id.to_owned());
-            ctx.set_owned_subscriptions(
-                capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.extra.get(OWNED_SUBSCRIPTIONS_CAPABILITY))
-                    == Some(&Value::Bool(true)),
-            );
-            set_delivery_capabilities(ctx, capabilities.as_deref());
-            let config = FrameTransportConfig {
-                chunking: capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.binary_chunking_v1)
-                    == Some(true),
-                codec: select_frame_codec(
-                    server_info
-                        .features
-                        .as_ref()
-                        .and_then(|features| features.frame_codecs.as_deref())
-                        .unwrap_or_default(),
-                    capabilities
-                        .as_ref()
-                        .and_then(|caps| caps.frame_codecs.as_deref())
-                        .unwrap_or_default(),
-                ),
-                max_frame_bytes: DAEMON_OUTBOUND_FRAME_BYTES,
-                ..FrameTransportConfig::plain()
-            };
-            let server_info = encode_server_info(
+            let hello = receive_hello(
+                hello,
+                None,
+                connection,
                 server_info,
-                &negotiated_permissions,
-                services.password.configured(),
-                ctx.hosts.hello(server_info, routed, producer),
-            );
-            let Some(attachment) = services.password.attach(
+                outbound,
+                services,
                 ctx,
-                crate::services::clients::Identity {
-                    client_id: client_id.to_owned(),
-                    via_session_id: connection.admission.via_session_id.take(),
-                    host_link: connection.admission.parent.is_none() && host_link == Some(true),
-                    client_type,
-                    client_info,
-                    app_version,
-                    peer_ip: connection.admission.peer_ip,
-                    user_agent: connection.admission.user_agent.take(),
-                    permissions: negotiated_permissions.clone(),
-                    limits,
-                },
-            ) else {
+            );
+            Box::pin(hello).await
+        }
+        Ok(WSInboundMessage::HelloProof { signature_b64, .. }) => {
+            let Some(challenge) = connection.challenge.take() else {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello.proof").await;
                 return false;
             };
-            connection.client = Some(attachment);
-            connection.limits = ctx.session_limits().cloned();
-            ctx.set_effective_permissions(negotiated_permissions);
-            services.plugin.admitted(ctx, was_resumed);
-            // Queue server_info before a concurrent observer can send this
-            // connection its initial checkout snapshot.
-            let send_hello = outbound.send_server_info(server_info, config.clone());
-            if !services
-                .agent
-                .register_agent_event_connection(ctx, send_hello)
-                .await
-            {
-                return false;
-            }
-            connection.decoder = FrameDecoder::new(config);
-            if !ctx.owned_subscriptions()
-                && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
-                && let Some(value) = capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.browser_host.as_ref())
-                && let Ok(host) =
-                    serde_json::from_value::<paseo_protocol::BrowserHostCapability>(value.clone())
-            {
-                services
-                    .browser
-                    .register(
-                        ctx,
-                        host.into_request(uuid::Uuid::new_v4().to_string()),
-                        false,
-                    )
-                    .await;
-            }
-            services.workspace.register_script_source(ctx);
-            services.workspace.register_setup_source(
+            let proof = challenge.answered(services, &signature_b64).then_some(());
+            let proof = proof.map(|()| challenge.device).ok_or_else(|| {
+                Denied::refused(
+                    "invalid_credential",
+                    "Device signature verification failed",
+                    "device_key",
+                )
+            });
+            let hello = receive_hello(
+                challenge.hello,
+                Some(proof),
+                connection,
+                server_info,
+                outbound,
+                services,
                 ctx,
-                capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.extra.get("workspace_setup_observation"))
-                    == Some(&Value::Bool(true)),
-                capabilities
-                    .as_ref()
-                    .and_then(|caps| caps.extra.get("workspace_setup_blocked"))
-                    == Some(&Value::Bool(true)),
             );
-            services.agent.bind_provider_events(&services.events);
-            let checkout = ctx.receives_implicit_checkout_updates();
-            // Legacy sources also receive daemon_config_changed and plugin statuses without a subscription.
-            if !ctx.owned_subscriptions()
-                || ctx.receives_implicit_project_updates()
-                || ctx.receives_implicit_provider_updates()
-                || checkout
-            {
-                services.events.register(ctx);
-            }
-            if checkout {
-                services.workspace.kick_observer();
-            }
-            true
+            Box::pin(hello).await
         }
         Ok(WSInboundMessage::Ping) => {
             if connection.client.is_none() {

@@ -10443,7 +10443,7 @@ async fn flush_agent_queue(
             }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
-        let sender = plugin_events::queued_caller(&items);
+        let sender = plugin_events::queued_caller(&inner, &items);
         if let Some(switch) = submitted[0].provider_switch.take() {
             // Opening the provider can outlast the sender's wait.
             if let Some(done) = ack.take() {

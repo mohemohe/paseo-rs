@@ -97,7 +97,7 @@ fn confirm(state: &mut State) {
     launch(state, &link.url);
 }
 
-fn launch(state: &mut State, url: &str) {
+pub(crate) fn launch(state: &mut State, url: &str) {
     if !state.live_mode {
         state
             .outgoing_actions

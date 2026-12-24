@@ -19,10 +19,10 @@ mod transport;
 use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use paseo_core::device_key::DeviceKey;
 use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
-use paseo_protocol::HelloAuth;
 use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame, diff_frame_slot};
 use paseo_protocol::frame_transport::{
     FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage, WireFrame,
@@ -49,6 +49,7 @@ use paseo_protocol::{
     WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
     encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
 };
+use paseo_protocol::{DeviceKeyAlgorithm, HelloAuth, HelloDevice, InviteToken};
 use paseo_protocol::{
     OptionalNullable, PluginId, PluginRpcInvokeRequestPayload, PluginRpcSubscribeRequestPayload,
 };
@@ -123,6 +124,9 @@ pub struct ClientIdentity {
     /// Override system trust for TLS connections, including reconnects using this identity.
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
     pub password: Option<String>,
+    /// Prove the key of this device along with a password too, so that the daemon remembers it.
+    /// Without one the key is the way to sign in, and always goes along.
+    pub enroll_device: bool,
     #[doc(hidden)]
     pub ssh_program: Option<std::path::PathBuf>,
     /// Override the default codec offer, including on local connections.
@@ -161,6 +165,7 @@ impl ClientIdentity {
             client_id_file_name: client_id_file_name.into(),
             timeline_rewind_operations: false,
             password: None,
+            enroll_device: false,
             tls_config: None,
             ssh_program: None,
             frame_codecs: None,
@@ -177,6 +182,12 @@ fn client_display_name(identity: &ClientIdentity) -> String {
 pub enum ClientError {
     PasswordRequired,
     IncorrectPassword,
+    /// The daemon refused the connection. It would refuse the next one the same way.
+    Rejected {
+        reason: String,
+        message: String,
+        action: Option<RejectionAction>,
+    },
     Connect {
         message: String,
     },
@@ -208,6 +219,42 @@ pub enum ClientError {
         code: Option<String>,
         message: String,
     },
+}
+
+/// A web page that helps with a refused connection, like one to sign in on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectionAction {
+    pub url: String,
+    pub label: Option<String>,
+}
+
+impl RejectionAction {
+    /// Newer daemons may offer other things.
+    fn read(action: &Value) -> Option<Self> {
+        let url = action["url"].as_str()?;
+        let web = ["https://", "http://"].iter().any(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        });
+        (action["type"] == "open_url" && web).then(|| Self {
+            url: url.to_owned(),
+            label: action["label"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// Upstream `describeHelloRejection`.
+fn describe_rejection(reason: &str) -> String {
+    match reason {
+        "incompatible_protocol" => "Incompatible protocol version",
+        "auth_required" => "Authentication required",
+        "invalid_credential" => "Device credential rejected",
+        "invalid_invite" => "Invalid invite",
+        "invite_expired" => "Invite expired",
+        "account_revoked" => "Account revoked",
+        _ => return format!("Connection refused ({reason})"),
+    }
+    .to_owned()
 }
 
 impl ClientError {
@@ -244,7 +291,8 @@ impl fmt::Display for ClientError {
         match self {
             Self::PasswordRequired => formatter.write_str("daemon requires a password"),
             Self::IncorrectPassword => formatter.write_str("incorrect daemon password"),
-            Self::Connect { message }
+            Self::Rejected { message, .. }
+            | Self::Connect { message }
             | Self::Protocol { message }
             | Self::Timeout { message }
             | Self::Closed { message }
@@ -1027,9 +1075,9 @@ impl DaemonClient {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
-        let auth = resolve_auth(&endpoint, identity, client_home);
+        let proof = resolve_proof(&endpoint, identity, client_home)?;
         let mut client =
-            Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity)
+            Self::connect_and_hello(&endpoint, &client_id, proof, timeout_duration, identity)
                 .await?;
         if !server_feature(client.server_info(), "connectedHosts") {
             return Err(ClientError::protocol(
@@ -1087,10 +1135,10 @@ impl DaemonClient {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
-        let auth = resolve_auth(&endpoint, identity, client_home);
+        let proof = resolve_proof(&endpoint, identity, client_home)?;
         timeout(timeout_duration, async {
             let mut client =
-                Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity)
+                Self::connect_and_hello(&endpoint, &client_id, proof, timeout_duration, identity)
                     .await?;
             let Some(server_id) = destination else {
                 return Ok(client);
@@ -1107,7 +1155,7 @@ impl DaemonClient {
             client.route = Some(Box::new(Route::new(opened.route_id)));
             // Credentials are for the carrier only. B inherits A's authenticated host link.
             let codecs = advertised_codecs(identity, false);
-            let hello = upstream_hello(&client_id, identity, None, &codecs);
+            let hello = upstream_hello(&client_id, identity, &Proof::default(), &codecs);
             client.write_message(hello).await?;
             loop {
                 match client.read_live_frame().await? {
@@ -1144,11 +1192,11 @@ impl DaemonClient {
     async fn connect_and_hello(
         endpoint: &crate::DaemonEndpoint,
         client_id: &str,
-        auth: Option<HelloAuth>,
+        proof: Proof,
         request_timeout: Duration,
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
-        let password = match &auth {
+        let password = match &proof.auth {
             Some(HelloAuth::Password { password }) => Some(password.as_str()),
             _ => None,
         };
@@ -1158,10 +1206,10 @@ impl DaemonClient {
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
         let password_supplied = password.is_some();
-        let authenticated = auth.is_some();
+        let authenticated = proof.auth.is_some() || proof.invite.is_some();
         let socket = crate::transport::open(endpoint, password, identity, config).await?;
         let codecs = advertised_codecs(identity, endpoint.local);
-        let hello = upstream_hello(client_id, identity, auth, &codecs);
+        let hello = upstream_hello(client_id, identity, &proof, &codecs);
         let (mut writer, mut reader) = socket.split();
         let hello_text = encode_ws_inbound(&hello)
             .map_err(|error| ClientError::protocol(format!("failed to encode hello: {error}")))?;
@@ -1213,25 +1261,47 @@ impl DaemonClient {
                                 shared: None,
                             });
                         }
+                        WSOutboundMessage::HelloChallenge {
+                            nonce,
+                            daemon_public_key_b64,
+                            server_id,
+                        } => {
+                            let device = proof.device.as_ref().ok_or_else(|| {
+                                ClientError::protocol("unexpected device challenge")
+                            })?;
+                            let signed = paseo_protocol::device_auth_transcript(
+                                server_id.as_deref().unwrap_or_default(),
+                                &daemon_public_key_b64,
+                                &nonce,
+                            );
+                            let answer = encode_ws_inbound(&WSInboundMessage::HelloProof {
+                                alg: DeviceKeyAlgorithm::Ed25519,
+                                signature_b64: device.sign_b64(&signed),
+                            })
+                            .map_err(|error| {
+                                ClientError::protocol(format!("failed to encode proof: {error}"))
+                            })?;
+                            writer.send(Message::text(answer)).await.map_err(|error| {
+                                ClientError::connect(format!("failed to send proof: {error}"))
+                            })?;
+                        }
                         WSOutboundMessage::HelloRejected {
-                            reason, message, ..
+                            reason,
+                            message,
+                            action,
+                            ..
                         } => {
                             match reason.as_str() {
                                 "password_required" => return Err(ClientError::PasswordRequired),
                                 "incorrect_password" => return Err(ClientError::IncorrectPassword),
                                 _ => {}
                             }
-                            let detail = message.unwrap_or_else(|| {
-                                if authenticated {
-                                    "authentication rejected".to_owned()
-                                } else {
-                                    reason.into_string()
-                                }
+                            return Err(ClientError::Rejected {
+                                message: message
+                                    .unwrap_or_else(|| describe_rejection(reason.as_str())),
+                                reason: reason.into_string(),
+                                action: action.as_ref().and_then(RejectionAction::read),
                             });
-                            return Err(ClientError::connect(format!(
-                                "daemon rejected the {display_name} hello: {detail}",
-                                display_name = client_display_name(identity)
-                            )));
                         }
                         WSOutboundMessage::Pong => {}
                         WSOutboundMessage::Session { .. } => {}
@@ -3358,9 +3428,9 @@ fn classify_response_frame(
                     SessionOutboundMessage::AgentPermissionResolved { payload },
                 )),
                 WSOutboundMessage::Session { message } => Ok(ResponseFrame::Matched(message)),
-                WSOutboundMessage::Pong | WSOutboundMessage::HelloRejected { .. } => {
-                    Ok(ResponseFrame::Unrelated)
-                }
+                WSOutboundMessage::Pong
+                | WSOutboundMessage::HelloChallenge { .. }
+                | WSOutboundMessage::HelloRejected { .. } => Ok(ResponseFrame::Unrelated),
             }
         }
         // Events such as agent_permission_resolved carry their own requestId.
@@ -3602,6 +3672,50 @@ impl DaemonClient {
     }
 }
 
+/// What a client signs in with.
+#[derive(Default)]
+struct Proof {
+    auth: Option<HelloAuth>,
+    device: Option<DeviceKey>,
+    invite: Option<String>,
+}
+
+fn resolve_proof(
+    endpoint: &crate::DaemonEndpoint,
+    identity: &ClientIdentity,
+    home: &Path,
+) -> Result<Proof, ClientError> {
+    let invite = endpoint.invite.clone();
+    // An invitation is for an account of its own, not for the owner of this machine.
+    let auth = resolve_auth(endpoint, identity, home)
+        .filter(|auth| invite.is_none() || matches!(auth, HelloAuth::Password { .. }));
+    let proves = match &auth {
+        None => true,
+        Some(HelloAuth::Password { .. }) => invite.is_some() || identity.enroll_device,
+        Some(HelloAuth::LocalCredential { .. }) => false,
+    };
+    let device = match proves.then(|| DeviceKey::load_or_create(home)).transpose() {
+        Ok(device) => device,
+        Err(error) if invite.is_some() => {
+            return Err(ClientError::connect(format!(
+                "failed to read the key of this device: {error}"
+            )));
+        }
+        // Open daemons and those that know the password take the client without it.
+        Err(error) => {
+            if let Some(warn) = &identity.warning_sink {
+                warn(&format!("failed to read the key of this device: {error}"));
+            }
+            None
+        }
+    };
+    Ok(Proof {
+        auth,
+        device,
+        invite,
+    })
+}
+
 pub(crate) fn resolve_auth(
     endpoint: &crate::DaemonEndpoint,
     identity: &ClientIdentity,
@@ -3654,10 +3768,26 @@ fn negotiated_frames(info: &ServerInfoStatusPayload, offered: &[String]) -> Fram
 fn upstream_hello(
     client_id: &str,
     identity: &ClientIdentity,
-    auth: Option<HelloAuth>,
+    proof: &Proof,
     codecs: &[String],
 ) -> WSInboundMessage {
+    let info = client_info(identity);
+    let device = proof.device.as_ref().map(|key| {
+        Box::new(HelloDevice {
+            alg: DeviceKeyAlgorithm::Ed25519,
+            public_key_b64: key.public_key_b64().to_owned(),
+            label: info.name.clone(),
+        })
+    });
+    let mut capabilities = default_capabilities(identity, codecs);
+    if device.is_some() {
+        capabilities
+            .extra
+            .insert("device_auth".to_owned(), Value::Bool(true));
+    }
     WSInboundMessage::Hello {
+        device,
+        invite: proof.invite.clone().map(InviteToken),
         session_permissions: None,
         routed: None,
         host_link: None,
@@ -3670,10 +3800,10 @@ fn upstream_hello(
         }),
         client_type: identity.client_type,
         protocol_version: WS_PROTOCOL_VERSION,
-        auth,
+        auth: proof.auth.clone(),
         app_version: Some(identity.app_version.clone()),
-        client_info: Some(Box::new(client_info(identity))),
-        capabilities: Some(Box::new(default_capabilities(identity, codecs))),
+        client_info: Some(Box::new(info)),
+        capabilities: Some(Box::new(capabilities)),
     }
 }
 
@@ -3934,10 +4064,14 @@ mod tests {
             crate::parse_daemon_endpoint("tcp://example.invalid:1234?password=query").unwrap();
         let home = tempfile::tempdir().unwrap();
         let hello = |auth| {
+            let proof = Proof {
+                auth,
+                ..Default::default()
+            };
             serde_json::to_value(upstream_hello(
                 "id",
                 &identity,
-                auth,
+                &proof,
                 &advertised_codecs(&identity, endpoint.local),
             ))
             .unwrap()
@@ -3961,7 +4095,7 @@ mod tests {
         assert!(advertised_codecs(&identity, true).is_empty());
     }
     fn hello_json(identity: &ClientIdentity) -> serde_json::Value {
-        serde_json::to_value(upstream_hello("client-1", identity, None, &[]))
+        serde_json::to_value(upstream_hello("client-1", identity, &Proof::default(), &[]))
             .expect("hello serializes")
     }
 

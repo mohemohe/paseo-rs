@@ -5,6 +5,7 @@ use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient};
 use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target};
 use crate::output::CliError;
 
+pub mod access;
 pub mod agent;
 mod agent_activity;
 pub mod agent_support;
@@ -87,6 +88,7 @@ pub fn root_command() -> Command {
                 .global(true)
                 .action(ArgAction::SetTrue),
         )
+        .subcommand(access::command())
         .subcommand(agent::command())
         .subcommands(agent::shortcut_commands())
         .subcommand(daemon::command())

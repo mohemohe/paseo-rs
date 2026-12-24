@@ -55,7 +55,10 @@ fn transform_hello(frame: Message, parent: &str) -> Result<Message, Error> {
     let client = hello["clientId"].as_str().ok_or_else(invalid)?;
     hello["clientId"] = json!(session::identity("link", &[parent, client]));
     hello["routed"] = json!(true);
-    hello.as_object_mut().unwrap().remove("auth");
+    // The parent authenticated already.
+    for proof in ["auth", "device", "invite"] {
+        hello.as_object_mut().unwrap().remove(proof);
+    }
     Ok(Message::text(hello.to_string()))
 }
 
@@ -77,7 +80,7 @@ fn spawn_socket(endpoint: Endpoint, services: Arc<DaemonServices>) {
     let signals = ctx.hosts.signals();
     let (client, ceiling) = ctx.host_identity();
     let mut info = services.server_info().clone();
-    let parent = json!([info.source_id, client]).to_string();
+    let parent = json!([ctx.principal().account_id, client]).to_string();
     info.permissions = Some(ceiling);
     let failure = Arc::new(OnceLock::new());
     let read_failure = failure.clone();

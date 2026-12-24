@@ -326,12 +326,7 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
         .h_full()
         .fill(t.surface0)
         .child(header)
-        .children(
-            state
-                .visible_error
-                .as_ref()
-                .map(|e| super::error_banner(e, t)),
-        )
+        .children(super::error_banner(state, t))
         .children(
             (!state.live_mode || state.history_controls.search_supported).then(|| {
                 el().key("history-search")

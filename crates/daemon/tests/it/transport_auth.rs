@@ -322,6 +322,29 @@ async fn retain_idle_session(addr: std::net::SocketAddr, observer: &mut ClientWe
     idle_id
 }
 
+/// The password was a way to sign in under access control, which stays on without it.
+async fn check_stays_protected_until_opened(
+    addr: std::net::SocketAddr,
+    local: &mut ClientWebSocket,
+) {
+    let mut stranger = valid_hello();
+    stranger["capabilities"] = json!({"evolvable_hello_rejection":true});
+    let mut stranger = connect_with_hello_message(addr, stranger).await;
+    assert_eq!(
+        receive_close(&mut stranger).await,
+        (4401, "Authentication required".into())
+    );
+    http_status(addr, None, 401).await;
+    request(
+        local,
+        json!({"type":"access.policy.set.request","requestId":"open","mode":"open"}),
+        "access.policy.set.response",
+    )
+    .await;
+    let mut fresh = connect_with_hello(addr).await;
+    check_info(&receive_text(&mut fresh).await, false, false);
+}
+
 #[tokio::test]
 async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     let home = protected_home();
@@ -363,8 +386,7 @@ async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     fs::write(home.path().join("config.json"), "{}").unwrap();
     reload(&mut local).await;
     assert_alive(&mut new).await;
-    let mut fresh = connect_with_hello(addr).await;
-    check_info(&receive_text(&mut fresh).await, false, false);
+    check_stays_protected_until_opened(addr, &mut local).await;
     shutdown_cleanly(handle).await;
 }
 
@@ -544,8 +566,7 @@ async fn setting_and_removing_password_preserves_local_session() {
     );
     check_info_update(&mut watcher, &sub["subscriptionId"], false).await;
     assert!(persisted(&home).pointer("/daemon/auth/password").is_none());
-    let mut fresh = connect_with_hello(addr).await;
-    check_info(&receive_text(&mut fresh).await, false, false);
+    check_stays_protected_until_opened(addr, &mut local).await;
     shutdown_cleanly(handle).await;
 }
 

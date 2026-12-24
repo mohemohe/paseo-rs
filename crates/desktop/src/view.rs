@@ -38,7 +38,8 @@ use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 pub(crate) use composer::COMPOSER_INPUT_KEY;
 
-use crate::state::{Page, State, VisibleError, dismiss_error};
+use crate::i18n::tr;
+use crate::state::{Page, State, dismiss_error};
 use crate::theme::{self, Theme, metrics, type_scale};
 
 /// Keep the original keys in an unsplit workspace. Rune resolves layout reads and
@@ -576,12 +577,7 @@ fn plugin_screen(
         .h_full()
         .fill(t.surface0)
         .child(header)
-        .children(
-            state
-                .visible_error
-                .as_ref()
-                .map(|error| error_banner(error, t)),
-        )
+        .children(error_banner(state, t))
         .children(body)
 }
 
@@ -644,11 +640,53 @@ pub(crate) fn action_button(
     }
 }
 
-/// The recoverable error banner shown above the active content.
-pub(crate) fn error_banner(error: &VisibleError, t: &Theme) -> El {
-    let label = format!("{}: {}", error.title, error.message);
+/// The banner above the active content: the latest error, or else the offer of a host that refused the connection.
+pub(crate) fn error_banner(state: &State, t: &Theme) -> Option<El> {
+    if let Some(error) = &state.visible_error {
+        return Some(banner(
+            "visible-error",
+            &error.title,
+            &error.message,
+            None,
+            t,
+            dismiss_error,
+        ));
+    }
+    let refusal = state.refusal.as_ref()?;
+    let lang = state.settings.lang();
+    let label = refusal.action.label.as_deref();
+    let label = label.unwrap_or_else(|| tr(lang, "サインイン"));
+    let url = refusal.action.url.clone();
+    let open = action_button(
+        "refusal-action",
+        label,
+        label,
+        true,
+        t.accent,
+        t.accent_foreground,
+        move |state, _| crate::external_links::launch(state, &url),
+    );
+    Some(banner(
+        "host-refusal",
+        tr(lang, "ホストに接続できません"),
+        &refusal.message,
+        Some(open),
+        t,
+        |state| state.refusal = None,
+    ))
+}
+
+fn banner(
+    key: &'static str,
+    title: &str,
+    message: &str,
+    action: Option<El>,
+    t: &Theme,
+    dismiss: fn(&mut State),
+) -> El {
+    let label = format!("{title}: {message}");
     row()
-        .key("visible-error")
+        .key(key)
         .role("alert")
         .label(label)
         .w_full()
@@ -665,18 +703,19 @@ pub(crate) fn error_banner(error: &VisibleError, t: &Theme) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(error.title.clone())
+                    text(title.to_owned())
                         .font(type_scale::base_medium())
                         .color(t.foreground),
                 )
                 .child(
-                    text(error.message.clone())
+                    text(message.to_owned())
                         .font(type_scale::base())
                         .color(t.foreground_muted)
                         .w_full()
                         .wrap(),
                 ),
         )
+        .children(action)
         .child(action_button(
             "dismiss-error",
             "閉じる",
@@ -684,6 +723,6 @@ pub(crate) fn error_banner(error: &VisibleError, t: &Theme) -> El {
             true,
             t.surface2,
             t.foreground,
-            |state, _| dismiss_error(state),
+            move |state, _| dismiss(state),
         ))
 }

@@ -2,17 +2,20 @@
 //! cannot finish authenticating against a hash that was just replaced.
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use paseo_core::auth::{DAEMON_PASSWORD_COST, MAX_PASSWORD_BYTES, bcrypt_hash};
 use paseo_protocol::{
-    DaemonAuthPasswordSetRequest, DaemonAuthPasswordSetResponsePayload, SessionOutboundMessage,
+    DaemonAuthPasswordSetRequest, DaemonAuthPasswordSetResponsePayload, DaemonPermission,
+    SessionOutboundMessage,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::DaemonServices;
-use super::clients::{Attachment, Identity, Key, Registry};
+use super::access::{Access, Actor, PasswordStatus, session::publish};
+use super::clients::{Attachment, Held, Identity, Key, Registry};
+use super::plugin::caller::Caller;
 use crate::router::SessionContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub(crate) enum AuthMethod {
     Unprotected,
     Password,
     HeaderBearer,
+    DeviceKey,
     LocalCredential,
     Plugin,
 }
@@ -29,6 +33,7 @@ impl AuthMethod {
         match self {
             Self::Password => "password",
             Self::HeaderBearer => "header_bearer",
+            Self::DeviceKey => "device_key",
             Self::Unprotected => "unprotected",
             Self::LocalCredential => "local_credential",
             Self::Plugin => "plugin",
@@ -36,14 +41,64 @@ impl AuthMethod {
     }
 }
 
+/// The close code and reason for a connection that has to go.
+pub(crate) type Evict = oneshot::Sender<(u16, &'static str)>;
+
+const AUTH_FAILED: u16 = 4401;
+const RECONNECT: u16 = 1001;
+
 struct Connection {
     session: Key,
-    evict: oneshot::Sender<&'static str>,
+    method: AuthMethod,
+    evict: Evict,
+}
+
+/// The right to a network tunnel. It outlives the connection that asked for it, and ends when
+/// the session of that connection is ended.
+#[derive(Debug)]
+pub(crate) struct TunnelGrant {
+    pub(crate) key: Key,
+    method: AuthMethod,
+    revoked: watch::Sender<bool>,
+}
+
+impl TunnelGrant {
+    pub(crate) fn new(key: Key, method: AuthMethod) -> Self {
+        Self {
+            key,
+            method,
+            revoked: watch::Sender::new(false),
+        }
+    }
+
+    pub(crate) fn revoked(&self) -> watch::Receiver<bool> {
+        self.revoked.subscribe()
+    }
+
+    fn revoke(&self) {
+        self.revoked.send_replace(true);
+    }
 }
 
 struct State {
     hash: Option<String>,
     connections: HashMap<u64, Connection>,
+    tunnels: Vec<Weak<TunnelGrant>>,
+}
+
+impl State {
+    fn revoke_tunnels(&mut self, matches: impl Fn(&TunnelGrant) -> bool) {
+        self.tunnels.retain(|grant| {
+            let Some(grant) = grant.upgrade() else {
+                return false;
+            };
+            let revoked = matches(&grant);
+            if revoked {
+                grant.revoke();
+            }
+            !revoked
+        });
+    }
 }
 
 pub(crate) use super::password_attempts::Throttled;
@@ -53,6 +108,7 @@ pub(crate) struct PasswordStore {
     pub(super) mcp_token: String,
     pub(crate) mcp_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pub(super) clients: Arc<Registry>,
+    pub(crate) access: Arc<Access>,
     managed_by_env: bool,
     state: Mutex<State>,
     pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
@@ -70,23 +126,26 @@ impl PasswordStore {
         bypass: impl FnOnce(&str) -> bool,
     ) -> Result<(), HttpRejection> {
         use tokio_tungstenite::tungstenite::http::StatusCode;
-        let Some(hash) = self.hash() else {
+        let hash = self.hash();
+        if hash.is_none() && !self.access.is_protected() {
             return Ok(());
-        };
+        }
         let mut parts = header.unwrap_or_default().split_ascii_whitespace();
         if let (Some("Bearer"), Some(token), None) = (parts.next(), parts.next(), parts.next()) {
             if bypass(token) {
                 return Ok(());
             }
-            match self.verify(token.to_owned(), &hash).await {
-                Ok(true) => return Ok(()),
-                Err(_) => {
-                    return Err(HttpRejection(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Too many authentication attempts",
-                    ));
+            if let Some(hash) = &hash {
+                match self.verify(token.to_owned(), hash).await {
+                    Ok(true) => return Ok(()),
+                    Err(_) => {
+                        return Err(HttpRejection(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "Too many authentication attempts",
+                        ));
+                    }
+                    Ok(false) => {}
                 }
-                Ok(false) => {}
             }
         }
         Err(HttpRejection(StatusCode::UNAUTHORIZED, "Unauthorized"))
@@ -108,7 +167,12 @@ impl PasswordStore {
                 .and_then(|daemon| daemon.auth)
                 .and_then(|auth| auth.password),
         };
+        let status = PasswordStatus {
+            configured: hash.is_some(),
+            managed_by_env: password.is_some(),
+        };
         Ok(Self {
+            access: Arc::new(Access::open(home, status)?),
             attempts: Default::default(),
             mcp_token: uuid::Uuid::new_v4().to_string(),
             mcp_addr: Default::default(),
@@ -117,6 +181,7 @@ impl PasswordStore {
             state: Mutex::new(State {
                 hash,
                 connections: HashMap::new(),
+                tunnels: Vec::new(),
             }),
             mutations: Arc::default(),
         })
@@ -151,18 +216,29 @@ impl PasswordStore {
         &self,
         id: u64,
         session: Key,
+        method: AuthMethod,
         verified_hash: Option<&str>,
-        evict: oneshot::Sender<&'static str>,
+        evict: Evict,
     ) -> bool {
         let mut state = self.state.lock().expect("password state poisoned");
-        if !session.is_password_exempt()
-            && state.hash.is_some()
-            && state.hash.as_deref() != verified_hash
-        {
-            return false;
+        // What the hello was checked against may have changed since.
+        let current = match method {
+            AuthMethod::Password | AuthMethod::HeaderBearer => {
+                state.hash.is_none() || state.hash.as_deref() == verified_hash
+            }
+            _ => self.access.admits(&session, method),
+        };
+        if current {
+            state.connections.insert(
+                id,
+                Connection {
+                    session,
+                    method,
+                    evict,
+                },
+            );
         }
-        state.connections.insert(id, Connection { session, evict });
-        true
+        current
     }
 
     // Inherit only from a live physical socket. Check and register under the same
@@ -172,14 +248,34 @@ impl PasswordStore {
         parent: u64,
         id: u64,
         session: Key,
-        evict: oneshot::Sender<&'static str>,
+        method: AuthMethod,
+        evict: Evict,
     ) -> bool {
         let mut state = self.state.lock().expect("password state poisoned");
         if !state.connections.contains_key(&parent) {
             return false;
         }
-        state.connections.insert(id, Connection { session, evict });
+        state.connections.insert(
+            id,
+            Connection {
+                session,
+                method,
+                evict,
+            },
+        );
         true
+    }
+
+    pub(super) fn grant_tunnel(&self, ctx: &SessionContext) -> Arc<TunnelGrant> {
+        let grant = Arc::new(TunnelGrant::new(Key::of(ctx), ctx.auth_method()));
+        let mut state = self.state.lock().expect("password state poisoned");
+        if state.connections.contains_key(&ctx.connection_id()) {
+            state.revoke_tunnels(|_| false);
+            state.tunnels.push(Arc::downgrade(&grant));
+        } else {
+            grant.revoke();
+        }
+        grant
     }
 
     // Hold the admission lock through attachment so a racing rotation cannot
@@ -218,26 +314,107 @@ impl PasswordStore {
         };
         self.attempts.reset();
         state.hash = hash;
+        self.access.set_password(PasswordStatus {
+            configured: state.hash.is_some(),
+            managed_by_env: self.managed_by_env,
+        });
         if state.hash.is_none() {
             return Some(0);
         }
         let exempt = requester
             .and_then(|id| state.connections.get(&id))
             .map(|c| c.session.clone());
-        let mut evicted = self.clients.revoke_except(exempt.as_ref());
-        for (_, connection) in state.connections.extract_if(|_, c| {
-            !c.session.is_password_exempt() && Some(&c.session) != exempt.as_ref()
-        }) {
-            if connection.evict.send(reason).is_ok() {
+        Some(
+            self.evict_from(&mut state, reason, "policy_changed", |held| {
+                !held.key.is_password_exempt() && Some(held.key) != exempt.as_ref()
+            }),
+        )
+    }
+
+    /// Ends the sessions that match and returns how many. `closed` is what plugins hear.
+    pub(crate) fn evict(
+        &self,
+        reason: &'static str,
+        closed: &'static str,
+        matches: impl Fn(Held<'_>) -> bool,
+    ) -> u64 {
+        let mut state = self.state.lock().expect("password state poisoned");
+        self.evict_from(&mut state, reason, closed, matches)
+    }
+
+    fn evict_from(
+        &self,
+        state: &mut State,
+        reason: &'static str,
+        closed: &'static str,
+        matches: impl Fn(Held<'_>) -> bool,
+    ) -> u64 {
+        let mut evicted = self.clients.revoke(closed, &matches);
+        let connections: Vec<_> = state
+            .connections
+            .extract_if(|_, connection| {
+                evicted.contains(&connection.session)
+                    || matches(Held {
+                        key: &connection.session,
+                        method: connection.method,
+                        session: None,
+                    })
+            })
+            .collect();
+        for (_, connection) in connections {
+            if connection.evict.send((AUTH_FAILED, reason)).is_ok() {
                 evicted.insert(connection.session);
             }
         }
-        Some(evicted.len() as u64)
+        state.revoke_tunnels(|grant| {
+            evicted.contains(&grant.key)
+                || matches(Held {
+                    key: &grant.key,
+                    method: grant.method,
+                    session: None,
+                })
+        });
+        evicted.len() as u64
+    }
+
+    /// Makes the sessions of an account reconnect: they got their permissions at the hello.
+    pub(crate) fn renegotiate(&self, account_id: &str) {
+        let account = self.access.account(account_id);
+        let writes = account.is_some_and(|account| {
+            account
+                .permissions
+                .contains(&DaemonPermission::WorkspaceWrite)
+        });
+        let mut state = self.state.lock().expect("password state poisoned");
+        if !writes {
+            state.revoke_tunnels(|grant| grant.key.account_id() == account_id);
+        }
+        for (_, connection) in state.connections.extract_if(|_, connection| {
+            connection.method != AuthMethod::Plugin && connection.session.account_id() == account_id
+        }) {
+            let _ = connection
+                .evict
+                .send((RECONNECT, "Session permissions changed"));
+        }
+    }
+
+    /// Call after [`Self::install`]. Setting a password turns access control on, and the policy
+    /// keeps it on when the password goes. Needs a Tokio runtime.
+    pub(super) fn record(&self, by: Option<&SessionContext>) {
+        let actor = by.map(Actor::of);
+        match self.access.record_password(actor.as_ref()) {
+            Ok(Some(change)) => {
+                let caller = by.map_or_else(Caller::system, Caller::of);
+                publish(self, caller, by, &[change]);
+            }
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, "Failed to turn access control on"),
+        }
     }
 }
 
 enum ChangeError {
-    Domain(&'static str, &'static str),
+    Domain(&'static str, String),
     Internal(String),
 }
 
@@ -247,26 +424,35 @@ async fn change(
     password: Option<String>,
     current: Option<String>,
 ) -> Result<u64, ChangeError> {
-    use ChangeError::{Domain, Internal};
+    use ChangeError::Internal;
+    let refuse = |code, message: &str| ChangeError::Domain(code, message.to_owned());
 
     let store = Arc::clone(&services.password);
     if store.managed_by_env {
-        return Err(Domain(
+        return Err(refuse(
             "managed_by_env",
             "Daemon password is controlled by PASEO_PASSWORD",
         ));
     }
     if let Some(value) = &password {
         if value.is_empty() {
-            return Err(Domain("invalid_password", "Password cannot be empty"));
+            return Err(refuse("invalid_password", "Password cannot be empty"));
         }
         if value.len() > MAX_PASSWORD_BYTES {
-            return Err(Domain(
+            return Err(refuse(
                 "invalid_password",
                 "Password must be 72 bytes or fewer",
             ));
         }
     }
+
+    let asked = serde_json::json!({
+        "kind": "password",
+        "action": if password.is_some() { "set" } else { "clear" },
+    });
+    super::access::session::check(services, "access.policy.before", asked)
+        .await
+        .map_err(|error| ChangeError::Domain(error.code, error.message))?;
 
     // Serialize mutations without blocking admissions or unrelated config
     // writers during the expensive bcrypt operations.
@@ -277,12 +463,12 @@ async fn change(
     }
     let local = ctx.auth_method() == AuthMethod::LocalCredential;
     if !local && let Some(hash) = old_hash {
-        let candidate = current.filter(|s| !s.is_empty()).ok_or(Domain(
+        let candidate = current.filter(|s| !s.is_empty()).ok_or(refuse(
             "current_password_required",
             "Current password is required",
         ))?;
         if !store.verify(candidate, &hash).await.unwrap_or(false) {
-            return Err(Domain(
+            return Err(refuse(
                 "incorrect_password",
                 "Current password is incorrect",
             ));
@@ -299,14 +485,14 @@ async fn change(
 
     let config = services.daemon_config.clone();
     let gate = services.config_gate.clone().write_owned().await;
-    let requester = ctx.connection_id();
+    let requester = ctx.clone();
     // Keep both guards through publication even if the request task is
     // cancelled while the atomic file replacement is in progress.
     spawn_blocking(move || {
         let _guards = (mutation, gate);
         config.persist_password(hash.as_deref()).map_err(Internal)?;
         Ok(config
-            .install_password(hash, Some(requester))
+            .install_password(hash, &requester)
             .unwrap_or_default())
     })
     .await

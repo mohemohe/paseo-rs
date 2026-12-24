@@ -58,8 +58,8 @@ pub(super) fn main_pane(
         pane.push_child(focus_bar(t, lang, chrome));
     }
     let Some(workspace) = state.selected_workspace() else {
-        if let Some(error) = &state.visible_error {
-            pane.push_child(error_banner(error, t));
+        if let Some(banner) = error_banner(state, t) {
+            pane.push_child(banner);
         }
         if state.standalone_form() {
             return pane.child(draft_pane(
@@ -142,8 +142,8 @@ pub(super) fn main_pane(
         } else {
             crate::tab_menu::dialogs(state, t, kit, layer);
         }
-        if let Some(error) = &state.visible_error {
-            pane.push_child(error_banner(error, t));
+        if let Some(banner) = error_banner(state, t) {
+            pane.push_child(banner);
         }
         view.content(None, true, layer)
     };
@@ -213,8 +213,8 @@ impl WorkspaceView<'_> {
                     }
                 }
                 leaf.push_child(self.tab_rail(Some(pane), focused, layer));
-                if focused && let Some(error) = &self.state.visible_error {
-                    leaf.push_child(error_banner(error, self.t));
+                if focused && let Some(banner) = error_banner(self.state, self.t) {
+                    leaf.push_child(banner);
                 }
                 leaf.child(self.content(Some(pane), focused, layer))
             }

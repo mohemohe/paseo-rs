@@ -1,9 +1,10 @@
+use crate::services::password::TunnelGrant;
 use paseo_protocol::{DaemonPermission, NetworkTunnelCreateTicketResponsePayload};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug)]
 pub(crate) struct Identity {
-    pub principal_id: String,
+    pub grant: Arc<TunnelGrant>,
     pub permissions: Vec<DaemonPermission>,
     pub session_id: u64,
 }
@@ -74,12 +75,16 @@ impl TicketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{access::Principal, clients::Key, password::AuthMethod};
     fn issue(store: &mut TicketStore, now: i64) -> String {
         let response = store
             .issue(
                 "id".into(),
                 Identity {
-                    principal_id: "owner".into(),
+                    grant: Arc::new(TunnelGrant::new(
+                        Key::new(AuthMethod::Unprotected, "client", &Principal::owner(None)),
+                        AuthMethod::Unprotected,
+                    )),
                     permissions: vec![DaemonPermission::WorkspaceWrite],
                     session_id: 7,
                 },

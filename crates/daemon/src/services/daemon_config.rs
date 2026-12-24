@@ -446,6 +446,7 @@ impl DaemonConfigStore {
                 // Retain mutation order through response and notification delivery.
                 if let Some(hash) = password_update {
                     self.password.install(hash, None);
+                    self.password.record(None);
                     self.broadcast_server_info().await;
                 }
                 if let Some(plugin) = plugin.filter(|_| toggle) {
@@ -480,14 +481,17 @@ impl DaemonConfigStore {
     pub(super) fn install_password(
         &self,
         hash: Option<String>,
-        requester: Option<u64>,
+        requester: &SessionContext,
     ) -> Option<u64> {
-        let count = self.password.install(hash, requester)?;
+        let count = self
+            .password
+            .install(hash, Some(requester.connection_id()))?;
+        self.password.record(Some(requester));
         tokio::runtime::Handle::current().block_on(self.broadcast_server_info());
         Some(count)
     }
 
-    async fn broadcast_server_info(&self) {
+    pub(super) async fn broadcast_server_info(&self) {
         let configured = self.password.configured();
         for (ctx, tags) in self
             .events
@@ -501,6 +505,7 @@ impl DaemonConfigStore {
                 payload.password_configured = Some(configured);
                 payload.permissions = ctx.effective_permissions();
                 payload.source_id = Some(ctx.hosts.source().to_owned());
+                payload.extra.extend(ctx.current_account());
                 if let Some(tag) = tag {
                     payload
                         .extra

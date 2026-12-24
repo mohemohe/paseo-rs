@@ -102,7 +102,7 @@ fn complete_frame_length(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Forwards the daemon's upgrade response as soon as it arrives (the client sends its hello only
-/// after it), then the first frame (`server_info`), then injects [`INJECTED_FRAMES`] and relays
+/// after it), then all frames up to `server_info`, then injects [`INJECTED_FRAMES`] and relays
 /// the rest unchanged.
 fn relay_daemon_to_client(
     mut daemon: TcpStream,
@@ -131,12 +131,20 @@ fn relay_daemon_to_client(
     }
     buffer.drain(..header_end);
     let first_frame_end = loop {
-        if let Some(length) = complete_frame_length(&buffer) {
+        let Some(length) = complete_frame_length(&buffer) else {
+            if !read_more(&mut buffer) {
+                return;
+            }
+            continue;
+        };
+        if String::from_utf8_lossy(&buffer[..length]).contains("server_info") {
             break length;
         }
-        if !read_more(&mut buffer) {
+        // The client answers a challenge first.
+        if client.write_all(&buffer[..length]).is_err() {
             return;
         }
+        buffer.drain(..length);
     };
     let mut forwarded = buffer[..first_frame_end].to_vec();
     for frame in INJECTED_FRAMES {

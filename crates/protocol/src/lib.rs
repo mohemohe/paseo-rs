@@ -12,6 +12,7 @@
 #[macro_use]
 mod macros;
 
+pub mod access;
 pub mod agent;
 pub mod agent_queue;
 pub mod binary_frames;
@@ -47,6 +48,7 @@ pub mod usage;
 pub mod validated;
 pub mod workspace;
 
+pub use access::*;
 pub use agent::*;
 pub use agent_queue::*;
 pub use branch_queries::*;

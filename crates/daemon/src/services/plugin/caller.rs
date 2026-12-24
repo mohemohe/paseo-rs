@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 
 use crate::router::SessionContext;
+use crate::services::access;
 use crate::services::password::AuthMethod;
 
 pub(crate) type Metadata = Map<String, Value>;
@@ -97,18 +98,31 @@ impl Caller {
         sender
     }
 
-    /// The daemon stands in for an account it does not know.
-    pub(crate) fn from_sender(sender: &Value) -> Self {
+    /// The daemon stands in for an account it does not know. Nobody keeps permissions that the
+    /// account lost since.
+    pub(crate) fn from_sender(
+        sender: &Value,
+        account: impl FnOnce(&str) -> Option<access::Account>,
+    ) -> Self {
         let id = sender["accountId"].as_str().unwrap_or_default();
         let mut caller = match (sender["service"] == true, id) {
             (true, "system") => Self::system(),
             (true, "schedule") => Self::service(id, "Schedule"),
             (true, id) if let Some(plugin) = id.strip_prefix("plugin:") => Self::plugin(plugin),
-            (false, "owner") => Self::owner(&[], None),
-            _ => return Self::system(),
+            (service, id) => match account(id) {
+                Some(account) if account.service == service => Self::account(account),
+                _ => return Self::system(),
+            },
         };
-        let permissions = Vec::deserialize(&sender["permissionCeiling"]);
-        caller.account.permissions = permissions.unwrap_or_default();
+        let ceiling = Vec::deserialize(&sender["permissionCeiling"]).unwrap_or_default();
+        if id.starts_with("plugin:") || ["system", "schedule"].contains(&id) {
+            caller.account.permissions = ceiling;
+        } else {
+            caller
+                .account
+                .permissions
+                .retain(|own| ceiling.contains(own));
+        }
         caller.origin = Origin::deserialize(&sender["origin"]).unwrap_or_default();
         caller
     }
@@ -120,7 +134,19 @@ impl Caller {
         caller
     }
 
-    /// The only person this daemon knows. Everyone who connects is the owner.
+    /// Someone who connected directly.
+    pub(crate) fn account(account: access::Account) -> Self {
+        let mut caller = Self::owner(&account.permissions, None);
+        caller.account = Account {
+            id: account.id,
+            service: account.service,
+            label: account.label,
+            permissions: account.permissions,
+            metadata: account.metadata.into_iter().collect(),
+        };
+        caller
+    }
+
     pub(crate) fn owner(permissions: &[DaemonPermission], session_id: Option<String>) -> Self {
         Self {
             account: Account {
@@ -144,7 +170,13 @@ impl Caller {
 
     /// [`Self::of`] for a session whose permissions are not in force yet.
     pub(crate) fn session(ctx: &SessionContext, permissions: &[DaemonPermission]) -> Self {
-        let mut caller = Self::owner(permissions, ctx.hosts.known_session_id().map(str::to_owned));
+        let session_id = ctx.hosts.known_session_id().map(str::to_owned);
+        let mut caller = Self::owner(permissions, session_id.clone());
+        if let Some(account) = ctx.account() {
+            caller = Self::account(account);
+            caller.account.permissions = permissions.to_vec();
+            caller.origin.session_id = session_id;
+        }
         caller.origin.session_metadata = ctx
             .session_limits()
             .and_then(|limits| limits.borrow().session_metadata.clone());
@@ -284,16 +316,33 @@ mod tests {
     #[test]
     fn a_queued_message_keeps_its_sender() {
         let owner = Caller::owner(&[DaemonPermission::WorkspaceRead], Some("one".into()));
+        let known = |id: &str| {
+            (id == "owner").then(|| access::Account {
+                id: id.to_owned(),
+                service: false,
+                label: "Owner".to_owned(),
+                avatar_revision: None,
+                permissions: vec![DaemonPermission::WorkspaceRead],
+                metadata: Default::default(),
+                created_at: String::new(),
+                revoked: false,
+            })
+        };
         for caller in [
             owner.with_agent("a1"),
             Caller::schedule("nightly"),
             Caller::plugin("tools"),
             Caller::system().with_agent("a1"),
         ] {
-            assert_eq!(Caller::from_sender(&caller.to_sender()), caller);
+            assert_eq!(Caller::from_sender(&caller.to_sender(), known), caller);
         }
+        let widened = Caller::owner(&DaemonPermission::ALL, None).to_sender();
+        assert_eq!(
+            Caller::from_sender(&widened, known),
+            Caller::owner(&[DaemonPermission::WorkspaceRead], None)
+        );
         let stranger = json!({"accountId": "acc_1", "label": "Someone"});
-        assert_eq!(Caller::from_sender(&stranger), Caller::system());
+        assert_eq!(Caller::from_sender(&stranger, known), Caller::system());
     }
 
     #[tokio::test]

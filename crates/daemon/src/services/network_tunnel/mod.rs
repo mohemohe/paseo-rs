@@ -139,15 +139,14 @@ impl ListenerCheck {
     /// Whether a connection limited to `permissions` would gain permissions by
     /// reaching a daemon listener while it is admitted as Unprotected.
     pub(super) fn exposes_privilege(&self, permissions: &[DaemonPermission]) -> bool {
-        let password_unset = self
+        let open = self
             .password
             .as_ref()
-            .is_none_or(|store| store.hash().is_none());
-        password_unset
-            && !self
-                .unprotected_permissions
-                .iter()
-                .all(|permission| permissions.contains(permission))
+            .is_none_or(|store| !store.access.is_protected());
+        open && !self
+            .unprotected_permissions
+            .iter()
+            .all(|permission| permissions.contains(permission))
     }
 }
 
@@ -166,16 +165,12 @@ impl Network {
     }
     pub(crate) async fn issue(
         &self,
-        services: &DaemonServices,
         ctx: &SessionContext,
+        password: &PasswordStore,
         request_id: String,
     ) {
         let identity = Identity {
-            principal_id: services
-                .server_info()
-                .source_id
-                .clone()
-                .unwrap_or_else(|| "owner".into()),
+            grant: password.grant_tunnel(ctx),
             permissions: ctx.host_identity().1,
             session_id: ctx.connection_id(),
         };

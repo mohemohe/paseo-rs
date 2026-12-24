@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::composer::search::{Items, Search};
 use crate::daemon_host::{self, DaemonLauncher, DaemonStartError, DaemonStartRequest, OwnedDaemon};
 use paseo_client::{
-    ClientIdentity, DaemonClient, daemon_not_running, new_request_id, normalize_host_target,
-    read_running_lock, resolve_home,
+    ClientIdentity, DaemonClient, RejectionAction, daemon_not_running, new_request_id,
+    normalize_host_target, read_running_lock, resolve_home,
 };
 use paseo_core::{
     TIMELINE_SCHEMA, TimelineFetchDirection, TimelineFetchOptions, TimelineScope,
@@ -3242,6 +3242,11 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
+    /// The host does not let this client in, and offers a way around that.
+    Refused {
+        message: String,
+        action: RejectionAction,
+    },
     /// The result of a `SelectHost` request; a failure asks the UI to revert its selection
     /// to `active_host`, the host the bridge is actually connected to (`None` is the manager).
     SelectHostFinished {
@@ -3662,6 +3667,7 @@ fn identity_with_password(password: Option<String>) -> ClientIdentity {
         "desktop-client-id",
     );
     identity.password = password;
+    identity.enroll_device = true;
     identity.timeline_rewind_operations = true;
     identity
 }
@@ -5306,6 +5312,8 @@ enum ConnectFailureKind {
 struct ConnectFailure {
     kind: ConnectFailureKind,
     message: String,
+    /// What a host that refused the connection offers instead.
+    action: Option<RejectionAction>,
 }
 
 impl ConnectFailure {
@@ -5313,6 +5321,7 @@ impl ConnectFailure {
         Self {
             kind: ConnectFailureKind::Unreachable,
             message: message.into(),
+            action: None,
         }
     }
 
@@ -5320,6 +5329,7 @@ impl ConnectFailure {
         Self {
             kind: ConnectFailureKind::Startup,
             message: message.into(),
+            action: None,
         }
     }
 
@@ -5331,6 +5341,13 @@ impl ConnectFailure {
             | paseo_client::ClientError::InvalidResponse { message, .. } => Self {
                 kind: ConnectFailureKind::Protocol,
                 message,
+                action: None,
+            },
+            paseo_client::ClientError::Rejected {
+                message, action, ..
+            } => Self {
+                action,
+                ..Self::unreachable(message)
             },
             other => Self::unreachable(other.to_string()),
         }
@@ -5553,6 +5570,8 @@ async fn run_bridge(
     lang: LangHandle,
 ) {
     let mut backoff = options.reconnect_initial;
+    // The offer the UI already shows.
+    let mut offered = None;
 
     let mut viewed = ViewedAgents::default();
     let mut cache = ReconnectState {
@@ -5590,6 +5609,13 @@ async fn run_bridge(
             Ok(session) => session,
             Err(failure) => {
                 let reason = failure.disconnected_reason(lang.get());
+                if offered != failure.action {
+                    offered = failure.action.clone();
+                    if let Some(action) = offered.clone() {
+                        let message = failure.message.clone();
+                        let _ = emit(&events, &waker, BridgeEvent::Refused { message, action });
+                    }
+                }
                 if let Some(pending) = cache.pending_select.take() {
                     // The requested host is unreachable: return to the host the UI restores.
                     cache.active_host = pending.previous_host;
@@ -5654,6 +5680,7 @@ async fn run_bridge(
         };
 
         backoff = options.reconnect_initial;
+        offered = None;
         cache.active_host = session.host.clone();
         if let Some(pending) = cache.pending_select.take() {
             let active_host = cache.active_host.clone();
@@ -6700,6 +6727,7 @@ async fn resolve_endpoint(
         return Err(ConnectFailure {
             kind: ConnectFailureKind::Stopped,
             message: reason.clone(),
+            action: None,
         });
     }
 
