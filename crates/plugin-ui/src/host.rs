@@ -641,6 +641,16 @@ impl PluginClientHostState {
             .find(|source| source.id == id)
     }
 
+    /// Tells the host once the last component that read its terminals is gone. Call it between
+    /// renders: a component gives its reads up when it starts to render.
+    pub fn settle_terminals(&mut self) {
+        let mut readers = self.entity_readers.values();
+        if self.terminals_observed && !readers.any(|kinds| kinds.contains("terminals")) {
+            self.terminals_observed = false;
+            crate::types::emit_event(&self.shared, PluginUiEvent::TerminalsObserved(false));
+        }
+    }
+
     pub fn unmount_instance(&mut self, id: u64) {
         self.entity_readers.remove(&id);
         self.composer_readers.remove(&id);
@@ -5473,7 +5483,7 @@ fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     {
         state.entity_readers.entry(id).or_default().insert(kind);
         if kind == "terminals" && !std::mem::replace(&mut state.terminals_observed, true) {
-            crate::types::emit_event(&state.shared, PluginUiEvent::TerminalsObserved);
+            crate::types::emit_event(&state.shared, PluginUiEvent::TerminalsObserved(true));
         }
     }
     Ok(JsValue::from(state.entities_revision as f64))

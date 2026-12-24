@@ -368,7 +368,7 @@ fn interpolate(text: &str, options: Option<&JsObject>, context: &mut Context) ->
     Ok(result + rest)
 }
 
-/// i18next's built-in `number`, `currency` and `datetime`. Anything else leaves the value alone.
+/// i18next's built-in formats. Anything else leaves the value alone.
 ///
 /// The options come from the format's own arguments, then the message's options, then its
 /// `formatParams` for this placeholder.
@@ -384,14 +384,19 @@ fn format_value(
         None => (format, ""),
     };
     let name = name.to_ascii_lowercase();
-    let arguments: BTreeMap<&str, &str> = if name == "currency" && !arguments.contains(':') {
-        BTreeMap::from([("currency", arguments.trim())])
-    } else {
-        arguments
+    // What a single argument without a name says.
+    let unnamed = match name.as_str() {
+        "currency" => Some("currency"),
+        "relativetime" if !arguments.trim().is_empty() => Some("range"),
+        _ => None,
+    };
+    let arguments: BTreeMap<&str, &str> = match unnamed {
+        Some(unnamed) if !arguments.contains(':') => BTreeMap::from([(unnamed, arguments.trim())]),
+        _ => arguments
             .split(';')
             .filter_map(|argument| argument.split_once(':'))
             .map(|(name, value)| (name.trim(), value.trim().trim_matches(['\'', '"'])))
-            .collect()
+            .collect(),
     };
     let settings = JsObject::with_object_proto(context.intrinsics());
     for (name, value) in &arguments {
@@ -421,6 +426,11 @@ fn format_value(
             }
         }
     }
+    let word = |name: &str, context: &mut Context| -> JsResult<String> {
+        let word = settings.get(JsString::from(name), context)?;
+        let word = word.as_string().map(|word| word.to_std_string_escaped());
+        Ok(word.unwrap_or_default())
+    };
     let digits = |name: &str, context: &mut Context| -> JsResult<Option<usize>> {
         let digits = settings.get(JsString::from(name), context)?;
         Ok(digits
@@ -486,7 +496,161 @@ fn format_value(
             )?;
             Ok(text.to_string(context)?.to_std_string_escaped())
         }
+        "relativetime" => {
+            let number = value.to_number(context)?;
+            if !number.is_finite() {
+                return Ok(value.to_string(context)?.to_std_string_escaped());
+            }
+            let unit = word("range", context)?;
+            let (style, numeric) = (word("style", context)?, word("numeric", context)?);
+            let japanese = presenting_locale(context)?.starts_with("ja");
+            let text = relative_time(number, &unit, &style, numeric == "auto", japanese);
+            Ok(text.unwrap_or(value.to_string(context)?.to_std_string_escaped()))
+        }
+        "list" => {
+            let Some(list) = value.as_object().filter(JsObject::is_array) else {
+                return Ok(value.to_string(context)?.to_std_string_escaped());
+            };
+            let length = list
+                .get(js_string!("length"), context)?
+                .to_length(context)?;
+            let mut items = Vec::new();
+            for index in 0..length {
+                let item = list.get(index, context)?.to_string(context)?;
+                items.push(item.to_std_string_escaped());
+            }
+            let (kind, style) = (word("type", context)?, word("style", context)?);
+            let japanese = presenting_locale(context)?.starts_with("ja");
+            Ok(listed(&items, &kind, &style, japanese))
+        }
         _ => Ok(value.to_string(context)?.to_std_string_escaped()),
+    }
+}
+
+/// `Intl.RelativeTimeFormat` in English or Japanese. `None` for a unit it does not know.
+fn relative_time(
+    number: f64,
+    unit: &str,
+    style: &str,
+    words: bool,
+    japanese: bool,
+) -> Option<String> {
+    let unit = match unit.strip_suffix('s').unwrap_or(unit) {
+        "" => "day",
+        unit => unit,
+    };
+    // The name of the unit in Japanese and English, shortened, in one letter, and the words for
+    // the last, this and the next one.
+    let (ja, short, narrow, ja_words, en_words) = match unit {
+        "year" => (
+            "年",
+            "yr.",
+            "y",
+            ["昨年", "今年", "来年"],
+            ["last yr.", "this yr.", "next yr."],
+        ),
+        "quarter" => (
+            "四半期",
+            "qtr.",
+            "q",
+            ["前四半期", "今四半期", "翌四半期"],
+            ["last qtr.", "this qtr.", "next qtr."],
+        ),
+        "month" => (
+            "か月",
+            "mo.",
+            "mo",
+            ["先月", "今月", "来月"],
+            ["last mo.", "this mo.", "next mo."],
+        ),
+        "week" => (
+            "週間",
+            "wk.",
+            "w",
+            ["先週", "今週", "来週"],
+            ["last wk.", "this wk.", "next wk."],
+        ),
+        "day" => (
+            "日",
+            "day",
+            "d",
+            ["昨日", "今日", "明日"],
+            ["yesterday", "today", "tomorrow"],
+        ),
+        "hour" => (
+            "時間",
+            "hr.",
+            "h",
+            ["", "1 時間以内", ""],
+            ["", "this hour", ""],
+        ),
+        "minute" => (
+            "分",
+            "min.",
+            "m",
+            ["", "1 分以内", ""],
+            ["", "this minute", ""],
+        ),
+        "second" => ("秒", "sec.", "s", ["", "今", ""], ["", "now", ""]),
+        _ => return None,
+    };
+    let past = number.is_sign_negative();
+    if words {
+        let word = match number {
+            -2.0 if japanese && unit == "day" => "一昨日",
+            2.0 if japanese && unit == "day" => "明後日",
+            -1.0 => (if japanese { ja_words } else { en_words })[0],
+            0.0 => (if japanese { ja_words } else { en_words })[1],
+            1.0 => (if japanese { ja_words } else { en_words })[2],
+            _ => "",
+        };
+        if !word.is_empty() {
+            let long = !japanese && !matches!(style, "short" | "narrow");
+            return Some(if long {
+                word.replace(short, unit)
+            } else {
+                word.to_owned()
+            });
+        }
+    }
+    let amount = grouped(number.abs(), 0, 3);
+    if japanese {
+        let space = if style == "narrow" { "" } else { " " };
+        let side = if past { "前" } else { "後" };
+        return Some(format!("{amount}{space}{ja}{side}"));
+    }
+    let one = amount == "1";
+    let amount = match style {
+        "narrow" => format!("{amount}{narrow}"),
+        "short" if unit == "quarter" && !one => format!("{amount} qtrs."),
+        "short" if unit == "day" && !one => format!("{amount} days"),
+        "short" => format!("{amount} {short}"),
+        _ if one => format!("{amount} {unit}"),
+        _ => format!("{amount} {unit}s"),
+    };
+    Some(if past {
+        format!("{amount} ago")
+    } else {
+        format!("in {amount}")
+    })
+}
+
+/// `Intl.ListFormat` in English or Japanese.
+fn listed(items: &[String], kind: &str, style: &str, japanese: bool) -> String {
+    let (comma, two, last) = match (kind, japanese, style) {
+        ("unit", true, "narrow") => ("", "", ""),
+        ("unit", true, _) | ("unit", false, "narrow") => (" ", " ", " "),
+        ("unit", false, _) | ("" | "conjunction", false, "narrow") => (", ", ", ", ", "),
+        ("disjunction", true, _) => ("、", "または", "、または"),
+        ("disjunction", false, _) => (", ", " or ", ", or "),
+        (_, true, _) => ("、", "、", "、"),
+        (_, false, "short") => (", ", " & ", ", & "),
+        (_, false, _) => (", ", " and ", ", and "),
+    };
+    match items {
+        [first, second] => format!("{first}{two}{second}"),
+        [all @ .., end] if !all.is_empty() => format!("{}{last}{end}", all.join(comma)),
+        _ => items.concat(),
     }
 }
 

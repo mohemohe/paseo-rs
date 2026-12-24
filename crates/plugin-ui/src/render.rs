@@ -366,7 +366,6 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         | "Image"
         | "FlatList"
         | "Animated.View"
-        | "SidebarSeparator"
         | "DocumentFrame"
         | "HtmlFrame"
         | "AgentChat"
@@ -382,6 +381,8 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "Modal" => HostComponentKind::Modal,
         "Markdown" => HostComponentKind::Markdown,
         "SidebarRow" => HostComponentKind::SidebarRow,
+        // Drawn by `sidebar_separator`.
+        "SidebarSeparator" => HostComponentKind::View,
         "SidebarFooterIcon" => HostComponentKind::SidebarFooterIcon,
         "ExternalLink" => HostComponentKind::ExternalLink,
         "SettingsSection" | "SettingsGroup" => HostComponentKind::SettingsSection,
@@ -497,6 +498,41 @@ fn component_icon(
         }
     }
     Ok(children)
+}
+
+/// Upstream `SidebarSeparator`: the line between the rows of an item, edge to edge in the footer.
+fn sidebar_separator(
+    key: Option<String>,
+    instance_id: u64,
+    context: &mut Context,
+) -> Result<NeutralNode, JsError> {
+    let footer = sidebar_footer_item(instance_id, context)?;
+    if footer.as_ref().is_some_and(|item| item.icon) {
+        let message = "SidebarSeparator cannot render inside addSidebarFooterIcon";
+        return Err(boa_engine::JsNativeError::error()
+            .with_message(message)
+            .into());
+    }
+    let handle = HostStateHandle::get(context)?;
+    let state = handle.0.borrow();
+    let instance = state.instances.get(&instance_id);
+    let color = instance.and_then(|own| own.input.theme.colors.get("border").cloned());
+    let (across, along) = if footer.is_some() { (-8, 2) } else { (0, 4) };
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::View,
+        key,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("height".to_owned(), 1.into()),
+            ("backgroundColor".to_owned(), color.into()),
+            ("marginHorizontal".to_owned(), across.into()),
+            ("marginVertical".to_owned(), along.into()),
+        ]),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children: Vec::new(),
+    })
 }
 
 /// Upstream `SidebarFooterIcon`: one button on the footer's icon line.
@@ -739,6 +775,9 @@ fn neutralize_element(
         .as_object()
         .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()));
     let mut props = BTreeMap::new();
+    if type_name == "SidebarSeparator" {
+        return sidebar_separator(key, instance_id, context);
+    }
     if component == HostComponentKind::SidebarFooterIcon {
         return neutralize_footer_icon(
             &props_object,

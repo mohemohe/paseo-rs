@@ -29,6 +29,8 @@ pub(crate) enum PluginTimelineCommand {
     },
     /// Reports the host's terminals from now on.
     ObserveTerminals(Sender<PluginPanelCommand>),
+    /// Nothing shows them anymore.
+    ForgetTerminals,
     /// Files have a connection of their own: a large one would hold up the streams.
     File(PluginFileCommand),
 }
@@ -131,6 +133,16 @@ impl Timelines {
                 self.terminals = Some(commands);
                 if self.client.is_some() || self.connect().await.is_ok() {
                     self.subscribe_missing().await;
+                }
+            }
+            PluginTimelineCommand::ForgetTerminals => {
+                self.terminals = None;
+                if let (Some(Some(id)), Some(client)) =
+                    (self.terminals_subscription.take(), &mut self.client)
+                    && let Err(error) = client.release_subscription(&id).await
+                    && !matches!(error, ClientError::Rpc { .. })
+                {
+                    self.disconnect();
                 }
             }
             PluginTimelineCommand::File(command) => {

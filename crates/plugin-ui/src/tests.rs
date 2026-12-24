@@ -3577,9 +3577,13 @@ fn plugin_footer_rows_and_icons_share_ids_and_draw_their_own_control() {
     let runtime = start_synthetic(
         r#"
         import {createElement} from "react";
-        import {SidebarFooterIcon, SidebarRow} from "@getpaseo/plugin/client/ui";
+        import {SidebarFooterIcon, SidebarRow, SidebarSeparator} from "@getpaseo/plugin/client/ui";
         export default client => {
             client.addScreen({id:"home", title:"Home", Component(){return null}});
+            client.addSidebarFooterItem({id:"line", title:"Line", Component: () =>
+                createElement(SidebarSeparator)});
+            client.addSidebarFooterIcon({id:"no-line", title:"No line", Component: () =>
+                createElement(SidebarSeparator)});
             client.addSidebarFooterItem({id:"row", title:"Row", Component: () =>
                 createElement(SidebarRow, {icon:"Gauge", onPress(){}})});
             client.addSidebarFooterIcon({id:"icon", title:"Inbox", Component: ({openScreen}) =>
@@ -3605,6 +3609,8 @@ fn plugin_footer_rows_and_icons_share_ids_and_draw_their_own_control() {
     assert_eq!(
         items,
         [
+            ("line", false),
+            ("no-line", true),
             ("row", false),
             ("icon", true),
             ("wrong", true),
@@ -3637,7 +3643,16 @@ fn plugin_footer_rows_and_icons_share_ids_and_draw_their_own_control() {
     assert!(runtime.drain_events().iter().any(|event| matches!(
         event, PluginUiEvent::OpenScreenRequested { screen_id, .. } if screen_id == "home"
     )));
+    let mut themed = input();
+    let border = ("border".to_owned(), "#123456".to_owned());
+    themed.theme.colors.extend([border]);
+    let line = runtime.render_sidebar_footer_item("line", themed).unwrap();
+    assert!(matches!(&line.root, NeutralNode::Element {
+        component: HostComponentKind::View, style, ..
+    } if style["height"] == 1 && style["backgroundColor"] == "#123456"
+        && style["marginHorizontal"] == -8));
     for (id, message) in [
+        ("no-line", "cannot render inside addSidebarFooterIcon"),
         ("wrong", "use SidebarFooterIcon"),
         ("misplaced", "must render inside addSidebarFooterIcon"),
     ] {
@@ -3667,7 +3682,7 @@ fn plugin_terminals_are_asked_for_once_and_fail_with_the_host_reason() {
     let observed = runtime.drain_events();
     let observed = observed
         .iter()
-        .filter(|event| **event == PluginUiEvent::TerminalsObserved);
+        .filter(|event| **event == PluginUiEvent::TerminalsObserved(true));
     assert_eq!(observed.count(), 1);
     let terminal = |id: &str, script: bool| {
         json!({"ref":["terminal","host",id],"hostId":"host","workspace":["workspace","host","w"],
@@ -3683,7 +3698,21 @@ fn plugin_terminals_are_asked_for_once_and_fail_with_the_host_reason() {
         runtime.set_entities(Arc::new(entities)).unwrap();
     };
     publish(vec![terminal("shell", false), terminal("dev", true)], None);
-    assert_eq!(texts(&render().unwrap()), ["shell@w"]);
+    let shown = render().unwrap();
+    assert_eq!(texts(&shown), ["shell@w"]);
+    // Nothing shows them once the screen is gone; showing it again asks again.
+    let asked = || {
+        let events = runtime.drain_events().into_iter();
+        let asked = events.filter_map(|event| match event {
+            PluginUiEvent::TerminalsObserved(observed) => Some(observed),
+            _ => None,
+        });
+        asked.collect::<Vec<_>>()
+    };
+    assert!(asked().is_empty());
+    runtime.unmount_screen(shown.instance_id).unwrap();
+    render().unwrap();
+    assert_eq!(asked(), [false, true]);
     publish(Vec::new(), Some("Update the host"));
     let error = render().unwrap_err().to_string();
     assert!(error.contains("Update the host"), "{error}");
@@ -5739,6 +5768,54 @@ fn a_new_language_keeps_the_state_of_mounted_components() {
         texts(&tree).contains(&"メモ|ja|1".to_owned()),
         "{:?}",
         texts(&tree)
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn translations_format_relative_times_and_lists() {
+    let runtime = start_synthetic(
+        r#"import { createElement as h } from "react";
+        import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
+        import { Text } from "react-native";
+        const text = {
+            day: "{{n, relativetime}}", quarter: "{{n, relativetime(quarter)}}",
+            short: "{{n, relativetime(range: quarter; style: short)}}",
+            narrow: "{{n, relativetime(range: hours; style: narrow)}}",
+            auto: "{{n, relativetime(range: day; numeric: auto)}}",
+            year: "{{n, relativetime(range: year; numeric: auto)}}",
+            list: "{{of, list}}", or: "{{of, list(type: disjunction)}}",
+            amp: "{{of, list(style: short)}}", unit: "{{of, list(type: unit; style: narrow)}}",
+        };
+        const messages = defineTranslations({ resources: { en: text, ja: text } });
+        export default client => {
+            client.addWorkspacePanel({ id: "notes", title: "Notes", Component() {
+                const { t } = useTranslation(messages);
+                const of = ["a", "b", "c"];
+                return h(Text, {}, [
+                    t("day", { n: 1 }), t("day", { n: -1.5 }), t("quarter", { n: -2000 }),
+                    t("short", { n: 2 }), t("narrow", { n: -3 }), t("auto", { n: 1 }),
+                    t("auto", { n: -2 }), t("year", { n: -1 }), t("list", { of }),
+                    t("list", { of: ["a", "b"] }), t("list", { of: ["a"] }), t("or", { of }),
+                    t("amp", { of }), t("unit", { of }),
+                ].join("|"));
+            } });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let shown = || {
+        let tree = runtime.render_workspace_panel("notes", input()).unwrap();
+        texts(&tree).concat()
+    };
+    assert_eq!(
+        shown(),
+        "in 1 day|1.5 days ago|2,000 quarters ago|in 2 qtrs.|3h ago|tomorrow|2 days ago|last year|a, b, and c|a and b|a|a, b, or c|a, b, & c|a b c"
+    );
+    runtime.set_locale("ja").unwrap();
+    assert_eq!(
+        shown(),
+        "1 日後|1.5 日前|2,000 四半期前|2 四半期後|3時間前|明日|一昨日|昨年|a、b、c|a、b|a|a、b、またはc|a、b、c|abc"
     );
     runtime.shutdown().unwrap();
 }

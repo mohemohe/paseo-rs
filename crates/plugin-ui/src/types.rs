@@ -658,8 +658,8 @@ pub enum PluginUiEvent {
     /// Only composer pills changed: a pill's label may tick several times a second, so this
     /// does not ask for the other surfaces to render again.
     ComposerPillsChanged,
-    /// A component read the host's terminals for the first time.
-    TerminalsObserved,
+    /// A component reads the host's terminals, or none does anymore.
+    TerminalsObserved(bool),
     /// The sidebar item mounted as `instance_id` opened a popover, or it, or the popover itself,
     /// closed it.
     SidebarPopover {

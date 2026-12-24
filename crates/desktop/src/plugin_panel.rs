@@ -604,8 +604,10 @@ struct SupervisorState {
     /// The plugins' panels each open file tab showed, whose states go when the tab closes.
     file_tabs: BTreeMap<String, Vec<(String, PluginPanelTab)>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
-    /// Where the host's terminals are reported, until a plugin first asks for them.
+    /// Where the host's terminals are reported while a plugin shows them.
     own_commands: Option<Sender<PluginPanelCommand>>,
+    /// The plugins that show the host's terminals.
+    terminal_readers: BTreeSet<String>,
 }
 
 impl SupervisorState {
@@ -650,6 +652,7 @@ impl SupervisorState {
             file_tabs: BTreeMap::new(),
             timelines: tokio_mpsc::unbounded_channel().0,
             own_commands: None,
+            terminal_readers: BTreeSet::new(),
         }
     }
 
@@ -1182,6 +1185,7 @@ impl SupervisorState {
     }
 
     fn stop_runtime(&mut self, plugin_id: &str) -> Option<&mut RuntimeEntry> {
+        self.forget_terminal_reader(plugin_id);
         let entry = self.entries.get_mut(plugin_id)?;
         entry.pending_start = None;
         entry.host = None;
@@ -2096,6 +2100,17 @@ impl SupervisorState {
         true
     }
 
+    fn forget_terminal_reader(&mut self, plugin_id: &str) {
+        if self.terminal_readers.remove(plugin_id) && self.terminal_readers.is_empty() {
+            let _ = self.timelines.send(PluginTimelineCommand::ForgetTerminals);
+            // The next reader must not start from what may be gone by then.
+            let mut entities = (*self.entities).clone();
+            entities.terminals.clear();
+            entities.terminals_error = None;
+            self.replace_entities(entities);
+        }
+    }
+
     fn drain_runtime_events(&mut self) {
         let plugin_ids = self.entries.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
@@ -2131,12 +2146,17 @@ impl SupervisorState {
                         changed = true;
                     }
                     PluginUiEvent::ComposerPillsChanged => render_composer = true,
-                    PluginUiEvent::TerminalsObserved => {
+                    PluginUiEvent::TerminalsObserved(true) => {
                         // Once per host: every plugin reads the same list.
-                        if let Some(commands) = self.own_commands.take() {
+                        let first = self.terminal_readers.is_empty();
+                        self.terminal_readers.insert(plugin_id.clone());
+                        if let Some(commands) = self.own_commands.clone().filter(|_| first) {
                             let request = PluginTimelineCommand::ObserveTerminals(commands);
                             let _ = self.timelines.send(request);
                         }
+                    }
+                    PluginUiEvent::TerminalsObserved(false) => {
+                        self.forget_terminal_reader(&plugin_id);
                     }
                     PluginUiEvent::SidebarPopover { instance_id, open } => {
                         let owner = open.then_some(instance_id);

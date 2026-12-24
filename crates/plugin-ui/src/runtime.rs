@@ -1430,6 +1430,7 @@ impl ClientWorker {
         loop {
             let cleanups = std::mem::take(&mut self.state.0.borrow_mut().pending_cleanups);
             if cleanups.is_empty() {
+                self.state.0.borrow_mut().settle_terminals();
                 return;
             }
             for cleanup in cleanups {
