@@ -2,14 +2,12 @@ use crate::PluginSchemaShape;
 use crate::runtime::WorkerCommand;
 use crate::translations::{client_i18n, define_translations, message_text, use_translation};
 use crate::types::{
-    AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
-    CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
-    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCompletion, PanelRenderInput,
-    PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
-    PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
-    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution, emit_event, replace_composer_pills,
-    replace_contributions,
+    AttachmentSourceContribution, CommandCenterItemContribution, ComposerPillBehavior,
+    ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface, ConsoleStream,
+    HostCompletion, PanelRenderInput, PluginClientHost, PluginContributions, PluginIcon,
+    PluginUiEvent, RpcEventSink, RpcInvocation, RpcSubscriptionEvent, SettingsScreenContribution,
+    SharedStateHandle, TimelineRenderInput, TimelineRendererRegistration,
+    WorkspacePanelContribution, emit_event, replace_composer_pills, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -208,7 +206,6 @@ pub(crate) enum PendingOperation {
         output: PluginSchemaShape,
         method: String,
     },
-    Agents(AgentsOperation),
     Subscription(SubscriptionOperation),
     Releasing(Option<(JsPromise, ResolvingFunctions)>),
 }
@@ -218,19 +215,8 @@ impl PendingOperation {
         match self {
             Self::Rpc { .. } | Self::Releasing(_) => None,
             Self::Subscription(operation) => operation.abort_signal,
-            Self::Agents(operation) => operation.abort_signal,
         }
     }
-}
-
-pub(crate) struct AgentsOperation {
-    pub resolvers: Option<ResolvingFunctions>,
-    pub abort_signal: Option<u64>,
-    pub subscription_requested: bool,
-    pub snapshot: Option<JsFunction>,
-    pub update: Option<JsFunction>,
-    pub queued: Vec<PluginAgentSubscriptionEvent>,
-    pub resolved: bool,
 }
 
 #[derive(Clone)]
@@ -4743,10 +4729,9 @@ fn abort_notify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
 
 pub(crate) fn notify_abort_signal(abort_id: u64, context: &mut Context) -> JsResult<()> {
     let state = HostStateHandle::get(context)?;
-    let (host, cancellations, rejections) = {
+    let rejections = {
         let mut state = state.0.borrow_mut();
         state.aborted_signals.insert(abort_id);
-        let mut cancellations = Vec::new();
         let mut rejections = Vec::new();
         let operation_ids = state
             .pending_operations
@@ -4756,29 +4741,19 @@ pub(crate) fn notify_abort_signal(abort_id: u64, context: &mut Context) -> JsRes
             })
             .collect::<Vec<_>>();
         for operation_id in operation_ids {
-            if let Some(operation) = state.pending_operations.remove(&operation_id) {
-                if let PendingOperation::Subscription(mut subscription) = operation {
-                    state.host.cancel_rpc(operation_id);
-                    if let Some(ready) = subscription.ready.take() {
-                        rejections.push((ready, "Subscription released"));
-                    }
-                    continue;
-                }
-                cancellations.push(operation_id);
-                if let PendingOperation::Agents(mut agents) = operation
-                    && let Some(resolvers) = agents.resolvers.take()
-                {
-                    rejections.push((resolvers, "agents.list operation aborted"));
-                }
+            if let Some(PendingOperation::Subscription(mut subscription)) =
+                state.pending_operations.remove(&operation_id)
+            {
+                state.host.cancel_rpc(operation_id);
+                rejections.extend(subscription.ready.take());
             }
         }
-        (state.host.clone(), cancellations, rejections)
+        rejections
     };
-    for operation_id in cancellations {
-        host.cancel_agents_list(operation_id);
-    }
-    for (resolvers, message) in rejections {
-        let error: JsError = JsNativeError::typ().with_message(message).into();
+    for resolvers in rejections {
+        let error: JsError = JsNativeError::typ()
+            .with_message("Subscription released")
+            .into();
         let error = error.into_opaque(context)?;
         let _ = resolvers
             .reject
@@ -4796,13 +4771,6 @@ pub(crate) fn abort_signal_id(signal: &JsValue, context: &mut Context) -> JsResu
         .as_number()
         .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| value as u64))
-}
-
-pub(crate) fn abort_signal_is_aborted(signal: &JsValue, context: &mut Context) -> JsResult<bool> {
-    let Some(object) = signal.as_object() else {
-        return Ok(false);
-    };
-    Ok(object.get(js_string!("aborted"), context)?.to_boolean())
 }
 
 // ---- client context and contribution registry ---------------------------
@@ -5567,108 +5535,8 @@ fn client_open_external_url(
     open_external_url(&JsValue::undefined(), args, context)
 }
 
-/// `paseo.agents.ref(id)`: the SDK's timeline handle over the host's fetch and stream.
-const AGENT_REF: &str = r#"((fetchTimeline, openTimeline) => (agent) => {
-    const id = typeof agent === "string" ? agent : agent.id;
-    return {
-        id,
-        timeline: {
-            refetch: (options) => fetchTimeline(id, options ?? {}),
-            subscribe(handler) {
-                const handle = openTimeline(id, handler, (closed) => {
-                    if (!closed.error) return;
-                    const error = String(closed.error.message ?? closed.error);
-                    handler({ agentId: id, event: { type: "error", error } });
-                });
-                const stop = () => { handle(); };
-                return Object.assign(stop, {
-                    ready: handle.ready,
-                    release: handle.release,
-                    subscriptionId: null,
-                });
-            },
-        },
-    };
-})"#;
-
 pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
-    let agents = {
-        let mut agents = ObjectInitializer::new(context);
-        agents.function(
-            NativeFunction::from_copy_closure(agents_list),
-            js_string!("list"),
-            1,
-        );
-        let agents = agents.build();
-        let factory = context.eval(boa_engine::Source::from_bytes(AGENT_REF))?;
-        let fetch =
-            NativeFunction::from_copy_closure(fetch_timeline).to_js_function(context.realm());
-        let subscribe =
-            NativeFunction::from_copy_closure(subscribe_timeline).to_js_function(context.realm());
-        let agent_ref = factory
-            .as_callable()
-            .ok_or_else(|| type_error("agent ref factory is not callable"))?
-            .call(
-                &JsValue::undefined(),
-                &[fetch.into(), subscribe.into()],
-                context,
-            )?;
-        agents.create_data_property_or_throw(js_string!("ref"), agent_ref, context)?;
-        agents
-    };
-    let workspaces_ref = NativeFunction::from_copy_closure(|_, args, context| {
-        let id = args
-            .first()
-            .and_then(JsValue::as_string)
-            .map(|value| value.to_std_string_escaped())
-            .unwrap_or_default();
-        let promise = |context: &mut Context| {
-            JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)
-        };
-        let handle = ObjectInitializer::new(context)
-            .property(js_string!("id"), JsString::from(id), Attribute::all())
-            .function(
-                NativeFunction::from_copy_closure(|_, _, context| {
-                    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::null()), context)?.into())
-                }),
-                js_string!("refresh"),
-                0,
-            )
-            .function(
-                NativeFunction::from_copy_closure(|_, _, context| {
-                    Ok(
-                        JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?
-                            .into(),
-                    )
-                }),
-                js_string!("archive"),
-                0,
-            )
-            .build();
-        let _ = promise;
-        Ok(handle.into())
-    })
-    .to_js_function(context.realm());
-    let workspaces = {
-        let mut workspaces = ObjectInitializer::new(context);
-        workspaces.property(js_string!("ref"), workspaces_ref, Attribute::all());
-        workspaces.build()
-    };
-    let paseo = {
-        let mut paseo = ObjectInitializer::new(context);
-        paseo.property(js_string!("agents"), agents, Attribute::all());
-        paseo.property(js_string!("workspaces"), workspaces, Attribute::all());
-        // Plugins look for this to tell an SDK whose `agents.list` subscribes (since 0.9) from
-        // older ones with `agents.subscribe`.
-        paseo.function(
-            NativeFunction::from_copy_closure(|_, _, _| {
-                Err(type_error("paseo.observeEvents is not supported"))
-            }),
-            js_string!("observeEvents"),
-            2,
-        );
-        paseo.build()
-    };
+    let paseo = crate::client_paseo::create(context)?;
     {
         let state = HostStateHandle::get(context)?;
         state.0.borrow_mut().client_paseo = Some(paseo.clone());
@@ -7648,286 +7516,6 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
     Ok(JsValue::undefined())
 }
 
-// ---- agents.list subscription -------------------------------------------
-
-fn agents_list(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let options = match args.first() {
-        Some(options) if !options.is_undefined() => options
-            .as_object()
-            .ok_or_else(|| type_error("agents.list expects an options object"))?,
-        _ => JsObject::with_object_proto(context.intrinsics()),
-    };
-    let subscribe = !options
-        .get(js_string!("subscribe"), context)?
-        .is_undefined();
-    let signal = options.get(js_string!("signal"), context)?;
-    let abort_signal = abort_signal_id(&signal, context)?;
-    let signal_aborted = abort_signal_is_aborted(&signal, context)?;
-    let (promise, resolvers) = JsPromise::new_pending(context);
-    let state = HostStateHandle::get(context)?;
-    let (operation_id, host, commands, already_aborted) = {
-        let mut state = state.0.borrow_mut();
-        if !state.active {
-            return Err(type_error("plugin client runtime is no longer active"));
-        }
-        let operation_id = state.allocate_operation_id();
-        let already_aborted = signal_aborted
-            || abort_signal
-                .map(|id| state.aborted_signals.contains(&id))
-                .unwrap_or(false);
-        state.pending_operations.insert(
-            operation_id,
-            PendingOperation::Agents(AgentsOperation {
-                resolvers: Some(resolvers),
-                abort_signal,
-                subscription_requested: subscribe,
-                snapshot: None,
-                update: None,
-                queued: Vec::new(),
-                resolved: false,
-            }),
-        );
-        (
-            operation_id,
-            state.host.clone(),
-            state.commands.clone(),
-            already_aborted,
-        )
-    };
-    if already_aborted {
-        state
-            .0
-            .borrow_mut()
-            .pending_operations
-            .remove(&operation_id);
-        return Err(type_error("agents.list signal is already aborted"));
-    }
-    let events = AgentEventSink {
-        commands: commands.clone(),
-        operation_id,
-    };
-    let completion_commands = commands.clone();
-    let completion = HostCompletion::new(move |result| {
-        let _ = completion_commands.send(WorkerCommand::AgentsListCompleted {
-            operation_id,
-            result,
-        });
-    });
-    host.list_agents(
-        AgentListInvocation {
-            operation_id,
-            subscribe,
-        },
-        events,
-        completion,
-    );
-    Ok(promise.into())
-}
-
-pub(crate) fn create_agents_list_result(
-    operation_id: u64,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let subscription = {
-        let mut subscription = ObjectInitializer::new(context);
-        subscription.function(
-            NativeFunction::from_copy_closure_with_captures(
-                subscription_subscribe,
-                (operation_id,),
-            ),
-            js_string!("subscribe"),
-            1,
-        );
-        subscription.function(
-            NativeFunction::from_copy_closure_with_captures(subscription_release, (operation_id,)),
-            js_string!("release"),
-            0,
-        );
-        subscription.build()
-    };
-    // The host sends the directory before it completes the call, so it is still queued here.
-    let agents = {
-        let handle = HostStateHandle::get(context)?;
-        let state = handle.0.borrow();
-        match state.pending_operations.get(&operation_id) {
-            Some(PendingOperation::Agents(operation)) => {
-                operation.queued.iter().find_map(|event| match event {
-                    PluginAgentSubscriptionEvent::Snapshot { agents } => Some(agents.clone()),
-                    _ => None,
-                })
-            }
-            _ => None,
-        }
-    };
-    let entries = agent_entries(agents.unwrap_or_default(), context)?;
-    let page = serde_json::json!({ "nextCursor": null, "prevCursor": null, "hasMore": false });
-    let page = JsValue::from_json(&page, context)?;
-    let mut result = ObjectInitializer::new(context);
-    result
-        .property(js_string!("entries"), entries, Attribute::all())
-        .property(js_string!("pageInfo"), page, Attribute::all())
-        .property(js_string!("subscription"), subscription, Attribute::all());
-    Ok(result.build().into())
-}
-
-fn subscription_release(
-    _this: &JsValue,
-    _args: &[JsValue],
-    (operation_id,): &(u64,),
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let state = HostStateHandle::get(context)?;
-    let host = {
-        let mut state = state.0.borrow_mut();
-        state
-            .pending_operations
-            .remove(operation_id)
-            .map(|_| state.host.clone())
-    };
-    if let Some(host) = host {
-        host.cancel_agents_list(*operation_id);
-    }
-    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
-}
-
-fn subscription_subscribe(
-    _this: &JsValue,
-    args: &[JsValue],
-    (operation_id,): &(u64,),
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let callbacks = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let Some(callbacks) = callbacks.as_object() else {
-        return Err(type_error(
-            "subscription.subscribe expects a callbacks object",
-        ));
-    };
-    let snapshot = function_property(&callbacks, "snapshot", context)?;
-    let update = function_property(&callbacks, "update", context)?;
-    let state = HostStateHandle::get(context)?;
-    let queued = {
-        let mut state = state.0.borrow_mut();
-        let Some(PendingOperation::Agents(operation)) =
-            state.pending_operations.get_mut(operation_id)
-        else {
-            return Ok(JsValue::undefined());
-        };
-        operation.snapshot = snapshot;
-        operation.update = update;
-        std::mem::take(&mut operation.queued)
-    };
-    for event in queued {
-        dispatch_agent_event(&state, *operation_id, event, context)?;
-    }
-    Ok(JsValue::undefined())
-}
-
-fn function_property(
-    object: &JsObject,
-    name: &str,
-    context: &mut Context,
-) -> JsResult<Option<JsFunction>> {
-    let value = object.get(JsString::from(name), context)?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    let Some(object) = value.as_object() else {
-        return Err(type_error(format!(
-            "subscription callback {name:?} must be callable"
-        )));
-    };
-    JsFunction::from_object(object)
-        .map(Some)
-        .ok_or_else(|| type_error(format!("subscription callback {name:?} must be callable")))
-}
-
-pub(crate) fn dispatch_agent_event(
-    state: &HostStateHandle,
-    operation_id: u64,
-    event: PluginAgentSubscriptionEvent,
-    context: &mut Context,
-) -> JsResult<()> {
-    let (snapshot, update) = {
-        let mut state = state.0.borrow_mut();
-        if !state.active {
-            return Ok(());
-        }
-        let Some(PendingOperation::Agents(operation)) =
-            state.pending_operations.get_mut(&operation_id)
-        else {
-            return Ok(());
-        };
-        if operation.snapshot.is_none() && operation.update.is_none() {
-            operation.queued.push(event);
-            return Ok(());
-        }
-        (operation.snapshot.clone(), operation.update.clone())
-    };
-    match event {
-        PluginAgentSubscriptionEvent::Snapshot { agents } => {
-            if let Some(snapshot) = snapshot {
-                let entries = agent_entries(agents, context)?;
-                let payload = {
-                    let mut payload = ObjectInitializer::new(context);
-                    payload.property(js_string!("entries"), entries, Attribute::all());
-                    payload.build()
-                };
-                snapshot.call(&JsValue::undefined(), &[payload.into()], context)?;
-            }
-        }
-        PluginAgentSubscriptionEvent::Update {
-            update: agent_update,
-        } => {
-            if let Some(update_callback) = update {
-                let payload = agent_update_value(agent_update, context)?;
-                let message = {
-                    let mut message = ObjectInitializer::new(context);
-                    message.property(
-                        js_string!("type"),
-                        js_string!("agent_update"),
-                        Attribute::all(),
-                    );
-                    message.property(js_string!("payload"), payload, Attribute::all());
-                    message.build()
-                };
-                update_callback.call(&JsValue::undefined(), &[message.into()], context)?;
-            }
-        }
-        PluginAgentSubscriptionEvent::Closed { .. } => {}
-    }
-    Ok(())
-}
-
-/// `{ agent, project }`, as a directory entry and an upsert both carry it.
-fn agent_entry_json(mut agent: PluginAgent) -> JsResult<serde_json::Value> {
-    let project = agent.project.take();
-    let agent = serde_json::to_value(agent).map_err(|error| type_error(error.to_string()))?;
-    Ok(serde_json::json!({ "agent": agent, "project": project }))
-}
-
-fn agent_entries(agents: Vec<PluginAgent>, context: &mut Context) -> JsResult<JsArray> {
-    let entries = JsArray::new(context)?;
-    for agent in agents {
-        let entry = JsValue::from_json(&agent_entry_json(agent)?, context)?;
-        entries.push(entry, context)?;
-    }
-    Ok(entries)
-}
-
-fn agent_update_value(update: PluginAgentUpdate, context: &mut Context) -> JsResult<JsValue> {
-    let payload = match update {
-        PluginAgentUpdate::Remove { agent_id } => {
-            serde_json::json!({ "kind": "remove", "agentId": agent_id })
-        }
-        PluginAgentUpdate::Upsert { agent } => {
-            let mut entry = agent_entry_json(*agent)?;
-            entry["kind"] = "upsert".into();
-            entry
-        }
-    };
-    JsValue::from_json(&payload, context)
-}
-
 // ---- useWorkspace/useRpc/useMutation/react hooks subset ------------------
 
 fn next_hook(context: &mut Context) -> JsResult<(u64, String, usize)> {
@@ -9276,7 +8864,11 @@ fn timeline_agent_id(args: &[JsValue]) -> JsResult<String> {
         .ok_or_else(|| type_error("agents.ref requires an agent id"))
 }
 
-fn subscribe_timeline(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn subscribe_timeline(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let agent_id = timeline_agent_id(args)?;
     let function = |index: usize| {
         args.get(index)
@@ -9302,7 +8894,11 @@ fn subscribe_timeline(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
     subscription_handle(operation_id, promise, context)
 }
 
-fn fetch_timeline(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn fetch_timeline(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let agent_id = timeline_agent_id(args)?;
     let options = match args.get(1) {
         Some(options) => options.to_json(context)?.unwrap_or_default(),

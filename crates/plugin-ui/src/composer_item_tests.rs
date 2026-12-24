@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use crate::tests::synthetic_bundle;
 use crate::{
-    AgentEventSink, AgentListInvocation, CommandTarget, ComposerSurface, HostCallError,
-    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginClientHost, PluginComposerCommand, PluginComposerRequest, PluginComposers,
-    PluginTextSelection, PluginUiEvent, PluginUiRuntime, RpcInvocation,
+    CommandTarget, ComposerSurface, HostCallError, HostCompletion, HostComponentKind, NeutralNode,
+    NeutralUiTree, PanelRenderInput, PluginClientHost, PluginComposerCommand,
+    PluginComposerRequest, PluginComposers, PluginTextSelection, PluginUiEvent, PluginUiRuntime,
+    RpcInvocation,
 };
 
 type Done = HostCompletion<Result<(), HostCallError>>;
@@ -23,8 +23,6 @@ struct ComposerHost {
 
 impl PluginClientHost for ComposerHost {
     fn invoke_rpc(&self, _: RpcInvocation, _: HostCompletion<Result<Value, HostCallError>>) {}
-
-    fn list_agents(&self, _: AgentListInvocation, _: AgentEventSink, _: Done) {}
 
     fn composer_request(&self, request: PluginComposerRequest, completion: Done) {
         self.requests.lock().unwrap().push((request, completion));

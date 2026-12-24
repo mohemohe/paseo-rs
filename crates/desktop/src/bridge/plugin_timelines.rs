@@ -33,6 +33,8 @@ pub(crate) enum PluginTimelineCommand {
     ForgetTerminals,
     /// Files have a connection of their own: a large one would hold up the streams.
     File(PluginFileCommand),
+    /// Plugin requests can take minutes, so they have a connection of their own too.
+    Session(PluginSessionCommand),
 }
 
 struct Stream {
@@ -61,6 +63,8 @@ struct Timelines {
     terminals_subscription: Option<Option<String>>,
     /// Started when a plugin first opens a file.
     files: Option<tokio_mpsc::UnboundedSender<PluginFileCommand>>,
+    /// Started when a plugin first uses `client.paseo`.
+    session: Option<tokio_mpsc::UnboundedSender<PluginSessionCommand>>,
 }
 
 pub(super) fn spawn(
@@ -77,6 +81,7 @@ pub(super) fn spawn(
             terminals: None,
             terminals_subscription: None,
             files: None,
+            session: None,
         }
         .run(commands),
     );
@@ -151,7 +156,16 @@ impl Timelines {
                     .get_or_insert_with(|| plugin_files::spawn(self.connector.clone()));
                 let _ = files.send(command);
             }
+            PluginTimelineCommand::Session(command) => {
+                let session = self
+                    .session
+                    .get_or_insert_with(|| plugin_session::spawn(self.connector.clone()));
+                let _ = session.send(command);
+            }
             PluginTimelineCommand::Cancel { operation_id } => {
+                if let Some(session) = &self.session {
+                    let _ = session.send(PluginSessionCommand::Cancel { operation_id });
+                }
                 if let Some(files) = &self.files {
                     let _ = files.send(PluginFileCommand::Cancel { operation_id });
                 }

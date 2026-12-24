@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::time::Duration;
 
 use crate::runtime::WorkerCommand;
 
@@ -765,27 +766,6 @@ pub enum ConsoleStream {
     Stderr,
 }
 
-/// The agent fields plugins read from the agent directory.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PluginAgent {
-    pub id: String,
-    pub workspace_id: Option<String>,
-    pub provider: String,
-    pub cwd: String,
-    pub title: Option<String>,
-    pub model: Option<String>,
-    pub status: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub archived_at: Option<String>,
-    pub parent_agent_id: Option<String>,
-    pub labels: BTreeMap<String, String>,
-    /// The directory entry's `project` placement.
-    #[serde(skip)]
-    pub project: Option<Value>,
-}
-
 /// The directory the entity hooks read: upstream's `PluginWorkspaceSnapshot` and its siblings,
 /// each as JSON text. Refs are written `[kind, hostId, id]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -797,22 +777,6 @@ pub struct PluginEntities {
     /// [`PluginUiEvent::TerminalsObserved`].
     pub terminals: Vec<String>,
     pub terminals_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum PluginAgentUpdate {
-    Remove { agent_id: String },
-    Upsert { agent: Box<PluginAgent> },
-}
-
-/// Events a host may send for one active `agents.list` subscription.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum PluginAgentSubscriptionEvent {
-    Snapshot { agents: Vec<PluginAgent> },
-    Update { update: PluginAgentUpdate },
-    Closed { reason: Option<String> },
 }
 
 /// Owned host-side error for asynchronous client services.
@@ -864,37 +828,6 @@ impl<T> HostCompletion<T> {
         if !self.sent.swap(true, Ordering::SeqCst) {
             (self.callback)(value);
         }
-    }
-}
-
-/// Sink passed to the host for subscription events. Events are owned and are
-/// discarded by the worker after abort or plugin cleanup.
-#[derive(Clone)]
-pub struct AgentEventSink {
-    pub(crate) commands: Sender<WorkerCommand>,
-    pub(crate) operation_id: u64,
-}
-
-impl AgentEventSink {
-    pub fn snapshot(&self, agents: Vec<PluginAgent>) {
-        let _ = self.commands.send(WorkerCommand::AgentSubscriptionEvent {
-            operation_id: self.operation_id,
-            event: PluginAgentSubscriptionEvent::Snapshot { agents },
-        });
-    }
-
-    pub fn update(&self, update: PluginAgentUpdate) {
-        let _ = self.commands.send(WorkerCommand::AgentSubscriptionEvent {
-            operation_id: self.operation_id,
-            event: PluginAgentSubscriptionEvent::Update { update },
-        });
-    }
-
-    pub fn closed(&self, reason: Option<String>) {
-        let _ = self.commands.send(WorkerCommand::AgentSubscriptionEvent {
-            operation_id: self.operation_id,
-            event: PluginAgentSubscriptionEvent::Closed { reason },
-        });
     }
 }
 
@@ -1026,11 +959,20 @@ fn deserialize_rpc_input<'de, D: serde::Deserializer<'de>>(
     Value::deserialize(d).map(Some)
 }
 
-/// Agent-list invocation requested by plugin JavaScript.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentListInvocation {
-    pub operation_id: u64,
-    pub subscribe: bool,
+/// A session message the `paseo` SDK of a plugin sends to the host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSessionRequest {
+    /// The message, without a `requestId` unless the plugin chose one.
+    pub message: Value,
+    /// How long to wait for the answer; without one until the connection is lost.
+    pub timeout: Option<Duration>,
+}
+
+impl PluginSessionRequest {
+    /// The type of the message.
+    pub fn kind(&self) -> &str {
+        self.message["type"].as_str().unwrap_or_default()
+    }
 }
 
 /// Host services needed by the local-plugin compatibility subset. Methods are
@@ -1141,14 +1083,44 @@ pub trait PluginClientHost: Send + Sync + 'static {
     /// finishes, including any release error so handle.release() can reject.
     fn cancel_rpc(&self, _operation_id: u64) {}
 
-    fn list_agents(
-        &self,
-        invocation: AgentListInvocation,
-        events: AgentEventSink,
-        completion: HostCompletion<Result<(), HostCallError>>,
-    );
+    /// The id of the host the session talks to.
+    fn server_id(&self) -> Option<String> {
+        None
+    }
 
-    fn cancel_agents_list(&self, _operation_id: u64) {}
+    /// Sends a message and completes with `{payload}` of its answer, or with `{error}`:
+    /// `{message}`, and `requestId`, `requestType` and `code` when the daemon refused it.
+    fn session_request(
+        &self,
+        _operation_id: u64,
+        _request: PluginSessionRequest,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("The daemon is unavailable")));
+    }
+
+    /// Sends a message that has no answer.
+    fn session_send(
+        &self,
+        _message: Value,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("The daemon is unavailable")));
+    }
+
+    /// Sends a message and streams what follows until [`Self::cancel_rpc`]: `{snapshot}` with
+    /// the payload of the answer, again after each reconnect, `{update}` with each message for
+    /// its subscription, or `{error}` as in [`Self::session_request`], which ends it.
+    fn session_subscribe(
+        &self,
+        _operation_id: u64,
+        _request: PluginSessionRequest,
+        events: RpcEventSink,
+    ) {
+        events.send(RpcSubscriptionEvent::Closed(Some(
+            "The daemon is unavailable".into(),
+        )));
+    }
 }
 
 /// Shared owner-visible state updated only with owned values.

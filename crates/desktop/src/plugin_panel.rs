@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
-    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
-    ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginComposerRequest, PluginEntities,
-    PluginFileRequest, PluginFileTarget, PluginPanelTab, PluginTabChange, PluginUiEvent,
-    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    ClientPluginBundle, ComposerPillContribution, ComposerSurface, HostCallError, HostCompletion,
+    NeutralNode, NeutralUiTree, PanelRenderInput, PluginClientHost, PluginComposerRequest,
+    PluginEntities, PluginFileRequest, PluginFileTarget, PluginPanelTab, PluginSessionRequest,
+    PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -39,7 +39,7 @@ use crate::state::{
 
 use crate::bridge::{
     BridgeEvent, BridgeWaker, ControlCommand, PluginFileCommand, PluginGalleryUpdate,
-    PluginRpcControlRequest, PluginTimelineCommand, emit,
+    PluginRpcControlRequest, PluginSessionCommand, PluginTimelineCommand, emit,
 };
 
 /// Upstream app version implemented by the desktop plugin host.
@@ -165,7 +165,6 @@ pub(crate) enum PluginPanelCommand {
     },
     DirectoryChanged {
         panel_workspaces: BTreeMap<String, String>,
-        agents: Vec<PluginAgent>,
         workspace_ids: BTreeSet<String>,
         /// What the entity hooks read, unless this change cannot affect it.
         entities: Option<Arc<PluginEntities>>,
@@ -617,7 +616,6 @@ struct SupervisorState {
     catalog_in_flight: bool,
     catalog_stale: bool,
     panel_workspaces: BTreeMap<String, String>,
-    agents: Vec<PluginAgent>,
     entities: Arc<PluginEntities>,
     requested_rows: PluginRows,
     current_screen: Option<PluginScreenRoute>,
@@ -663,7 +661,6 @@ impl SupervisorState {
             catalog_in_flight: false,
             catalog_stale: false,
             panel_workspaces: BTreeMap::new(),
-            agents: Vec::new(),
             entities: Arc::default(),
             requested_rows: PluginRows::new(),
             current_screen: None,
@@ -788,7 +785,6 @@ impl SupervisorState {
                 }
             }
             PluginPanelCommand::DirectoryChanged {
-                agents,
                 panel_workspaces,
                 workspace_ids,
                 entities,
@@ -807,7 +803,7 @@ impl SupervisorState {
                     *current = workspace_ids;
                     changed
                 };
-                self.replace_agents(agents, panel_workspaces);
+                self.replace_panel_workspaces(panel_workspaces);
                 if changed && self.render_all_row_badges(false) {
                     self.emit_snapshot();
                 }
@@ -1310,7 +1306,6 @@ impl SupervisorState {
         host.timelines = self.timelines.clone();
         host.lang = self.lang.get();
         let host = Arc::new(host);
-        host.replace_agents(self.agents.clone());
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -2364,12 +2359,8 @@ impl SupervisorState {
         }
     }
 
-    fn replace_agents(
-        &mut self,
-        agents: Vec<PluginAgent>,
-        panel_workspaces: BTreeMap<String, String>,
-    ) {
-        if self.agents == agents && self.panel_workspaces == panel_workspaces {
+    fn replace_panel_workspaces(&mut self, panel_workspaces: BTreeMap<String, String>) {
+        if self.panel_workspaces == panel_workspaces {
             return;
         }
         let availability_changed = self.workspace_input.as_ref().is_some_and(|input| {
@@ -2381,12 +2372,6 @@ impl SupervisorState {
             })
         });
         self.panel_workspaces = panel_workspaces;
-        self.agents = agents.clone();
-        for entry in self.entries.values() {
-            if let Some(host) = &entry.host {
-                host.update_agents(agents.clone());
-            }
-        }
         if availability_changed {
             self.render_all_panels(RenderScope::All);
             self.emit_snapshot();
@@ -2682,8 +2667,6 @@ struct DesktopPluginHost {
     settings: Arc<Mutex<PreferenceStore>>,
     plugin_id: String,
     control_commands: tokio_mpsc::Sender<ControlCommand>,
-    agents: Arc<Mutex<BTreeMap<String, PluginAgent>>>,
-    subscribers: Arc<Mutex<BTreeMap<u64, AgentEventSink>>>,
     cancellations: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
     subscriptions: Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
@@ -2706,8 +2689,6 @@ impl DesktopPluginHost {
             settings,
             plugin_id,
             control_commands,
-            agents: Arc::new(Mutex::new(BTreeMap::new())),
-            subscribers: Arc::new(Mutex::new(BTreeMap::new())),
             cancellations: Arc::new(Mutex::new(BTreeMap::new())),
             subscriptions: Mutex::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
@@ -2716,53 +2697,14 @@ impl DesktopPluginHost {
         }
     }
 
+    fn send_session(&self, command: PluginSessionCommand) -> bool {
+        self.timelines
+            .send(PluginTimelineCommand::Session(command))
+            .is_ok()
+    }
+
     fn settings_key(&self, id: &str) -> String {
         serde_json::json!([self.plugin_id, id]).to_string()
-    }
-
-    fn replace_agents(&self, agents: Vec<PluginAgent>) {
-        let mut current = lock(&self.agents);
-        *current = agents
-            .into_iter()
-            .map(|agent| (agent.id.clone(), agent))
-            .collect();
-    }
-
-    fn update_agents(&self, agents: Vec<PluginAgent>) {
-        let next = agents
-            .into_iter()
-            .map(|agent| (agent.id.clone(), agent))
-            .collect::<BTreeMap<_, _>>();
-        let updates = {
-            let mut current = lock(&self.agents);
-            let mut updates = Vec::new();
-            for agent_id in current.keys().cloned().collect::<Vec<_>>() {
-                if !next.contains_key(&agent_id) {
-                    updates.push(PluginAgentUpdate::Remove { agent_id });
-                }
-            }
-            for (agent_id, agent) in &next {
-                if current.get(agent_id) != Some(agent) {
-                    updates.push(PluginAgentUpdate::Upsert {
-                        agent: Box::new(agent.clone()),
-                    });
-                }
-            }
-            *current = next;
-            updates
-        };
-        if updates.is_empty() {
-            return;
-        }
-        let subscribers = lock(&self.subscribers)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for subscriber in subscribers {
-            for update in updates.iter().cloned() {
-                subscriber.update(update);
-            }
-        }
     }
 }
 
@@ -2974,24 +2916,55 @@ impl PluginClientHost for DesktopPluginHost {
         }
     }
 
-    fn list_agents(
-        &self,
-        invocation: AgentListInvocation,
-        events: AgentEventSink,
-        completion: HostCompletion<Result<(), HostCallError>>,
-    ) {
-        let agents = lock(&self.agents).values().cloned().collect::<Vec<_>>();
-        if invocation.subscribe {
-            lock(&self.subscribers).insert(invocation.operation_id, events.clone());
-        }
-        events.snapshot(agents);
-        completion.complete(Ok(()));
+    fn server_id(&self) -> Option<String> {
+        Some(self.server_id.clone())
     }
 
-    fn cancel_agents_list(&self, operation_id: u64) {
-        let subscriber = lock(&self.subscribers).remove(&operation_id);
-        if let Some(subscriber) = subscriber {
-            subscriber.closed(None);
+    fn session_request(
+        &self,
+        operation_id: u64,
+        request: PluginSessionRequest,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        let command = PluginSessionCommand::Request {
+            operation_id,
+            request,
+            completion: completion.clone(),
+        };
+        if !self.send_session(command) {
+            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
+        }
+    }
+
+    fn session_send(
+        &self,
+        message: Value,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        let command = PluginSessionCommand::Send {
+            message,
+            completion: completion.clone(),
+        };
+        if !self.send_session(command) {
+            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
+        }
+    }
+
+    fn session_subscribe(
+        &self,
+        operation_id: u64,
+        request: PluginSessionRequest,
+        events: RpcEventSink,
+    ) {
+        let command = PluginSessionCommand::Subscribe {
+            operation_id,
+            request,
+            events: events.clone(),
+        };
+        if !self.send_session(command) {
+            events.send(RpcSubscriptionEvent::Closed(Some(
+                "the daemon is unavailable".into(),
+            )));
         }
     }
 }
@@ -3484,7 +3457,6 @@ mod tests {
         state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         let directory = |ids: &[&str]| PluginPanelCommand::DirectoryChanged {
-            agents: Vec::new(),
             panel_workspaces: BTreeMap::new(),
             entities: None,
             workspace_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
@@ -4205,7 +4177,7 @@ mod tests {
                 ("b".into(), "ws".into()),
             ])
         };
-        state.replace_agents(vec![], membership("ws"));
+        state.replace_panel_workspaces(membership("ws"));
         state.catalog_loaded(vec![catalog]);
         assert_eq!(state.entries[ID].error, None);
         state.drain_runtime_events();
@@ -4256,7 +4228,7 @@ mod tests {
                 .contains("b:1")
         );
 
-        state.replace_agents(vec![], membership("elsewhere"));
+        state.replace_panel_workspaces(membership("elsewhere"));
         let entry = &state.entries[ID];
         assert!(!entry.active_panel_instances.contains_key(&key("a")));
         assert!(entry.panels[&key("a")].tree.is_none());
@@ -4264,7 +4236,7 @@ mod tests {
             entry.panels[&key("a")].error.as_deref(),
             Some("プラグインを利用できません")
         );
-        state.replace_agents(vec![], membership("ws"));
+        state.replace_panel_workspaces(membership("ws"));
         assert_ne!(tree(&state, "a").instance_id, a.instance_id);
         state.process_command(mount(&["b"]));
         assert!(!state.entries[ID].panels.contains_key(&key("a")));
@@ -4496,13 +4468,14 @@ mod tests {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        let (timelines, _pending) = tokio_mpsc::unbounded_channel();
+        state.timelines = timelines;
         state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         state.catalog_loaded(vec![catalog_entry("old")]);
         let host = state.entries[ID].host.clone().unwrap();
-        // The real worker must take this lock in cancel_agents_list before cleanup.
-        let subscriptions = lock(&host.subscribers);
-        assert_eq!(subscriptions.len(), 1);
+        // The real worker must take this lock in cancel_rpc before cleanup.
+        let subscriptions = lock(&host.subscriptions);
         while updates.try_recv().is_ok() {}
 
         state.process_command(reload());
@@ -4548,7 +4521,6 @@ mod tests {
         let details = details.take(&id).unwrap();
         assert!(details.cleanup_error.unwrap().contains("cleanup marker"));
         let restarted = next_snapshot();
-        assert!(lock(&host.subscribers).is_empty());
         assert!(restarted.last_shutdown_cleanup_invoked);
         assert_eq!(restarted.command_center_items[0].title, "latest");
         assert!(restarted.error.unwrap().contains("cleanup marker"));
@@ -4561,11 +4533,13 @@ mod tests {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, _updates) = channel();
         let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        let (timelines, _pending) = tokio_mpsc::unbounded_channel();
+        state.timelines = timelines;
         state.approved_plugins.insert(ID.into());
         state.replace_plugins(vec![plugin()]);
         state.catalog_loaded(vec![catalog_entry("old")]);
         let host = state.entries[ID].host.clone().unwrap();
-        let subscriptions = lock(&host.subscribers);
+        let subscriptions = lock(&host.subscriptions);
         state.replace_plugins(vec![]);
         assert!(!state.entries.contains_key(ID));
         assert!(state.pending_shutdowns.contains_key(ID));

@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use crate::tests::synthetic_bundle;
 use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent};
 use crate::{
-    AgentEventSink, AgentListInvocation, FilePanelInput, HostCallError, HostCompletion,
-    NeutralUiTree, PanelRenderInput, PluginClientHost, PluginFileRequest, PluginFileTarget,
-    PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcInvocation,
+    FilePanelInput, HostCallError, HostCompletion, NeutralUiTree, PanelRenderInput,
+    PluginClientHost, PluginFileRequest, PluginFileTarget, PluginTabChange, PluginUiEvent,
+    PluginUiRuntime, RpcInvocation,
 };
 
 /// One file on disk, with a version that counts its writes.
@@ -53,15 +53,6 @@ impl FileHost {
 
 impl PluginClientHost for FileHost {
     fn invoke_rpc(&self, _: RpcInvocation, _: HostCompletion<Result<Value, HostCallError>>) {
-        unreachable!()
-    }
-
-    fn list_agents(
-        &self,
-        _: AgentListInvocation,
-        _: AgentEventSink,
-        _: HostCompletion<Result<(), HostCallError>>,
-    ) {
         unreachable!()
     }
 

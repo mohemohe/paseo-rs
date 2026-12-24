@@ -12,6 +12,9 @@
 #![forbid(unsafe_code)]
 
 mod bundle;
+mod client_paseo;
+#[cfg(test)]
+mod client_paseo_tests;
 mod composer;
 #[cfg(test)]
 mod composer_item_tests;
@@ -44,20 +47,19 @@ pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
 pub use types::{
-    ActionContribution, AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
-    CommandCenterItemContribution, CommandTarget, ComposerPillBehavior, ComposerPillContribution,
-    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, FOCUSED_EVENT, FilePanelInput,
-    HOVERED_EVENT, HostCallError, HostCompletion, HostComponentKind, HtmlFrameEvent,
-    KeybindingContribution, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PRESSED_EVENT,
-    PanelLayout, PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent,
-    PluginAgentUpdate, PluginClientHost, PluginComposerCommand, PluginComposerPillItem,
-    PluginComposerRequest, PluginComposers, PluginContributions, PluginEntities, PluginFilePanel,
-    PluginFileRequest, PluginFileTarget, PluginIcon, PluginLegacySidebarItem, PluginPanelTab,
-    PluginScreen, PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange,
-    PluginTextSelection, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
-    SETTINGS_SECTION_TRAILING_KEY, SurfaceShortcuts, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution,
+    ActionContribution, AttachmentSourceContribution, CommandCenterItemContribution, CommandTarget,
+    ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,
+    ConsoleStream, FOCUSED_EVENT, FilePanelInput, HOVERED_EVENT, HostCallError, HostCompletion,
+    HostComponentKind, HtmlFrameEvent, KeybindingContribution, NeutralNode, NeutralUiTree,
+    PAN_GESTURE_EVENT, PRESSED_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginClientHost,
+    PluginComposerCommand, PluginComposerPillItem, PluginComposerRequest, PluginComposers,
+    PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget,
+    PluginIcon, PluginLegacySidebarItem, PluginPanelTab, PluginScreen, PluginSessionRequest,
+    PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange, PluginTextSelection,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration,
+    WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

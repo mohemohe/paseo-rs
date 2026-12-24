@@ -2,16 +2,15 @@ use crate::PluginSchemaShape;
 use crate::bundle::ClientPluginBundle;
 use crate::host::{
     ComponentInstance, HostStateHandle, PendingOperation, PluginClientHostState, RenderingState,
-    create_agents_list_result, create_client_context, dispatch_agent_event,
-    install_abort_controller, install_console, install_shallow_equal,
+    create_client_context, install_abort_controller, install_console, install_shallow_equal,
 };
 use crate::loader::ClientModuleLoader;
 use crate::render::neutralize_root;
 use crate::types::{
     ComposerSurface, FOCUSED_EVENT, HOVERED_EVENT, HostCallError, NeutralNode, NeutralUiTree,
-    PAN_GESTURE_EVENT, PRESSED_EVENT, PanelRenderInput, PluginAgentSubscriptionEvent,
-    PluginClientHost, PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind,
-    PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
+    PAN_GESTURE_EVENT, PRESSED_EVENT, PanelRenderInput, PluginClientHost, PluginContributions,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, SharedPluginState,
+    SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
 };
 use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput};
 use boa_engine::builtins::promise::PromiseState;
@@ -132,14 +131,6 @@ pub(crate) enum WorkerCommand {
     RpcCompleted {
         operation_id: u64,
         result: Result<RpcOutput, HostCallError>,
-    },
-    AgentsListCompleted {
-        operation_id: u64,
-        result: Result<(), HostCallError>,
-    },
-    AgentSubscriptionEvent {
-        operation_id: u64,
-        event: PluginAgentSubscriptionEvent,
     },
     Shutdown {
         respond: Sender<Result<PluginUiShutdownReport, PluginError>>,
@@ -800,14 +791,6 @@ fn worker_main(
                 operation_id,
                 result,
             } => worker.complete_rpc(operation_id, result),
-            WorkerCommand::AgentsListCompleted {
-                operation_id,
-                result,
-            } => worker.complete_agents_list(operation_id, result),
-            WorkerCommand::AgentSubscriptionEvent {
-                operation_id,
-                event,
-            } => worker.agent_subscription_event(operation_id, event),
             WorkerCommand::Shutdown { respond } => {
                 worker.timers.borrow_mut().clear();
                 let _ = respond.send(worker.shutdown());
@@ -1943,136 +1926,6 @@ impl ClientWorker {
         self.render_dirty_instances(false);
     }
 
-    fn complete_agents_list(&mut self, operation_id: u64, result: Result<(), HostCallError>) {
-        let (resolvers, subscription_requested) = {
-            let mut state = self.state.0.borrow_mut();
-            let Some(PendingOperation::Agents(operation)) =
-                state.pending_operations.get_mut(&operation_id)
-            else {
-                return;
-            };
-            (operation.resolvers.take(), operation.subscription_requested)
-        };
-        let Some(resolvers) = resolvers else {
-            return;
-        };
-        let mut remove_operation = result.is_err() || !subscription_requested;
-        match result {
-            Ok(()) => match create_agents_list_result(operation_id, &mut self.context) {
-                Ok(value) => {
-                    let _ =
-                        resolvers
-                            .resolve
-                            .call(&JsValue::undefined(), &[value], &mut self.context);
-                    if let Some(PendingOperation::Agents(operation)) = self
-                        .state
-                        .0
-                        .borrow_mut()
-                        .pending_operations
-                        .get_mut(&operation_id)
-                    {
-                        operation.resolved = true;
-                    }
-                }
-                Err(error) => {
-                    remove_operation = true;
-                    let opaque = error.into_opaque(&mut self.context).ok();
-                    if let Some(opaque) = opaque {
-                        let _ = resolvers.reject.call(
-                            &JsValue::undefined(),
-                            &[opaque],
-                            &mut self.context,
-                        );
-                    }
-                }
-            },
-            Err(error) => {
-                let value = native_error_value(
-                    format!("agents.list host call failed: {error}"),
-                    &mut self.context,
-                );
-                let _ = resolvers
-                    .reject
-                    .call(&JsValue::undefined(), &[value], &mut self.context);
-            }
-        }
-        if remove_operation {
-            self.state
-                .0
-                .borrow_mut()
-                .pending_operations
-                .remove(&operation_id);
-        }
-        if let Err(error) = pump_jobs(&mut self.context, &self.executor, "agents.list completion") {
-            record_error(
-                &self.state,
-                PluginUiDiagnosticKind::Job,
-                "agents.list completion",
-                &error,
-            );
-        }
-        self.render_dirty_instances(false);
-    }
-
-    fn agent_subscription_event(&mut self, operation_id: u64, event: PluginAgentSubscriptionEvent) {
-        let closed = matches!(&event, PluginAgentSubscriptionEvent::Closed { .. });
-        if let PluginAgentSubscriptionEvent::Closed { reason } = &event {
-            let resolvers = {
-                let mut state = self.state.0.borrow_mut();
-                match state.pending_operations.get_mut(&operation_id) {
-                    Some(PendingOperation::Agents(operation)) if !operation.resolved => {
-                        operation.resolvers.take()
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(resolvers) = resolvers {
-                let message = reason
-                    .as_deref()
-                    .filter(|reason| !reason.is_empty())
-                    .map(|reason| format!("agents.list closed before completion: {reason}"))
-                    .unwrap_or_else(|| "agents.list closed before completion".to_owned());
-                let value = native_error_value(message, &mut self.context);
-                let _ = resolvers
-                    .reject
-                    .call(&JsValue::undefined(), &[value], &mut self.context);
-            }
-        }
-        if let Err(error) =
-            dispatch_agent_event(&self.state, operation_id, event, &mut self.context)
-        {
-            let plugin_error = js_error_as_plugin("agent subscription event", &error, |message| {
-                PluginError::job("agent subscription event", message)
-            });
-            record_error(
-                &self.state,
-                PluginUiDiagnosticKind::Job,
-                "agent subscription event",
-                &plugin_error,
-            );
-        }
-        if closed {
-            self.state
-                .0
-                .borrow_mut()
-                .pending_operations
-                .remove(&operation_id);
-        }
-        if let Err(error) = pump_jobs(
-            &mut self.context,
-            &self.executor,
-            "agent subscription event",
-        ) {
-            record_error(
-                &self.state,
-                PluginUiDiagnosticKind::Job,
-                "agent subscription event",
-                &error,
-            );
-        }
-        self.render_dirty_instances(false);
-    }
-
     fn shutdown(&mut self) -> Result<PluginUiShutdownReport, PluginError> {
         let (cleanup, already_invoked) = {
             let mut state = self.state.0.borrow_mut();
@@ -2416,19 +2269,6 @@ fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
                     let reason =
                         native_error_value("plugin client runtime stopped".into(), context);
                     let _ = ready.reject.call(&JsValue::undefined(), &[reason], context);
-                }
-            }
-            PendingOperation::Agents(mut operation) => {
-                host.cancel_agents_list(operation_id);
-                if let Some(resolvers) = operation.resolvers.take() {
-                    let value = native_error_value(
-                        "agents.list was cancelled because the plugin client runtime stopped"
-                            .to_owned(),
-                        context,
-                    );
-                    let _ = resolvers
-                        .reject
-                        .call(&JsValue::undefined(), &[value], context);
                 }
             }
         }

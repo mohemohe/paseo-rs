@@ -1,8 +1,8 @@
 use crate::{
-    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillBehavior,
-    ComposerPillMenuEntry, HostCallError, HostCompletion, HostComponentKind, NeutralNode,
-    NeutralUiTree, PanelRenderInput, PluginAgent, PluginAgentUpdate, PluginClientHost, PluginIcon,
-    PluginUiDiagnosticKind, PluginUiEvent, PluginUiRuntime, RpcInvocation,
+    ClientPluginBundle, ComposerPillBehavior, ComposerPillMenuEntry, HostCallError, HostCompletion,
+    HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput, PluginClientHost, PluginIcon,
+    PluginSessionRequest, PluginUiDiagnosticKind, PluginUiEvent, PluginUiRuntime, RpcEventSink,
+    RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{PluginError, RuntimeCompiledModule, RuntimeModuleGraph};
@@ -13,11 +13,51 @@ use std::sync::{Arc, Mutex};
 type RpcCompletion = HostCompletion<Result<Value, HostCallError>>;
 type RpcCall = (RpcInvocation, RpcCompletion);
 
+/// How a plugin's `agents.list` hears from the host.
+#[derive(Clone)]
+enum AgentsReply {
+    Once(HostCompletion<Result<RpcOutput, HostCallError>>),
+    Live(RpcEventSink),
+}
+
+impl AgentsReply {
+    fn send(&self, event: Value) {
+        let output = RpcOutput::Json(Some(event));
+        match self {
+            Self::Once(completion) => completion.clone().complete(Ok(output)),
+            Self::Live(events) => events.send(RpcSubscriptionEvent::Event(output)),
+        }
+    }
+
+    /// The directory, with the ids and workspaces of its agents.
+    fn snapshot(&self, agents: &[(&str, Option<&str>)]) {
+        let entries: Vec<_> = agents
+            .iter()
+            .map(|(id, workspace)| json!({ "agent": { "id": id, "workspaceId": workspace } }))
+            .collect();
+        let directory = json!({
+            "requestId": "request", "subscriptionId": "subscription", "entries": entries,
+            "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false },
+        });
+        self.send(match self {
+            Self::Once(_) => json!({ "payload": directory }),
+            Self::Live(_) => json!({ "snapshot": directory }),
+        });
+    }
+
+    fn update(&self, payload: Value) {
+        self.send(json!({ "update": { "type": "agent_update", "payload": payload } }));
+    }
+
+    fn upsert(&self, id: &str) {
+        let agent = json!({ "id": id, "workspaceId": "workspace-1" });
+        self.update(json!({ "kind": "upsert", "agent": agent }));
+    }
+}
+
 #[derive(Default)]
 struct FakeHost {
-    agents_sink: Mutex<Option<AgentEventSink>>,
-    agents_completion: Mutex<Option<HostCompletion<Result<(), HostCallError>>>>,
-    agents_invocations: Mutex<Vec<AgentListInvocation>>,
+    agents_calls: Mutex<Vec<(u64, AgentsReply)>>,
     rpc_calls: Mutex<Vec<RpcCall>>,
     cancelled_agents: Mutex<Vec<u64>>,
     copied: Mutex<Vec<String>>,
@@ -25,29 +65,25 @@ struct FakeHost {
 
 impl FakeHost {
     fn complete_agents(&self) {
-        self.complete_agents_with(Ok(()));
+        self.sink().snapshot(&[]);
     }
 
     fn complete_agents_error(&self, message: &str) {
-        self.complete_agents_with(Err(HostCallError::new(message)));
+        self.sink().send(json!({ "error": { "message": message } }));
     }
 
-    fn complete_agents_with(&self, result: Result<(), HostCallError>) {
-        let completion = self
-            .agents_completion
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .expect("agents completion");
-        completion.complete(result);
+    /// The latest `agents.list`.
+    fn sink(&self) -> AgentsReply {
+        let calls = self.agents_calls.lock().unwrap_or_else(|p| p.into_inner());
+        calls.last().expect("an agents list").1.clone()
     }
 
-    fn sink(&self) -> AgentEventSink {
-        self.agents_sink
+    fn list_agents(&self, id: u64, request: &PluginSessionRequest, reply: AgentsReply) {
+        assert_eq!(request.kind(), "fetch_agents_request");
+        self.agents_calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .expect("agents sink")
+            .push((id, reply));
     }
 
     fn complete_rpc(&self, result: Result<Value, HostCallError>) {
@@ -79,16 +115,16 @@ impl FakeHost {
     }
 
     fn agent_operation_ids(&self) -> Vec<u64> {
-        self.agents_invocations
+        self.agents_calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .map(|invocation| invocation.operation_id)
+            .map(|(id, _)| *id)
             .collect()
     }
 
     fn agents_list_calls(&self) -> usize {
-        self.agents_invocations
+        self.agents_calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len()
@@ -117,28 +153,31 @@ impl PluginClientHost for FakeHost {
             .push((invocation, completion));
     }
 
-    fn list_agents(
+    fn session_request(
         &self,
-        invocation: AgentListInvocation,
-        events: AgentEventSink,
-        completion: HostCompletion<Result<(), HostCallError>>,
+        operation_id: u64,
+        request: PluginSessionRequest,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     ) {
-        self.agents_invocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(invocation);
-        *self.agents_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(events);
-        *self
-            .agents_completion
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(completion);
+        self.list_agents(operation_id, &request, AgentsReply::Once(completion));
     }
 
-    fn cancel_agents_list(&self, operation_id: u64) {
-        self.cancelled_agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(operation_id);
+    fn session_subscribe(
+        &self,
+        operation_id: u64,
+        request: PluginSessionRequest,
+        events: RpcEventSink,
+    ) {
+        self.list_agents(operation_id, &request, AgentsReply::Live(events));
+    }
+
+    fn cancel_rpc(&self, operation_id: u64) {
+        if self.agent_operation_ids().contains(&operation_id) {
+            self.cancelled_agents
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(operation_id);
+        }
     }
 
     fn copy_text(&self, text: &str) -> Result<(), String> {
@@ -428,34 +467,17 @@ fn increment_pending_success_and_validation_error_are_rendered() {
 fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
     let (runtime, host) = start_fixture();
     subscribe_and_render(&runtime, &host);
-    host.sink().snapshot(vec![
-        PluginAgent {
-            id: "agent-1".to_owned(),
-            workspace_id: Some("workspace-1".to_owned()),
-            ..Default::default()
-        },
-        PluginAgent {
-            id: "detached".to_owned(),
-            workspace_id: None,
-            ..Default::default()
-        },
-    ]);
+    host.sink()
+        .snapshot(&[("agent-1", Some("workspace-1")), ("detached", None)]);
     runtime.render_workspace_panel("counter", input()).unwrap();
     assert_eq!(runtime.contributions().composer_pills.len(), 1);
 
-    host.sink().update(PluginAgentUpdate::Upsert {
-        agent: Box::new(PluginAgent {
-            id: "agent-2".to_owned(),
-            workspace_id: Some("workspace-1".to_owned()),
-            ..Default::default()
-        }),
-    });
+    host.sink().upsert("agent-2");
     runtime.render_workspace_panel("counter", input()).unwrap();
     assert_eq!(runtime.contributions().composer_pills.len(), 2);
 
-    host.sink().update(PluginAgentUpdate::Remove {
-        agent_id: "agent-1".to_owned(),
-    });
+    host.sink()
+        .update(json!({ "kind": "remove", "agentId": "agent-1" }));
     runtime.render_workspace_panel("counter", input()).unwrap();
     let contributions = runtime.contributions();
     assert_eq!(contributions.composer_pills.len(), 1);
@@ -476,13 +498,7 @@ fn agent_subscription_drives_pills_open_panel_and_cleanup_abort() {
     assert!(report.cleanup_error.is_none());
     assert!(runtime.contributions().composer_pills.is_empty());
     assert_eq!(host.agent_cancellations(), 1);
-    host.sink().update(PluginAgentUpdate::Upsert {
-        agent: Box::new(PluginAgent {
-            id: "late".to_owned(),
-            workspace_id: Some("workspace-1".to_owned()),
-            ..Default::default()
-        }),
-    });
+    host.sink().upsert("late");
     assert!(runtime.contributions().composer_pills.is_empty());
 }
 
@@ -973,8 +989,12 @@ fn initialization_failure_cancels_outstanding_agents_list() {
 #[test]
 fn close_before_agents_completion_rejects_promise_with_close_reason() {
     let (runtime, host) = start_fixture();
-    host.sink()
-        .closed(Some("agent directory disconnected".to_owned()));
+    let AgentsReply::Live(events) = host.sink() else {
+        panic!("the fixture subscribes")
+    };
+    events.send(RpcSubscriptionEvent::Closed(Some(
+        "agent directory disconnected".into(),
+    )));
     runtime
         .render_workspace_panel("counter", input())
         .expect("closed event barrier");
@@ -993,11 +1013,7 @@ fn failed_agents_list_rejects_and_late_events_are_not_buffered() {
     runtime
         .render_workspace_panel("counter", input())
         .expect("failure barrier");
-    host.sink().snapshot(vec![PluginAgent {
-        id: "late-agent".to_owned(),
-        workspace_id: Some("workspace-1".to_owned()),
-        ..Default::default()
-    }]);
+    host.sink().snapshot(&[("late-agent", Some("workspace-1"))]);
     runtime
         .render_workspace_panel("counter", input())
         .expect("late event barrier");
@@ -1814,12 +1830,10 @@ fn cleanup_cannot_start_agents_list_after_runtime_deactivation() {
     let runtime = start_synthetic_with_host(
         r#"export default function contribute(client) {
             return function cleanup() {
-                try {
-                    void client.paseo.agents.list({});
-                    console.log("cleanup agents started");
-                } catch (error) {
-                    console.log("cleanup agents rejected");
-                }
+                return client.paseo.agents.list({}).then(
+                    () => console.log("cleanup agents started"),
+                    () => console.log("cleanup agents rejected"),
+                );
             };
         }"#,
         host.clone(),
@@ -3092,15 +3106,6 @@ impl PluginClientHost for StreamingHost {
     fn cancel_rpc(&self, id: u64) {
         self.cancelled.lock().unwrap().push(id);
     }
-
-    fn list_agents(
-        &self,
-        _: AgentListInvocation,
-        _: AgentEventSink,
-        _: HostCompletion<Result<(), HostCallError>>,
-    ) {
-        panic!("unexpected agents.list")
-    }
 }
 
 #[test]
@@ -4118,15 +4123,6 @@ impl PluginClientHost for SettingsHost {
 
     fn invoke_rpc(&self, _: RpcInvocation, _: RpcCompletion) {
         panic!("device settings must stay local");
-    }
-
-    fn list_agents(
-        &self,
-        _: AgentListInvocation,
-        _: AgentEventSink,
-        _: HostCompletion<Result<(), HostCallError>>,
-    ) {
-        unreachable!();
     }
 }
 
@@ -5509,10 +5505,8 @@ fn agents_list_without_options_resolves_the_directory_and_releases() {
     let host = Arc::new(FakeHost::default());
     let runtime = start_synthetic_with_host(
         r#"export default client => {
-            if (typeof client.paseo.observeEvents !== "function") throw new Error("observeEvents");
-            void client.paseo.agents.list().then(async ({ entries, pageInfo, subscription }) => {
+            void client.paseo.agents.list().then(async ({ entries, pageInfo }) => {
                 console.error(`agents ${entries.map(entry => entry.agent.id)} ${pageInfo.hasMore}`);
-                await subscription.release();
                 const live = await client.paseo.agents.list({ subscribe: {} });
                 await live.subscription.release();
             });
@@ -5521,12 +5515,7 @@ fn agents_list_without_options_resolves_the_directory_and_releases() {
         host.clone(),
     )
     .unwrap();
-    host.sink().snapshot(vec![PluginAgent {
-        id: "agent-1".to_owned(),
-        workspace_id: Some("workspace-1".to_owned()),
-        ..Default::default()
-    }]);
-    host.complete_agents();
+    host.sink().snapshot(&[("agent-1", Some("workspace-1"))]);
     wait_for(|| {
         runtime.drain_events().iter().any(|event| {
             matches!(event, PluginUiEvent::Console { message, .. } if message == "agents agent-1 false")
@@ -5661,13 +5650,6 @@ impl PluginClientHost for JapaneseHost {
         "ja".into()
     }
     fn invoke_rpc(&self, _: RpcInvocation, _: RpcCompletion) {}
-    fn list_agents(
-        &self,
-        _: AgentListInvocation,
-        _: AgentEventSink,
-        _: HostCompletion<Result<(), HostCallError>>,
-    ) {
-    }
 }
 
 #[test]

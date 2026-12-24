@@ -31,13 +31,15 @@ export default (client) => {
         const { timeline } = client.paseo.agents.ref(agent.id);
         const Content = ({ close }) => {
             const [text, setText] = useState("loading");
+            const [ran, setRan] = useState("running");
             useEffect(() => {
                 timeline.refetch({ direction: "tail", limit: 50 }).then((page) => {
                     const users = page.entries.filter(({ item }) => item.type === "user_message");
                     setText("history " + users.map(({ item }) => item.text).join());
                 });
+                prompt(agent).then(setRan, (error) => setRan(String(error)));
             }, []);
-            return <Pressable accessibilityLabel="Close activity" onPress={close}><Text>{text}</Text></Pressable>;
+            return <Pressable accessibilityLabel="Close activity" onPress={close}><Text>{text}</Text><Text>{ran}</Text></Pressable>;
         };
         const pill = client.addComposerPill({
             id: "activity", workspaceId: agent.workspaceId, agentId: agent.id,
@@ -53,6 +55,27 @@ export default (client) => {
         });
         stream.ready.then(() => pill.update({ label: "watching " + agent.provider }));
         pills.set(agent.id, () => { stream(); pill.remove(); });
+    }
+    // Prompts the agent, then gives its workspace a second one and hears of it.
+    async function prompt({ id, workspaceId }) {
+        const { paseo } = client;
+        const agent = paseo.agents.ref(id);
+        await agent.refresh();
+        const { status } = await agent.run("from the plugin");
+        const phases = [];
+        const workspace = paseo.workspaces.ref(workspaceId);
+        const provider = `${agent.current().provider}/${agent.current().model}`;
+        const second = await workspace.agents.create({
+            config: { provider }, title: "Second", onEvent: ({ phase }) => phases.push(phase),
+        });
+        const { entries } = await paseo.agents.list({ scope: "active" });
+        const { archivedAt } = await second.archive();
+        const { labels } = await workspace.setLabel("Plugin", { assigned: true });
+        const { entries: providers } = await paseo.providers.snapshot();
+        return [
+            status, phases.at(-1), entries.some(({ agent }) => agent.id === second.id), !!archivedAt,
+            labels.join(), providers.some(({ provider }) => provider === "claude"),
+        ].join(" ");
     }
     client.paseo.agents.list({ scope: "active", subscribe: {} }).then(({ subscription }) => {
         subscription.subscribe({
@@ -216,6 +239,9 @@ fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
     rt.click(PILL);
     wait(&mut rt, "history in the popover", &|rt| {
         shows(rt, "history say hello")
+    });
+    wait(&mut rt, "the plugin's own work", &|rt| {
+        shows(rt, "idle completed true true Plugin true")
     });
     // The plugin's own `close` dismisses it.
     let close = rt

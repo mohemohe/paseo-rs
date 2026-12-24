@@ -1,0 +1,441 @@
+//! `client.paseo`: the messages the SDK sends and what it makes of the answers.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::tests::synthetic_bundle;
+use crate::{
+    HostCallError, HostCompletion, PluginClientHost, PluginSessionRequest, PluginUiEvent,
+    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+};
+
+type Completion = HostCompletion<Result<RpcOutput, HostCallError>>;
+
+/// Answers each message by its type: the payload, or `{"$error": …}`.
+struct SessionHost {
+    answers: Mutex<BTreeMap<&'static str, Vec<Value>>>,
+    sent: Mutex<Vec<(Value, Option<Duration>)>>,
+    streams: Mutex<BTreeMap<u64, RpcEventSink>>,
+}
+
+impl SessionHost {
+    fn answer(&self, request: &PluginSessionRequest, name: &str) -> Value {
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((request.message.clone(), request.timeout));
+        let mut answers = self.answers.lock().unwrap();
+        let queued = answers.get_mut(request.kind());
+        let queued = queued.unwrap_or_else(|| panic!("no answer to {}", request.message));
+        let answer = queued.remove(0);
+        match answer.get("$error") {
+            Some(error) => json!({ "error": error }),
+            None => json!({ name: answer }),
+        }
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        let sent = std::mem::take(&mut *self.sent.lock().unwrap());
+        sent.into_iter().map(|(message, _)| message).collect()
+    }
+
+    fn update(&self, message: Value) {
+        let streams = self.streams.lock().unwrap();
+        let events = streams.values().next().expect("one live subscription");
+        events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(message))));
+    }
+}
+
+impl PluginClientHost for SessionHost {
+    fn invoke_rpc(&self, _: RpcInvocation, _: HostCompletion<Result<Value, HostCallError>>) {}
+
+    fn server_id(&self) -> Option<String> {
+        Some("host".into())
+    }
+
+    fn session_request(&self, _: u64, request: PluginSessionRequest, completion: Completion) {
+        let answer = self.answer(&request, "payload");
+        completion.complete(Ok(RpcOutput::Json(Some(answer))));
+    }
+
+    fn session_send(&self, message: Value, completion: Completion) {
+        self.sent.lock().unwrap().push((message, None));
+        completion.complete(Ok(RpcOutput::Json(Some(json!({})))));
+    }
+
+    fn session_subscribe(&self, id: u64, request: PluginSessionRequest, events: RpcEventSink) {
+        let answer = self.answer(&request, "snapshot");
+        events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(answer))));
+        self.streams.lock().unwrap().insert(id, events);
+    }
+
+    fn cancel_rpc(&self, id: u64) {
+        if let Some(events) = self.streams.lock().unwrap().remove(&id) {
+            events.send(RpcSubscriptionEvent::Closed(None));
+        }
+    }
+}
+
+struct Plugin {
+    runtime: PluginUiRuntime,
+    host: Arc<SessionHost>,
+    log: Vec<String>,
+}
+
+impl Plugin {
+    /// Runs `body` with `paseo` and `log`; the answers of a type are used in order.
+    fn run(body: &str, answers: &[(&'static str, Value)]) -> Self {
+        let mut queued: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (kind, answer) in answers {
+            queued.entry(*kind).or_default().push(answer.clone());
+        }
+        let host = Arc::new(SessionHost {
+            answers: Mutex::new(queued),
+            sent: Mutex::default(),
+            streams: Mutex::default(),
+        });
+        let source = format!(
+            r#"export default ({{ paseo }}) => {{
+                const log = (value) => console.log(JSON.stringify(value));
+                (async () => {{ {body} }})().then(
+                    () => log("done"), (error) => log(["failed", error.message, error.code]),
+                );
+                return () => {{}};
+            }}"#
+        );
+        let runtime =
+            PluginUiRuntime::start_bundle_with_host(synthetic_bundle(&source), host.clone());
+        Self {
+            runtime: runtime.unwrap(),
+            host,
+            log: Vec::new(),
+        }
+    }
+
+    /// What the plugin logged up to and including `last`.
+    fn until(&mut self, last: Value) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let last = last.to_string();
+        loop {
+            for event in self.runtime.drain_events() {
+                if let PluginUiEvent::Console { message, .. } = event {
+                    self.log.push(message);
+                }
+            }
+            if let Some(index) = self.log.iter().position(|line| *line == last) {
+                let lines: Vec<_> = self.log.drain(..=index).collect();
+                let lines = lines.iter().map(|line| serde_json::from_str(line).unwrap());
+                return lines.collect();
+            }
+            assert!(Instant::now() < deadline, "no {last} in {:?}", self.log);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn an_agent_handle_prompts_reads_and_changes_its_agent() {
+    let accepted = json!({ "accepted": true, "error": null });
+    let mut plugin = Plugin::run(
+        r#"const agent = paseo.agents.ref("a1");
+        log([agent.address, agent.status, agent.current()]);
+        const { project } = await agent.refresh();
+        log([agent.status, agent.cwd, agent.lastError, project]);
+        await agent.send("hi", { activeTurnBehavior: "queue" });
+        const result = await agent.run("go", { timeoutMs: 1000, sessionMode: "plan" });
+        log([result.status, result.lastMessage, agent.status]);
+        await agent.setOptions({ effort: "high", fast_mode: null });
+        await agent.setMetadata({ "linear.issue": "X-1" });
+        log(agent.metadata);
+        await agent.respondToPermission({ requestId: "p1", response: { behavior: "allow" } });
+        log(await agent.archive());
+        log([await agent.refresh(), agent.status]);"#,
+        &[
+            (
+                "fetch_agent_request",
+                json!({ "agent": { "id": "a1", "status": "idle", "cwd": "/w" }, "error": null }),
+            ),
+            (
+                "fetch_agent_request",
+                json!({ "agent": null, "error": null }),
+            ),
+            ("send_agent_message_request", accepted.clone()),
+            ("send_agent_message_request", accepted.clone()),
+            (
+                "wait_for_finish_request",
+                json!({ "requestId": "r", "status": "idle", "error": null, "lastMessage": "ok",
+                    "final": { "id": "a1", "status": "closed" } }),
+            ),
+            ("agent.config.apply.request", accepted),
+            (
+                "agent.metadata.update.request",
+                json!({ "accepted": true, "metadata": { "linear.issue": "X-1" } }),
+            ),
+            (
+                "archive_agent_request",
+                json!({ "archivedAt": "now", "requestId": "r" }),
+            ),
+        ],
+    );
+    assert_eq!(
+        plugin.until(json!("done")),
+        [
+            json!([{ "serverId": "host", "agentId": "a1" }, null, null]),
+            json!(["idle", "/w", null, null]),
+            json!(["idle", "ok", "closed"]),
+            json!({ "linear.issue": "X-1" }),
+            json!({ "archivedAt": "now" }),
+            json!([null, null]),
+            json!("done"),
+        ]
+    );
+    let limits: Vec<_> = plugin
+        .host
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, limit)| *limit)
+        .collect();
+    // Waiting for a turn outlasts the daemon's own limit.
+    assert_eq!(limits[3], Some(Duration::from_millis(6000)));
+    assert_eq!(limits[1], Some(Duration::from_secs(150)));
+    assert_eq!(
+        plugin.host.sent()[..7],
+        [
+            json!({ "type": "fetch_agent_request", "agentId": "a1" }),
+            json!({ "type": "send_agent_message_request", "agentId": "a1", "text": "hi",
+                "activeTurnBehavior": "queue" }),
+            json!({ "type": "send_agent_message_request", "agentId": "a1", "text": "go",
+                "sessionMode": "plan" }),
+            json!({ "type": "wait_for_finish_request", "agentId": "a1", "timeoutMs": 1000 }),
+            json!({ "type": "agent.config.apply.request", "agentId": "a1",
+                "config": { "options": { "effort": "high", "fast_mode": null } } }),
+            json!({ "type": "agent.metadata.update.request", "agentId": "a1",
+                "patch": { "linear.issue": "X-1" } }),
+            json!({ "type": "agent_permission_response", "agentId": "a1", "requestId": "p1",
+                "response": { "behavior": "allow" } }),
+        ]
+    );
+}
+
+#[test]
+fn creations_place_their_agent_and_report_their_steps() {
+    let created = json!({ "agent": { "id": "a2", "status": "running" }, "error": null });
+    let step = |revision: u64, phase: &str| json!({ "kind": "agent", "revision": revision, "phase": phase });
+    let mut last = created.clone();
+    last["creation"] = step(3, "completed");
+    let mut plugin = Plugin::run(
+        r#"const { status } = await paseo.agents.create({
+            config: { provider: "claude/opus", options: { a: 1 }, featureValues: { a: 0, b: 2 } },
+            cwd: "/w", title: "T", prompt: "go", labels: { l: "1" }, parent: paseo.agents.ref("boss"),
+        });
+        log(status);
+        const workspace = paseo.workspaces.ref("w1");
+        const agent = await workspace.agents.create({
+            config: { provider: "codex/gpt" }, onEvent: ({ phase }) => log(phase),
+        });
+        log([agent.id, workspace.directory]);
+        await paseo.agents.create({ config: { provider: "claude" }, cwd: "/w" });"#,
+        &[
+            ("agent.create.request", created),
+            ("agent.create.request", last),
+            (
+                "fetch_workspaces_request",
+                json!({ "entries": [{ "id": "w10" }], "pageInfo": { "nextCursor": "c" } }),
+            ),
+            (
+                "fetch_workspaces_request",
+                json!({ "entries": [{ "id": "w1", "workspaceDirectory": "/one" }], "pageInfo": { "nextCursor": null } }),
+            ),
+        ],
+    );
+    let failed = json!([
+        "failed",
+        "Expected config.provider in \"provider/model\" format",
+        null
+    ]);
+    assert_eq!(
+        plugin.until(failed.clone()),
+        [
+            json!("running"),
+            json!("completed"),
+            json!(["a2", "/one"]),
+            failed
+        ]
+    );
+    let sent = plugin.host.sent();
+    assert_eq!(
+        sent[0],
+        json!({
+            "type": "agent.create.request", "initialPrompt": "go", "callerAgentId": "boss",
+            "config": { "provider": "claude", "model": "opus", "cwd": "/w", "title": "T",
+                "providerOptions": { "a": 1, "b": 2 } },
+            "labels": { "l": "1", "paseo.parent-agent-id": "boss", "paseo.parent-server-id": "host" },
+        })
+    );
+    assert_eq!(sent[2]["page"], json!({ "limit": 200, "cursor": "c" }));
+    assert_eq!(
+        sent[3],
+        json!({
+            "type": "agent.create.request", "workspaceId": "w1", "subscribe": true,
+            "config": { "provider": "codex", "model": "gpt", "cwd": "/one" },
+        })
+    );
+    assert!(plugin.host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn background_work_is_listed_then_followed() {
+    let work = |id: &str| json!([{ "id": id }]);
+    let mut plugin = Plugin::run(
+        r#"const stop = paseo.agents.ref("a1").backgroundWork.subscribe((items) => log(items.map(({ id }) => id)));"#,
+        &[
+            (
+                "session.events.set_subscription.request",
+                json!({ "subscriptionId": "s1" }),
+            ),
+            (
+                "agent.background_work.list.request",
+                json!({ "items": work("one"), "error": null }),
+            ),
+        ],
+    );
+    let mut listed = plugin.until(json!(["one"]));
+    listed.retain(|line| line != "done");
+    assert_eq!(listed, [json!(["one"])]);
+    let changed = |agent: &str, items: Value| {
+        json!({ "update": { "type": "agent.background_work.update",
+            "payload": { "subscriptionId": "s1", "agentId": agent, "items": items } } })
+    };
+    plugin.host.update(changed("other", work("x")));
+    plugin.host.update(changed("a1", work("two")));
+    let followed = plugin.until(json!(["two"]));
+    assert!(!followed.contains(&json!(["x"])), "{followed:?}");
+    assert_eq!(
+        plugin.host.sent()[0],
+        json!({ "type": "session.events.set_subscription.request",
+            "events": ["agent.background_work.update"] })
+    );
+}
+
+#[test]
+fn a_directory_subscription_feeds_the_handles() {
+    let directory = json!({ "subscriptionId": "s1", "entries": [], "pageInfo": {} });
+    let mut plugin = Plugin::run(
+        r#"const handle = paseo.workspaces.ref("w1");
+        const { subscription } = await paseo.workspaces.list({ subscribe: {}, requestId: "mine" });
+        subscription.subscribe({ snapshot: ({ entries }) => log(entries.length), update() {} });
+        const off = handle.subscribe(async (update) => {
+            log([update.kind, handle.name]);
+            if (update.kind === "upsert") return;
+            off();
+            await subscription.release();
+            log("released");
+        });
+        log(subscription.subscriptionId);"#,
+        &[("fetch_workspaces_request", directory.clone())],
+    );
+    plugin.until(json!("done"));
+    assert_eq!(
+        plugin.host.sent(),
+        [json!({ "type": "fetch_workspaces_request", "requestId": "mine", "subscribe": {} })]
+    );
+    let update =
+        |payload: Value| json!({ "update": { "type": "workspace_update", "payload": payload } });
+    plugin.host.update(update(
+        json!({ "kind": "upsert", "workspace": { "id": "w2" } }),
+    ));
+    plugin.host.update(update(
+        json!({ "kind": "upsert", "workspace": { "id": "w1", "name": "One" } }),
+    ));
+    // A new connection brings the directory again.
+    let mut again = directory;
+    again["entries"] = json!([{ "id": "w1" }]);
+    plugin.host.update(json!({ "snapshot": again }));
+    plugin
+        .host
+        .update(update(json!({ "kind": "remove", "id": "w1" })));
+    assert_eq!(
+        plugin.until(json!("released")),
+        [
+            json!(["upsert", "One"]),
+            json!(1),
+            json!(["remove", "One"]),
+            json!("released")
+        ]
+    );
+    assert!(plugin.host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_queue_subscription_applies_changes_in_order() {
+    let item = |id: &str, seq: u64| json!({ "seq": seq, "value": { "id": id, "seq": seq } });
+    let mut plugin = Plugin::run(
+        r#"paseo.agents.ref("a1").queue.subscribe(({ held, items }) => log([held, items.map(({ id }) => id)]));"#,
+        &[(
+            "agent.queue.sync.request",
+            json!({ "subscriptionId": "s1", "error": null,
+                "snapshot": { "items": [item("b", 2), item("a", 1)], "meta": { "held": false } } }),
+        )],
+    );
+    plugin.until(json!([false, ["a", "b"]]));
+    let event = json!({ "upserts": [item("c", 3)], "removals": [{ "id": "a", "seq": 4 }], "meta": { "held": true } });
+    plugin.host.update(
+        json!({ "update": { "type": "agent.queue.update", "payload": { "event": event } } }),
+    );
+    plugin.until(json!([true, ["b", "c"]]));
+}
+
+#[test]
+fn refusals_keep_their_code_and_terminals_take_keys() {
+    let refused = json!({ "$error": {
+        "message": "No such terminal", "requestId": "r", "requestType": "capture_terminal_request", "code": "not_found",
+    } });
+    let mut plugin = Plugin::run(
+        r#"const { entries } = await paseo.terminals.list({ workspaceId: "w1" });
+        log(entries);
+        const terminal = paseo.terminals.ref(entries[0]);
+        log(terminal.sendKeys(["ls", "Enter"]));
+        const later = await paseo.providers.waitForReady();
+        log(later.entries);
+        await terminal.capture({ stripAnsi: true });"#,
+        &[
+            (
+                "list_terminals_request",
+                json!({ "requestId": "r", "terminals": [
+                    { "id": "t1", "workspaceId": "w1", "cwd": "/w", "name": "zsh", "title": "x" }, { "id": "t2" },
+                ] }),
+            ),
+            (
+                "session.events.set_subscription.request",
+                json!({ "subscriptionId": "s1" }),
+            ),
+            (
+                "get_providers_snapshot_request",
+                json!({ "requestId": "r", "entries": [{ "provider": "claude", "status": "ready" }] }),
+            ),
+            ("capture_terminal_request", refused),
+        ],
+    );
+    let failed = json!([
+        "failed",
+        "No such terminal requestType=capture_terminal_request code=not_found",
+        "not_found"
+    ]);
+    assert_eq!(
+        plugin.until(failed.clone()),
+        [
+            json!([{ "id": "t1", "workspaceId": "w1", "cwd": "/w", "name": "zsh" }]),
+            json!(3),
+            json!([{ "provider": "claude", "status": "ready" }]),
+            failed,
+        ]
+    );
+    let sent = plugin.host.sent();
+    assert_eq!(
+        sent[1],
+        json!({ "type": "terminal_input", "terminalId": "t1", "message": { "type": "input", "data": "ls\r" } })
+    );
+}

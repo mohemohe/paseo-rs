@@ -24,8 +24,7 @@ use paseo_core::{
     create_sqlite_timeline_backend, open_paseo_database, read_persisted_config,
 };
 use paseo_plugin_ui::{
-    HostCallError, HostCompletion, PluginAgent, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent,
+    HostCallError, HostCompletion, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::workspace::{WorkspaceDescriptor, WorkspaceProjectDescriptor};
 use paseo_protocol::{
@@ -92,6 +91,7 @@ mod host_settings;
 mod mcp_server;
 mod plugin_entities;
 mod plugin_files;
+mod plugin_session;
 mod plugin_timelines;
 mod remote_agent_live;
 mod remote_heartbeat;
@@ -104,6 +104,7 @@ use host_settings::{
     server_info_view, update_host,
 };
 pub(crate) use plugin_files::PluginFileCommand;
+pub(crate) use plugin_session::PluginSessionCommand;
 pub(crate) use plugin_timelines::PluginTimelineCommand;
 mod queue;
 
@@ -8653,7 +8654,6 @@ async fn run_connected(
                                     && let Some(supervisor) = &plugin_panels
                                 {
                                     supervisor.send(PluginPanelCommand::DirectoryChanged {
-                                        agents: plugin_agents(&directory),
                                         panel_workspaces: directory_members(&directory)
                                             .map(|(workspace, agent)| (agent.id.clone(), workspace))
                                             .collect(),
@@ -14410,51 +14410,6 @@ fn upsert_agent(
         .insert(snapshot.id.clone(), BridgeAgentRecord { snapshot, project });
 }
 
-fn plugin_agent(record: &BridgeAgentRecord, workspace_id: Option<String>) -> PluginAgent {
-    let agent = &record.snapshot;
-    PluginAgent {
-        id: agent.id.clone(),
-        workspace_id,
-        provider: agent.provider.clone(),
-        cwd: agent.cwd.clone(),
-        title: agent.title.as_option().cloned(),
-        model: agent.model.as_option().cloned(),
-        status: serde_json::to_value(agent.status)
-            .ok()
-            .and_then(|status| status.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-        created_at: agent.created_at.clone(),
-        updated_at: agent.updated_at.clone(),
-        archived_at: agent.archived_at.as_value().cloned(),
-        parent_agent_id: parent_agent_id(agent),
-        labels: agent.labels.clone(),
-        project: record
-            .project
-            .as_ref()
-            .and_then(|project| serde_json::to_value(project).ok()),
-    }
-}
-
-fn plugin_agents(directory: &DirectoryState) -> Vec<PluginAgent> {
-    directory
-        .agents
-        .values()
-        // A broader desktop subscription must not expand plugin access.
-        .filter(|record| record.snapshot.background != Some(true))
-        .filter_map(|record| {
-            let workspace_id = agent_workspace_id(record, &directory.workspaces);
-            if workspace_id
-                .as_ref()
-                .and_then(|id| directory.workspaces.get(id))
-                .is_some_and(|w| w.background == Some(true))
-            {
-                return None;
-            }
-            Some(plugin_agent(record, workspace_id))
-        })
-        .collect()
-}
-
 fn process_session_message(
     directory: &mut DirectoryState,
     live: &LiveSubscriptions,
@@ -19092,7 +19047,6 @@ mod sidebar_projection_tests {
         agent.workspace_id = Some("wks_b".into());
         upsert_agent(&mut directory, agent, None);
         assert_eq!(directory_members(&directory).next().unwrap().0, "wks_b");
-        assert!(plugin_agents(&directory).is_empty());
     }
 
     #[test]
@@ -19161,7 +19115,6 @@ mod sidebar_projection_tests {
                 .iter()
                 .all(|row| row.agents.is_empty())
         );
-        assert!(plugin_agents(&directory)[0].workspace_id.is_none());
 
         let mut restored = directory.workspaces["wks_b"].clone();
         restored.id = "wks_restored".to_owned();

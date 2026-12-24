@@ -2960,8 +2960,8 @@ mod tests {
     fn sidebar_trailing_flattens_fragments_and_discards_invalid_content() {
         use paseo_plugin_runtime::{RuntimeCompiledModule, RuntimeModuleGraph};
         use paseo_plugin_ui::{
-            AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
-            PanelRenderInput, PluginClientHost, PluginUiRuntime, RpcInvocation,
+            ClientPluginBundle, HostCallError, HostCompletion, PanelRenderInput, PluginClientHost,
+            PluginUiRuntime, RpcInvocation,
         };
 
         struct Host;
@@ -2970,15 +2970,6 @@ mod tests {
                 &self,
                 _: RpcInvocation,
                 _: HostCompletion<Result<Value, HostCallError>>,
-            ) {
-                unreachable!()
-            }
-
-            fn list_agents(
-                &self,
-                _: AgentListInvocation,
-                _: AgentEventSink,
-                _: HostCompletion<Result<(), HostCallError>>,
             ) {
                 unreachable!()
             }

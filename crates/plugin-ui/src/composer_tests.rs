@@ -1,11 +1,10 @@
 //! Composer pills: button behaviors, component icons, popovers and declarative pill items.
 
 use crate::{
-    AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillBehavior,
-    ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface, HostCallError,
-    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelRenderInput, PluginAgent,
-    PluginClientHost, PluginIcon, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation,
-    RpcOutput, RpcSubscriptionEvent,
+    ClientPluginBundle, ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry,
+    ComposerSurface, HostCallError, HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree,
+    PanelRenderInput, PluginClientHost, PluginIcon, PluginSessionRequest, PluginUiEvent,
+    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_plugin_runtime::{RuntimeCompiledModule, RuntimeModuleGraph};
 use serde_json::{Value, json};
@@ -16,7 +15,7 @@ type Page = HostCompletion<Result<RpcOutput, HostCallError>>;
 
 #[derive(Default)]
 struct TimelineHost {
-    agents: Vec<PluginAgent>,
+    agents: Vec<Value>,
     streams: Mutex<BTreeMap<u64, (String, RpcEventSink)>>,
     pages: Mutex<Vec<(String, Value, Page)>>,
 }
@@ -24,14 +23,9 @@ struct TimelineHost {
 impl PluginClientHost for TimelineHost {
     fn invoke_rpc(&self, _: RpcInvocation, _: HostCompletion<Result<Value, HostCallError>>) {}
 
-    fn list_agents(
-        &self,
-        _: AgentListInvocation,
-        events: AgentEventSink,
-        completion: HostCompletion<Result<(), HostCallError>>,
-    ) {
-        events.snapshot(self.agents.clone());
-        completion.complete(Ok(()));
+    fn session_subscribe(&self, _: u64, _: PluginSessionRequest, events: RpcEventSink) {
+        let snapshot = json!({ "snapshot": { "subscriptionId": "s1", "entries": self.agents } });
+        events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(snapshot))));
     }
 
     fn fetch_agent_timeline(&self, _: u64, agent_id: &str, options: Value, completion: Page) {
@@ -459,14 +453,13 @@ fn pill_items_draw_per_agent_and_open_their_own_popover() {
 #[test]
 fn agent_refs_read_and_stream_timelines() {
     let host = Arc::new(TimelineHost {
-        agents: vec![PluginAgent {
-            id: "agent-1".into(),
-            workspace_id: Some("workspace-1".into()),
-            provider: "claude".into(),
-            labels: BTreeMap::from([("ttl".into(), "5m".into())]),
-            project: Some(json!({ "projectName": "Paseo" })),
-            ..PluginAgent::default()
-        }],
+        agents: vec![json!({
+            "agent": {
+                "id": "agent-1", "workspaceId": "workspace-1", "provider": "claude",
+                "labels": { "ttl": "5m" }, "archivedAt": null,
+            },
+            "project": { "projectName": "Paseo" },
+        })],
         ..TimelineHost::default()
     });
     let runtime = start_with(
