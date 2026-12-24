@@ -861,6 +861,7 @@ impl Look<'_> {
             .compose
             .frame_images
             .resolver(0, None, "", self.state);
+        let references = sidebar_actions::forge_references(self.state);
         let markdown = Markdown::new(crate::markdown_html::to_markdown(body).into_owned())
             // Upstream shows a comment with `destinations="https"`.
             .images(move |source| {
@@ -869,6 +870,11 @@ impl Look<'_> {
             })
             .hard_breaks(true)
             .selectable(true)
+            .text_links(references.clone(), move |run: &str| {
+                references
+                    .as_ref()
+                    .map_or_else(Vec::new, |own| own.links(run))
+            })
             .on_link_tx(|s: &mut State, url: &str, _: &mut Tx| {
                 sidebar_actions::open_pr_link(s, url);
             })

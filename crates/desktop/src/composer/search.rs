@@ -125,7 +125,7 @@ fn dispatch(state: &mut State) {
                     request_id,
                 },
                 workspace.and_then(|w| w.forge.clone()),
-                workspace.and_then(|w| w.forge_host.clone()),
+                workspace.and_then(|w| Some(w.forge_web.as_ref()?.host.clone())),
             )
         }
         Source::Plugin(plugin_id, source) => Search::Plugin {

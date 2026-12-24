@@ -255,7 +255,7 @@ pub struct Workspace {
     /// The host project kind, independent of this particular checkout.
     pub git_project: bool,
     pub forge: Option<String>,
-    pub forge_host: Option<String>,
+    pub forge_web: Option<paseo_protocol::ForgeWeb>,
     pub path: String,
     /// The descriptor's `title` (an agent-written summary); the sidebar prefers it to `name`.
     pub title: Option<String>,

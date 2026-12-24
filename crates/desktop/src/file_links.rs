@@ -203,12 +203,20 @@ pub(crate) fn is_found_path_target(target: &str) -> bool {
     target.starts_with(INLINE_CODE_PATH_SCHEME) || target.starts_with(PROSE_PATH_SCHEME)
 }
 
-/// The file paths in a run of prose, as links whose target is the path as written.
-pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
-    prose_path_ranges(run)
-        .into_iter()
-        .map(|range| TextLink::new(range.clone(), prose_path_target(&run[range])))
-        .collect()
+/// The file paths in a run of prose, as links whose target is the path as written, and the
+/// issues it names.
+pub(crate) fn prose_links(
+    run: &str,
+    references: Option<&crate::forge_url::References>,
+) -> Vec<TextLink> {
+    // Where two of them overlap, Rune keeps the first: `a/b/c#1` is an issue.
+    let mut links = references.map_or_else(Vec::new, |own| own.links(run));
+    links.extend(
+        prose_path_ranges(run)
+            .into_iter()
+            .map(|range| TextLink::new(range.clone(), prose_path_target(&run[range]))),
+    );
+    links
 }
 
 /// Recognize HTTP(S) URLs and file paths in inline code.
@@ -1275,7 +1283,7 @@ mod tests {
         // A malformed escape leaves the destination as written.
         assert_eq!(file_link_path("a/100%.md").as_deref(), Some("a/100%.md"));
         // A path found in prose or inline code is taken as written.
-        let found = prose_links("see docs/a%20b.md");
+        let found = prose_links("see docs/a%20b.md", None);
         assert_eq!(found.len(), 1);
         let target = inline_code_target("docs/a%20b.md").expect("a path");
         assert_eq!(file_link_path(&target).as_deref(), Some("docs/a%20b.md"));

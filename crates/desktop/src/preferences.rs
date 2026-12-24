@@ -776,7 +776,7 @@ setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External
 setting_enum!(PullRequestLocation, Explorer,
     Main => "main", Side => "side", Explorer => "explorer");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
-setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
+setting_enum!(pub(crate) TurnDisplayMode, CollapseToolCalls,
     CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
 setting_enum!(pub(crate) UpdateMode, Automatic,
     Automatic => "automatic", Notify => "notify", Off => "off");
@@ -1142,7 +1142,14 @@ impl AppSettings {
                 .filter(|source| v["openInSidePane"][source.key()] == true)
                 .collect(),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
-            turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
+            // Every saved file used to name the mode, chosen or not, and that was this one.
+            turn_display_mode: if v["chatDisplayChosen"] != true
+                && v["chatDisplay"] == "collapseTurns"
+            {
+                TurnDisplayMode::default()
+            } else {
+                TurnDisplayMode::parse(&v["chatDisplay"])
+            },
             chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
             update_mode: UpdateMode::parse(&v["updateMode"]),
@@ -1192,6 +1199,7 @@ impl AppSettings {
                 .collect::<BTreeMap<_, _>>(),
             "sendBehavior": self.send_behavior.as_str(),
             "chatDisplay": self.turn_display_mode.as_str(),
+            "chatDisplayChosen": true,
             "chatOutlineEnabled": self.chat_outline_enabled,
             "autoExpandReasoning": self.auto_expand_reasoning,
             "updateMode": self.update_mode.as_str(),
@@ -1476,7 +1484,8 @@ mod tests {
             ("collapseToolCalls", TurnDisplayMode::CollapseToolCalls),
             ("collapseTurns", TurnDisplayMode::CollapseTurns),
         ] {
-            let settings = AppSettings::parse(&json!({"chatDisplay": wire}));
+            let settings =
+                AppSettings::parse(&json!({"chatDisplay": wire, "chatDisplayChosen": true}));
             assert_eq!(settings.turn_display_mode, mode);
             assert_eq!(settings.to_json()["chatDisplay"], wire);
         }
@@ -1484,10 +1493,11 @@ mod tests {
             json!({}),
             json!({"chatDisplay":"unknown"}),
             json!({"chatDisplay":false}),
+            json!({"chatDisplay":"collapseTurns"}),
         ] {
             assert_eq!(
                 AppSettings::parse(&value).turn_display_mode,
-                TurnDisplayMode::CollapseTurns
+                TurnDisplayMode::CollapseToolCalls
             );
         }
     }

@@ -1502,9 +1502,10 @@ fn assistant_message(
     let server = server_id.or(displayed.as_deref());
     let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
+    let references = crate::sidebar_actions::forge_references(state);
     let version = (
         (controls, lang == Lang::En),
-        (body_digest(query), active),
+        (body_digest(query), active, references.clone()),
         rune_kit::math::version(&key),
         (server, cwd, images.version(reply_id)),
         workspace,
@@ -1567,7 +1568,9 @@ fn assistant_message(
                     )
                 })
                 .code_link(t.accent_bright, file_links::inline_code_target)
-                .text_links(0_u8, file_links::prose_links)
+                .text_links(references.clone(), move |run: &str| {
+                    file_links::prose_links(run, references.as_ref())
+                })
                 .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover, lang))
                 .code_frame_key((
                     lang == Lang::En,

@@ -1382,6 +1382,7 @@ pub(crate) fn timeline_thinking_scene(state: &mut State) {
 /// A short final answer keeps the entire folded turn and its footer in view.
 fn timeline_collapsed_turn_scene(state: &mut State) {
     default_scene(state);
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseTurns;
     let workspace = state.selected_workspace.clone();
     let agent = state.selected_agent.clone();
     let rows = &mut state.agent_mut(&workspace, &agent).unwrap().timeline;

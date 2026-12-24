@@ -1803,6 +1803,21 @@ fn path_in_repository(
     }
 }
 
+fn forge_remote(workspace: &crate::state::Workspace) -> Option<crate::forge_url::Remote<'_>> {
+    let web = workspace.forge_web.as_ref();
+    Some(crate::forge_url::Remote {
+        forge: workspace.forge.as_deref(),
+        web_host: web.map(|web| web.host.as_str()),
+        reference_repository: web.and_then(|web| web.reference_repository.as_deref()),
+        url: workspace.git.as_ref()?.remote_url.as_deref()?,
+    })
+}
+
+/// What `#12` in a text of the selected workspace refers to.
+pub(crate) fn forge_references(state: &State) -> Option<crate::forge_url::References> {
+    crate::forge_url::references(&forge_remote(state.selected_workspace()?)?)
+}
+
 /// The git host's page of the selected workspace's branch, or of the shown file (upstream
 /// `planForgeOpenTarget`): the host's id and name, and the address.
 fn forge_target(state: &State) -> Option<(&'static str, &'static str, String)> {
@@ -1813,12 +1828,8 @@ fn forge_target(state: &State) -> Option<(&'static str, &'static str, String)> {
         Some((path_in_repository(git, &workspace.path, &resolved)?, lines))
     });
     crate::forge_url::target(
-        &crate::forge_url::Checkout {
-            forge: workspace.forge.as_deref(),
-            web_host: workspace.forge_host.as_deref(),
-            remote_url: git.remote_url.as_deref()?,
-            branch: workspace.branch.as_deref()?,
-        },
+        &forge_remote(workspace)?,
+        workspace.branch.as_deref()?,
         file.as_ref().map(|(path, lines)| (path.as_str(), *lines)),
     )
 }

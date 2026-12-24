@@ -399,7 +399,7 @@ fn workspace_from_descriptor(
         name: workspace.name.clone(),
         project_name: facts.project_name,
         forge: workspace.forge.clone(),
-        forge_host: workspace.forge_web.as_ref().map(|web| web.host.clone()),
+        forge_web: workspace.forge_web.clone(),
         git_project: workspace.project_kind.as_option()
             == Some(&paseo_protocol::workspace::ProjectKind::Git),
         project_id: workspace.project_id.or_empty().to_owned(),

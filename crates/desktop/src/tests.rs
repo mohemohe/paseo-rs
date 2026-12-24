@@ -4930,12 +4930,15 @@ mod script_replay {
     }
 }
 
-/// The default reply renders as one Markdown message under its prompt, its tool calls fold into
-/// summary rows that expand into the calls, and the finished turn ends in a footer with its
+/// The reply renders as one Markdown message under its prompt, the turn's work folds into a
+/// summary row that expands into the calls, and the finished turn ends in a footer with its
 /// working time.
 #[test]
-fn the_default_turn_folds_tool_calls_and_ends_in_a_footer() {
-    let mut rt = runtime(State::default());
+fn a_collapsed_turn_folds_its_work_and_ends_in_a_footer() {
+    let mut state = State::default();
+    // By default only the runs of tool calls fold.
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseTurns;
+    let mut rt = runtime(state);
     rt.frame(0.0);
     assert!(rt.find("timeline-entry-entry-1").is_some());
     assert!(rt.find("timeline-entry-entry-2").is_some());
@@ -7224,6 +7227,7 @@ fn timeline_jump_reuses_loaded_ranges_and_rejects_superseded_windows() {
 fn find_reveals_intermediate_replies_and_thinking_inside_completed_turns() {
     let mut state = State::default();
     state.settings.auto_expand_reasoning = true;
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseTurns;
     let mut rt = runtime(state);
     rt.frame(0.);
     assert!(rt.find("timeline-entry-entry-1-intro").is_none());

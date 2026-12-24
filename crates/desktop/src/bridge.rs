@@ -3945,8 +3945,8 @@ impl DirectoryState {
                 return false;
             }
             let base = descriptor_facts(workspace).git;
-            previous.and_then(|c| c.forge_host.as_ref())
-                != next.as_ref().and_then(|c| c.forge_host.as_ref())
+            previous.and_then(|c| c.forge_web.as_ref())
+                != next.as_ref().and_then(|c| c.forge_web.as_ref())
                 || projected_git(workspace, base.clone(), previous)
                     != projected_git(workspace, base, next.as_ref())
         });
@@ -14933,11 +14933,11 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 name: workspace.name.clone(),
                 project_name: facts.project_name,
                 forge: workspace.forge.clone(),
-                forge_host: directory
+                forge_web: directory
                     .checkouts
                     .get(&workspace.workspace_directory)
-                    .and_then(|c| c.forge_host.clone())
-                    .or_else(|| workspace.forge_web.as_ref().map(|web| web.host.clone())),
+                    .and_then(|c| c.forge_web.clone())
+                    .or_else(|| workspace.forge_web.clone()),
                 git_project: workspace.project_kind.as_option()
                     == Some(&paseo_protocol::workspace::ProjectKind::Git),
                 project_id: workspace.project_id.or_empty().to_owned(),

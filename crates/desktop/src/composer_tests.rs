@@ -7295,7 +7295,10 @@ fn plus_menu_opens_forge_search_and_discards_superseded_results() {
         .unwrap();
     workspace.path = "/checkout".into();
     workspace.forge = Some("gitlab".into());
-    workspace.forge_host = Some("gitlab.acme.com".into());
+    workspace.forge_web = Some(paseo_protocol::ForgeWeb {
+        host: "gitlab.acme.com".into(),
+        reference_repository: None,
+    });
     let cwd = format!("{}/subdir", workspace.path);
     let id = state.selected_agent.clone();
     state.agent_by_id_mut(&id).unwrap().config.cwd = cwd.clone();
