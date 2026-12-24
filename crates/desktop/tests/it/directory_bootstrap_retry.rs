@@ -8,6 +8,7 @@
 //! bounded.
 
 use crate::offline_daemon;
+use crate::select_host::create_workspace_at;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use paseo_daemon::{DaemonConfig, DaemonHandle};
-use paseo_desktop::bridge::{self, BridgeEvent, BridgeHandle, BridgeOptions};
-use paseo_desktop::state::ConnectionStatus;
+use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
+use paseo_desktop::state::{ConnectionStatus, ServerInfoRole};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -142,4 +143,54 @@ async fn rejected_workspace_subscription_is_retried_until_the_directory_is_ready
     bounded(daemon.shutdown())
         .await
         .expect("test daemon should shut down");
+}
+
+/// A host sends at most 200 workspaces at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_longer_than_one_page_is_read_to_its_end() {
+    let home = tempfile::tempdir().expect("temporary daemon home");
+    let daemon = start_test_daemon(&home).await;
+    let address = daemon.local_addr().to_string();
+    let created = create_workspace_at(&address, home.path(), "first").await;
+    bounded(daemon.shutdown()).await.expect("stop the daemon");
+    let registry = home.path().join("projects/workspaces.v2.json");
+    let text = std::fs::read_to_string(&registry).expect("workspace registry");
+    let mut records: Vec<serde_json::Value> = serde_json::from_str(&text).expect("records");
+    let first = records[0].to_string();
+    records.extend((1..250).map(|n| {
+        let copy = first.replace(&created, &format!("{created}{n:03}"));
+        serde_json::from_str(&copy).expect("copied record")
+    }));
+    std::fs::write(&registry, serde_json::to_vec(&records).unwrap()).expect("write the registry");
+
+    let daemon = start_test_daemon(&home).await;
+    let bridge = spawn_test_bridge(&home);
+    let (info, _) = wait_connected_for(&bridge.events, |event| {
+        matches!(event, BridgeEvent::ServerInfo(_, ServerInfoRole::Manager))
+    });
+    let BridgeEvent::ServerInfo(info, _) = info else {
+        unreachable!("the predicate matched the server info");
+    };
+    let (shown, _) = wait_connected_for(&bridge.events, |event| {
+        matches!(event, BridgeEvent::Directory { .. })
+    });
+    assert!(matches!(shown, BridgeEvent::Directory { workspaces } if workspaces.len() == 250));
+
+    // The sidebar reads the hosts that are not shown on their own.
+    bridge
+        .commands
+        .send(BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: info.server_id,
+        })
+        .expect("read the host's directory");
+    let (read, _) = wait_connected_for(&bridge.events, |event| {
+        matches!(event, BridgeEvent::HostWorkspaceDirectory { .. })
+    });
+    let BridgeEvent::HostWorkspaceDirectory { result, .. } = read else {
+        unreachable!("the predicate matched the directory");
+    };
+    assert_eq!(result.expect("directory").workspaces.len(), 250);
+
+    assert!(bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
+    bounded(daemon.shutdown()).await.expect("stop the daemon");
 }

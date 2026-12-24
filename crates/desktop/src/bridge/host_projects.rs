@@ -1,8 +1,8 @@
 use super::*;
 use crate::state::host_remote_data::{STALE_PROJECT_CONFIG, UNEXPECTED};
 use paseo_protocol::{
-    PageLimit, ProjectConfigError, ProjectConfigResult, RequiredNullable, WorkspaceDirectoryFilter,
-    WorkspacePageRequest,
+    FetchWorkspacesRequestPayload, PageLimit, ProjectConfigError, ProjectConfigResult,
+    RequiredNullable, WorkspaceDirectoryFilter, WorkspacePageRequest,
 };
 
 fn config_error(lang: Lang, error: ProjectConfigError) -> String {

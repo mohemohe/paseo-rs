@@ -33,9 +33,8 @@ use paseo_protocol::{
     AgentStreamEvent, AgentTimelineCursor, AgentTimelineDirection, AgentTimelineItem,
     AgentTimelineListPromptsResponsePayload, AgentTimelineRetirement, AgentTimelineRewindPayload,
     AgentTimelineSearchResponsePayload, AgentUpdatePayload, FetchAgentTimelineResponsePayload,
-    FetchAgentsRequestPayload, FetchWorkspacesRequestPayload, PluginCatalogCachedClientBundle,
-    PluginCatalogEntry, PluginCatalogGetRequestPayload, PluginIdRequestPayload,
-    PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
+    PluginCatalogCachedClientBundle, PluginCatalogEntry, PluginCatalogGetRequestPayload,
+    PluginIdRequestPayload, PluginListItem as DaemonPluginListItem, PluginListRequestPayload,
     PluginLogStream as DaemonPluginLogStream, PluginLogsGetRequestPayload,
     PluginRpcInvokeRequestPayload, PluginSetRequiredRequestPayload, PluginSourceIdentity,
     PluginStatus as DaemonPluginStatus, ProjectPlacement, ProjectUpdatePayload, ProviderOptions,
@@ -60,7 +59,7 @@ use crate::composer::{
 };
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_panel::{PluginCommandRef, PluginPanelCommand, PluginPanelSupervisor};
-use crate::schedules::{AgentDirectory, Reply as ScheduleReply, Request as ScheduleRequest};
+use crate::schedules::{Reply as ScheduleReply, Request as ScheduleRequest};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
@@ -85,6 +84,7 @@ pub(crate) type HostControlsResult = Result<
     String,
 >;
 mod browser_host;
+mod directory_pages;
 pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
@@ -3817,6 +3817,10 @@ struct DirectorySubscription {
     requested_id: Option<String>,
     /// The id updates carry, known once the response arrives.
     subscription_id: Option<String>,
+    /// Where the page to ask for next starts.
+    next_page: Option<paseo_protocol::NonEmptyString>,
+    /// Whether `request_id` asks for a page after the first.
+    continued: bool,
 }
 
 impl DirectorySubscription {
@@ -3825,7 +3829,18 @@ impl DirectorySubscription {
             request_id,
             requested_id: subscribe.subscription_id.clone(),
             subscription_id: None,
+            next_page: None,
+            continued: false,
         }
+    }
+
+    /// Asks for the page after the one that arrived, under a request id of its own. The
+    /// subscription was made with the first page.
+    fn request_page(&mut self) -> Option<(String, paseo_protocol::NonEmptyString)> {
+        let cursor = self.next_page.take()?;
+        self.request_id = new_request_id();
+        self.continued = true;
+        Some((self.request_id.clone(), cursor))
     }
 
     /// Accepts the response to this subscription's request and records the
@@ -3834,7 +3849,9 @@ impl DirectorySubscription {
         if request_id != self.request_id {
             return false;
         }
-        self.subscription_id = subscription_id.or(self.requested_id.as_ref()).cloned();
+        if !self.continued {
+            self.subscription_id = subscription_id.or(self.requested_id.as_ref()).cloned();
+        }
         true
     }
 
@@ -3939,9 +3956,6 @@ struct DirectoryState {
     workspaces_loaded: bool,
     agents_loaded: bool,
     schedule_agents_changed: bool,
-    // Keep any additional pages out of the workspace projection.
-    schedule_agent_cursor: Option<paseo_protocol::NonEmptyString>,
-    schedule_agent_tail: Option<AgentDirectory>,
     pending_timeline: BTreeMap<String, Vec<TimelineEntry>>,
     seen_stream_positions: HashMap<String, BTreeSet<(String, u64)>>,
     next_local_timeline_seq: u64,
@@ -4028,8 +4042,6 @@ impl DirectoryState {
             workspaces_loaded: false,
             agents_loaded: false,
             schedule_agents_changed: false,
-            schedule_agent_cursor: None,
-            schedule_agent_tail: None,
             pending_timeline: BTreeMap::new(),
             seen_stream_positions: HashMap::new(),
             next_local_timeline_seq: 1,
@@ -4181,6 +4193,19 @@ impl DirectoryState {
             DirectoryKind::Workspaces => self.workspace_subscription = subscription,
             DirectoryKind::Agents => self.agent_subscription = subscription,
         }
+    }
+
+    /// The requests for the pages that follow the ones that arrived.
+    fn next_pages(&mut self, include_background: Option<bool>) -> Vec<SessionInboundMessage> {
+        let workspaces = self.workspace_subscription.request_page();
+        let agents = self.agent_subscription.request_page();
+        let workspaces = workspaces.map(|(id, cursor)| {
+            directory_pages::workspaces_request(id, include_background, Some(cursor), None)
+        });
+        let agents = agents.map(|(id, cursor)| {
+            directory_pages::agents_request(id, include_background, Some(cursor), None)
+        });
+        workspaces.into_iter().chain(agents).collect()
     }
 
     /// Error event for a request on the events connection that the daemon
@@ -7245,32 +7270,12 @@ async fn send_subscription(
     let subscribe = client.subscribe_request();
     let subscription = DirectorySubscription::requested(new_request_id(), &subscribe);
     let request_id = subscription.request_id.clone();
-    let message = match kind {
-        DirectoryKind::Workspaces => {
-            SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
-                include_background: client.supports_background_workspaces().then_some(true),
-                request_id,
-                filter: None,
-                sort: None,
-                page: None,
-                subscribe: Some(subscribe),
-                sync: None,
-            }))
-        }
-        DirectoryKind::Agents => {
-            SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-                request_id,
-                scope: None,
-                include_background: client.supports_background_workspaces().then_some(true),
-                filter: None,
-                order: None,
-                sort: None,
-                page: None,
-                subscribe: Some(subscribe),
-                sync: None,
-            }))
-        }
+    let include_background = client.supports_background_workspaces().then_some(true);
+    let request = match kind {
+        DirectoryKind::Workspaces => directory_pages::workspaces_request,
+        DirectoryKind::Agents => directory_pages::agents_request,
     };
+    let message = request(request_id, include_background, None, Some(subscribe));
     client.send(message).await?;
     Ok(subscription)
 }
@@ -7965,8 +7970,6 @@ async fn run_connected(
     let lang = &checkout_connector.lang;
     let mut import_listings = JoinSet::new();
     let mut schedule_tasks = JoinSet::new();
-    let mut schedule_pages = JoinSet::new();
-    let mut schedule_directory_requested = false;
     let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
         composer_client,
@@ -8234,19 +8237,12 @@ async fn run_connected(
     let mut file_events: Option<ProjectReply<FileBridgeEvent>> = None;
     let exit = 'connected: loop {
         directory.save_due();
-        if schedule_directory_requested && directory.agents_loaded {
-            schedule_directory_requested = false;
-            if directory.schedule_agent_tail.is_none()
-                && schedule_pages.is_empty()
-                && let Some(cursor) = directory.schedule_agent_cursor.clone()
-            {
-                let connector = checkout_connector.clone();
-                schedule_pages.spawn(async move {
-                    let mut client = manager_client(&connector, &connector.manager_id)
-                        .await
-                        .ok()?;
-                    schedule_host::agent_pages(&mut client, Some(cursor)).await
-                });
+        let include_background = events_client
+            .supports_background_workspaces()
+            .then_some(true);
+        for request in directory.next_pages(include_background) {
+            if let Err(error) = events_client.send(request).await {
+                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
             }
         }
         // request() consumes unrelated frames. Give each concurrent scan its own
@@ -8737,15 +8733,6 @@ async fn run_connected(
                             Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "インポート対象の一覧を取得できませんでした: {0}", &[&error.to_string()])),
                         }
                     }
-                    Some(finished) = schedule_pages.join_next() => {
-                        if let Ok(Some(tail)) = finished {
-                            directory.schedule_agent_tail = Some(tail);
-                            directory.schedule_agents_changed = true;
-                            if !emit_schedule_agents(&mut directory, events, waker) {
-                                break 'connected LoopExit::Shutdown;
-                            }
-                        }
-                    }
                     Some(finished) = schedule_tasks.join_next() => {
                         match finished {
                             Ok(event) => {
@@ -9182,7 +9169,6 @@ async fn run_connected(
                                         && server_id == checkout_connector.manager_id
                                         && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
                                     {
-                                        schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
                                         queue_control_request(lang.get(), &control_commands, ControlCommand::Schedule(server_id, request), events, waker);
                                     } else {
                                         // A routed request, or the manager while another host is shown,
@@ -14461,12 +14447,17 @@ fn process_session_message(
             for workspace in &payload.entries {
                 directory.setup_descriptor(workspace, waker);
             }
-            directory.workspaces = payload
-                .entries
-                .into_iter()
-                .map(|workspace| (workspace.id.clone(), workspace))
-                .collect();
-            directory.workspaces_loaded = true;
+            let subscription = &mut directory.workspace_subscription;
+            if !subscription.continued {
+                directory.workspaces.clear();
+            }
+            let info = &payload.page_info;
+            subscription.next_page = directory_pages::next(info.has_more, &info.next_cursor);
+            directory.workspaces_loaded = subscription.next_page.is_none();
+            let entries = payload.entries.into_iter();
+            directory
+                .workspaces
+                .extend(entries.map(|workspace| (workspace.id.clone(), workspace)));
             for project in payload.empty_projects {
                 directory
                     .projects
@@ -14614,10 +14605,16 @@ fn process_session_message(
             {
                 return true;
             }
-            directory.agents = payload
-                .entries
-                .into_iter()
-                .map(|entry| {
+            let subscription = &mut directory.agent_subscription;
+            if !subscription.continued {
+                directory.agents.clear();
+            }
+            let info = &payload.page_info;
+            subscription.next_page = directory_pages::next(info.has_more, &info.next_cursor);
+            directory.agents_loaded = subscription.next_page.is_none();
+            directory
+                .agents
+                .extend(payload.entries.into_iter().map(|entry| {
                     let agent = entry.agent;
                     (
                         agent.id.clone(),
@@ -14626,15 +14623,7 @@ fn process_session_message(
                             project: entry.project.0,
                         },
                     )
-                })
-                .collect();
-            directory.schedule_agent_tail = (!payload.page_info.has_more).then(AgentDirectory::new);
-            directory.schedule_agent_cursor = payload
-                .page_info
-                .next_cursor
-                .into_option()
-                .and_then(|cursor| paseo_protocol::NonEmptyString::new(cursor).ok());
-            directory.agents_loaded = true;
+                }));
             directory.schedule_agents_changed = true;
             if !directory.ready() {
                 return true;
@@ -14687,9 +14676,6 @@ fn process_session_message(
                     }
                     directory.schedule_agents_changed |=
                         directory.agents.remove(&agent_id).is_some();
-                    if let Some(tail) = &mut directory.schedule_agent_tail {
-                        directory.schedule_agents_changed |= tail.remove(&agent_id).is_some();
-                    }
                     directory.pending_timeline.remove(&agent_id);
                     directory.seen_stream_positions.remove(&agent_id);
                     return !directory.ready() || emit_directory(directory, events, waker);
@@ -15103,26 +15089,20 @@ fn emit_directory(
         && emit(events, waker, BridgeEvent::Directory { workspaces })
 }
 
-// Workspace projection can omit an agent awaiting workspace placement. A truncated bootstrap
-// cannot prove an agent is missing until the schedules screen has read the remaining pages.
+// Workspace projection can omit an agent awaiting workspace placement.
 fn emit_schedule_agents(
     directory: &mut DirectoryState,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
-    let Some(tail) = &directory.schedule_agent_tail else {
-        return true;
-    };
     if !std::mem::take(&mut directory.schedule_agents_changed) {
         return true;
     }
-    let mut agents = tail.clone();
-    agents.extend(
-        directory
-            .agents
-            .values()
-            .map(|record| schedule_host::agent_entry(&record.snapshot)),
-    );
+    let agents = directory
+        .agents
+        .values()
+        .map(|record| schedule_host::agent_entry(&record.snapshot))
+        .collect();
     emit(
         events,
         waker,
@@ -15810,6 +15790,8 @@ fn remote_projection_directory(lang: Lang) -> DirectoryState {
         request_id: String::new(),
         requested_id: None,
         subscription_id: None,
+        next_page: None,
+        continued: false,
     };
     let mut directory = DirectoryState::new(subscription.clone(), subscription);
     directory.lang = LangHandle::new(lang);
@@ -17378,37 +17360,104 @@ mod directory_subscription_tests {
         directory.workspaces.keys().map(String::as_str).collect()
     }
 
+    /// The request for the next page, as the host receives it.
+    fn next_page(directory: &mut DirectoryState) -> (String, Value) {
+        let requests = directory.next_pages(Some(true));
+        assert_eq!(requests.len(), 1);
+        let request = serde_json::to_value(&requests[0]).unwrap();
+        assert_eq!(request["page"]["limit"], 200);
+        assert!(request.get("subscribe").is_none());
+        assert!(directory.next_pages(Some(true)).is_empty());
+        let id = request["requestId"].as_str().unwrap().to_owned();
+        (id, request)
+    }
+
     #[test]
-    fn schedules_wait_for_all_primary_agent_pages_before_reporting_readiness() {
+    fn a_directory_is_shown_once_its_last_page_arrived() {
         let mut directory = modern_directory();
         directory.server_id = "primary".into();
+        let more = |mut response: Value| {
+            response["payload"]["pageInfo"] =
+                serde_json::json!({ "nextCursor": "next", "prevCursor": null, "hasMore": true });
+            response
+        };
         process(
             &mut directory,
+            more(workspaces_response(
+                WORKSPACE_REQUEST,
+                Some(HOST_WORKSPACE_SUBSCRIPTION),
+            )),
+        );
+        assert!(!directory.workspaces_loaded);
+        let (id, request) = next_page(&mut directory);
+        assert_eq!(request["type"], "fetch_workspaces_request");
+        assert_eq!(request["page"]["cursor"], "next");
+        // A rejected page starts the directory over.
+        assert_eq!(
+            directory.pending_subscription(&id),
+            Some(DirectoryKind::Workspaces)
+        );
+        process(
+            &mut directory,
+            workspace_upsert("wks_routed", Some(HOST_WORKSPACE_SUBSCRIPTION)),
+        );
+        let mut last = workspaces_response(&id, None);
+        last["payload"]["entries"] = serde_json::json!([workspace("wks_second")]);
+        process(&mut directory, last);
+        assert!(directory.workspaces_loaded);
+        assert_eq!(
+            workspace_ids(&directory),
+            ["wks_initial", "wks_routed", "wks_second"]
+        );
+        assert_eq!(
+            directory.workspace_subscription.subscription_id.as_deref(),
+            Some(HOST_WORKSPACE_SUBSCRIPTION)
+        );
+
+        let agents = |id: &str| {
             serde_json::json!({
                 "type": "fetch_agents_response",
                 "payload": {
-                    "requestId": AGENT_REQUEST,
-                    "subscriptionId": "agent-subscription",
+                    "requestId": id,
                     "entries": [],
-                    "pageInfo": { "nextCursor": "next", "prevCursor": null, "hasMore": true },
+                    "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false },
                 }
-            }),
-        );
+            })
+        };
+        // Schedules take an agent missing from the list for one that is gone.
         let (events, received) = std::sync::mpsc::channel();
         let waker: BridgeWaker = Arc::new(|| {});
-        assert!(emit_schedule_agents(&mut directory, &events, &waker));
-        assert!(received.try_recv().is_err());
-        directory.schedule_agent_tail = Some(AgentDirectory::from([(
-            "agent".into(),
-            ("Review".into(), "codex".into()),
-        )]));
-        assert!(emit_schedule_agents(&mut directory, &events, &waker));
-        assert!(matches!(
-            received.try_recv(),
-            Ok(BridgeEvent::Schedule(server, ScheduleRequest::AgentDirectory,
-                Ok(ScheduleReply::AgentDirectory(agents))))
-                if server == "primary" && agents["agent"].1 == "codex"
+        let live = LiveSubscriptions::default();
+        let first = session(more(agents(AGENT_REQUEST)));
+        assert!(process_session_message(
+            &mut directory,
+            &live,
+            first,
+            &events,
+            &waker
         ));
+        assert!(received.try_recv().is_err());
+        let (id, request) = next_page(&mut directory);
+        assert_eq!(request["type"], "fetch_agents_request");
+        let last = session(agents(&id));
+        assert!(process_session_message(
+            &mut directory,
+            &live,
+            last,
+            &events,
+            &waker
+        ));
+        assert!(directory.ready());
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BridgeEvent::Schedule(server, ScheduleRequest::AgentDirectory, Ok(_))
+                if server == "primary"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BridgeEvent::Directory { workspaces } if workspaces.len() == 3
+        )));
     }
 
     #[test]

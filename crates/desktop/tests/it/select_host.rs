@@ -115,7 +115,7 @@ fn workspace_create_request(request_id: String, path: &Path) -> SessionInboundMe
     }))
 }
 
-async fn create_workspace_at(address: &str, home: &Path, directory: &str) -> String {
+pub(crate) async fn create_workspace_at(address: &str, home: &Path, directory: &str) -> String {
     let mut client = DaemonClient::connect(
         address,
         home,

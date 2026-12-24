@@ -32,6 +32,8 @@ pub(super) fn load(home: &Path, lang: &LangHandle) -> Option<BridgeEvent> {
         request_id: String::new(),
         requested_id: None,
         subscription_id: None,
+        next_page: None,
+        continued: false,
     };
     let mut directory = DirectoryState::new(none(), none());
     directory.lang = lang.clone();

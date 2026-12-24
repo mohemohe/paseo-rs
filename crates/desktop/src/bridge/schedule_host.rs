@@ -1,10 +1,10 @@
 //! Host-scoped schedule requests use a dedicated connection, separate from workspace subscriptions.
 use super::{
-    AgentSnapshot, BridgeEvent, ComposerConnector, DaemonClient, FetchAgentsRequestPayload,
-    ScheduleReply, ScheduleRequest, SessionInboundMessage, SessionOutboundMessage, bridge_composer,
-    client_error_parts, execute_schedule, host_client, new_request_id, project_infos,
+    AgentSnapshot, BridgeEvent, ComposerConnector, DaemonClient, ScheduleReply, ScheduleRequest,
+    SessionOutboundMessage, bridge_composer, client_error_parts, directory_pages, execute_schedule,
+    host_client, new_request_id, project_infos,
 };
-use crate::schedules::{AgentDirectory, ScheduleMetadata};
+use crate::schedules::ScheduleMetadata;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) async fn dispatch(
@@ -35,50 +35,14 @@ pub(super) fn agent_entry(agent: &AgentSnapshot) -> (String, (String, String)) {
     )
 }
 
-/// Directory and catalog permissions can differ from schedule permissions. A failed agent
-/// lookup must leave readiness unknown, otherwise every heartbeat would appear orphaned.
-pub(super) async fn agent_pages(
-    client: &mut DaemonClient,
-    mut cursor: Option<paseo_protocol::NonEmptyString>,
-) -> Option<AgentDirectory> {
-    let mut agents = BTreeMap::new();
-    loop {
-        let id = new_request_id();
-        let request = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-            request_id: id.clone(),
-            scope: None,
-            include_background: client.supports_background_workspaces().then_some(true),
-            filter: None,
-            order: None,
-            sort: None,
-            page: Some(paseo_protocol::PageRequest {
-                limit: paseo_protocol::PageLimit::new(200).ok()?,
-                cursor: cursor.clone(),
-            }),
-            subscribe: None,
-            sync: None,
-        }));
-        let SessionOutboundMessage::FetchAgentsResponse { payload } =
-            client.request(request, &id).await.ok()?
-        else {
-            return None;
-        };
-        agents.extend(payload.entries.iter().map(|row| agent_entry(&row.agent)));
-        if !payload.page_info.has_more {
-            return Some(agents);
-        }
-        let next =
-            paseo_protocol::NonEmptyString::new(payload.page_info.next_cursor.into_option()?)
-                .ok()?;
-        if cursor.as_ref() == Some(&next) {
-            return None;
-        }
-        cursor = Some(next);
-    }
-}
-
 pub(super) async fn metadata(client: &mut DaemonClient) -> ScheduleReply {
-    let agents = agent_pages(client, None).await;
+    // Directory and catalog permissions can differ from schedule permissions. A failed agent
+    // lookup must leave readiness unknown, otherwise every heartbeat would appear orphaned.
+    let agents = directory_pages::agents(client).await.ok();
+    let agents = agents.map(|page| {
+        let rows = page.entries.iter();
+        rows.map(|row| agent_entry(&row.agent)).collect()
+    });
     let mut listed = Vec::new();
     if client.supports_project_list() {
         let id = new_request_id();
@@ -89,12 +53,8 @@ pub(super) async fn metadata(client: &mut DaemonClient) -> ScheduleReply {
             listed = payload.projects;
         }
     }
-    let id = new_request_id();
     let mut workspaces = Vec::new();
-    if let Ok(SessionOutboundMessage::FetchWorkspacesResponse { payload }) = client
-        .request(paseo_client::fetch_workspaces_request(&id, None), &id)
-        .await
-    {
+    if let Ok(payload) = directory_pages::workspaces(client, None, None).await {
         listed.extend(payload.empty_projects);
         workspaces = payload.entries;
     }

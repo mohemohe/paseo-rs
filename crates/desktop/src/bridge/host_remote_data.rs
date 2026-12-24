@@ -485,24 +485,10 @@ async fn workspaces_with(
     client: &mut DaemonClient,
     subscribe: Option<SubscribeRequest>,
 ) -> Result<FetchWorkspacesResponsePayload, String> {
-    let request_id = new_request_id();
-    let request = SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
-        include_background: client.supports_background_workspaces().then_some(true),
-        request_id: request_id.clone(),
-        filter: None,
-        sort: None,
-        page: None,
-        subscribe,
-        sync: None,
-    }));
-    match client
-        .request(request, &request_id)
+    let include_background = client.supports_background_workspaces().then_some(true);
+    directory_pages::workspaces(client, include_background, subscribe)
         .await
-        .map_err(|e| connected_host_error(lang.get(), e))?
-    {
-        SessionOutboundMessage::FetchWorkspacesResponse { payload } => Ok(*payload),
-        _ => Err(UNEXPECTED.into()),
-    }
+        .map_err(|e| connected_host_error(lang.get(), e))
 }
 
 async fn agents(lang: &LangHandle, client: &mut DaemonClient) -> Result<usize, String> {
@@ -526,26 +512,9 @@ async fn agents_payload(
     lang: &LangHandle,
     client: &mut DaemonClient,
 ) -> Result<FetchAgentsResponsePayload, String> {
-    let request_id = new_request_id();
-    let request = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
-        request_id: request_id.clone(),
-        scope: None,
-        include_background: client.supports_background_workspaces().then_some(true),
-        filter: None,
-        order: None,
-        sort: None,
-        page: None,
-        subscribe: None,
-        sync: None,
-    }));
-    match client
-        .request(request, &request_id)
+    directory_pages::agents(client)
         .await
-        .map_err(|e| connected_host_error(lang.get(), e))?
-    {
-        SessionOutboundMessage::FetchAgentsResponse { payload } => Ok(*payload),
-        _ => Err(UNEXPECTED.into()),
-    }
+        .map_err(|e| connected_host_error(lang.get(), e))
 }
 
 async fn project_list(
@@ -588,8 +557,8 @@ async fn projects(
     let listed = listed_projects(lang, client, snapshot).await?;
     let page = snapshot.ok();
     let workspaces = page.map_or(&[][..], |p| p.entries.as_slice());
-    // Neither a partial page nor a failed directory fetch proves a project is empty.
-    let complete = page.is_some_and(|p| !p.page_info.has_more);
+    // A failed directory fetch does not prove a project is empty.
+    let complete = page.is_some();
     let mut counts = HashMap::new();
     for workspace in workspaces {
         *counts
