@@ -637,13 +637,16 @@ fn timeline_entries(
         push_pending_rows(&mut entries, state, &pending, sender, above, t);
         above = Some(Shape::Prompt);
     }
-    // The plugins drew for the agent whose composer shows.
     if child.is_none()
         && !session.remote
-        && agent.id == state.selected_agent
         && !state.history_controls.archived_tabs.contains_key(&agent.id)
     {
-        entries = entries.children(super::plugin_pills::chat_footers(state, t));
+        entries = entries.children(super::plugin_pills::chat_footers(
+            state,
+            session.agent_id,
+            |key| session.key(key),
+            t,
+        ));
     }
     if let Some(slot) = running
         && let Some(item) = slot.item(rows)

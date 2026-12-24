@@ -464,6 +464,7 @@ fn chat_footer_items_draw_for_the_agent_of_the_chat() {
     assert_eq!(runtime.contributions().chat_footer_items, ["summary"]);
     let surface = ComposerSurface::ChatFooter {
         id: "summary".into(),
+        agent: "a".into(),
     };
     let mut input = PanelRenderInput::new("w", "Work");
     input.agent_id = Some("a".into());

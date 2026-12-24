@@ -221,6 +221,12 @@ fn a_reply_keeps_streaming_past_a_prompt_that_steers_it() {
 fn plugins_read_rows_as_the_items_they_came_from() {
     let mut error = row(1, TimelineKind::System, "broke");
     error.notice = Some(NoticeLevel::Error);
+    let mut notified = error.clone();
+    notified.id = "row-6".into();
+    notified.notified = true;
+    let call = json!({"type": "tool_call", "callId": "c", "name": "agent_message", "agentMessage": {"text": "Ready"}});
+    let mut delivered = row(7, TimelineKind::User, "Ready");
+    delivered.delivery = Some(call.clone().into());
     let mut warning = row(5, TimelineKind::System, "broke");
     warning.notice = Some(NoticeLevel::Warning);
     let mut compaction = row(2, TimelineKind::System, "");
@@ -237,8 +243,11 @@ fn plugins_read_rows_as_the_items_they_came_from() {
         compaction,
         prompt,
         row(4, TimelineKind::Reasoning, "hm"),
+        notified,
+        delivered,
     ];
     let types = [
+        "tool_call",
         "error",
         "notification",
         "compaction",
@@ -267,6 +276,8 @@ fn plugins_read_rows_as_the_items_they_came_from() {
             json!({"type": "compaction", "status": "completed", "trigger": "auto", "preTokens": 1200}),
             json!({"type": "user_message", "text": "hello", "messageId": "m3", "clientMessageId": "c"}),
             json!({"type": "reasoning", "text": "hm"}),
+            json!({"type": "notification", "level": "error", "message": "broke"}),
+            call,
         ]
     );
 }

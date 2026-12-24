@@ -1015,6 +1015,7 @@ impl SupervisorState {
                                 ComposerSurface::Icon { key }
                                 | ComposerSurface::MenuIcon { key, .. }
                                 | ComposerSurface::PillPopover { key, .. } => kept.contains(key),
+                                ComposerSurface::ChatFooter { .. } => !left,
                                 _ => false,
                             });
                         }
@@ -1589,8 +1590,13 @@ impl SupervisorState {
                     .into_iter()
                     .map(|item| ComposerSurface::Item { id: item.id }),
             );
-            let footers = contributions.chat_footer_items.into_iter();
-            wanted.extend(footers.map(|id| ComposerSurface::ChatFooter { id }));
+        }
+        for agent in &mount.chats {
+            let footers = contributions.chat_footer_items.iter();
+            wanted.extend(footers.map(|id| ComposerSurface::ChatFooter {
+                id: id.clone(),
+                agent: agent.clone(),
+            }));
         }
         wanted.extend(
             pills
@@ -1649,6 +1655,9 @@ impl SupervisorState {
                 && headers.contains(key)
             {
                 input.agent_id = None;
+            }
+            if let ComposerSurface::ChatFooter { agent, .. } = &surface {
+                input.agent_id = Some(agent.clone());
             }
             let drawn = runtime
                 .render_composer_surface(&surface, input)
@@ -3455,6 +3464,7 @@ mod tests {
                 client.addCommandCenterItem({id: "tick", title: "Tick", onSelect() { pill.update({label: "1"}); }});
                 client.addCommandCenterItem({id: "done", title: "Done", onSelect() { pill.update({icon: () => "done"}); }});
                 client.addWorkspacePanel({id: "panel", title: "Panel", locations: ["workspace"], Component: () => null});
+                client.addChatFooterItem({id: "end", Component: ({agentId}) => agentId});
                 return () => {};
             };
         "#;
@@ -3539,6 +3549,28 @@ mod tests {
         );
         state.process_command(mount("b", false));
         assert!(latest().unwrap().composer.surfaces.is_empty());
+
+        // Every chat on screen has its own footer, which stays when the focus moves.
+        let mut footers = |focused: &str, chats: &[&str]| {
+            state.process_command(PluginPanelCommand::ComposerChanged(ComposerMount {
+                workspace_id: "w".into(),
+                agent_id: Some(focused.into()),
+                chats: chats.iter().map(|chat| (*chat).to_owned()).collect(),
+                ..ComposerMount::default()
+            }));
+            let surfaces = latest().unwrap().composer.surfaces;
+            let drawn = surfaces.iter().filter_map(|(surface, tree)| match surface {
+                ComposerSurface::ChatFooter { .. } => {
+                    Some((text_of(tree), tree.as_ref().unwrap().instance_id))
+                }
+                _ => None,
+            });
+            drawn.collect::<Vec<_>>()
+        };
+        let both = footers("b", &["b", "c"]);
+        assert_eq!([&*both[0].0, &*both[1].0], ["b", "c"]);
+        assert_eq!(footers("c", &["b", "c"]), both);
+        assert_eq!(footers("c", &["c"]), both[1..]);
         state.shutdown_all_runtimes();
     }
 
@@ -4678,6 +4710,7 @@ mod tests {
                 server: "docs".into(),
                 tool: "search".into(),
             }),
+            error: None,
         };
         let status = crate::timeline::ToolStatus::Running;
         let tool = crate::bridge::tool_display("c", "mcp__docs__search", &source, status, None);

@@ -252,6 +252,9 @@ pub struct ToolSource {
     /// The configured server and tool behind an MCP call.
     #[serde(default)]
     pub(crate) mcp: Option<paseo_protocol::McpToolIdentity>,
+    /// An error that is more than the text the row shows.
+    #[serde(default)]
+    pub(crate) error: Option<Value>,
 }
 
 // Protocol details here come from JSON, whose numbers exclude NaN.
@@ -528,6 +531,7 @@ impl ToolSource {
         self.bound_detail();
         self.cwd = incoming.cwd.or(self.cwd);
         self.mcp = incoming.mcp.or(self.mcp);
+        self.error = incoming.error.or(self.error);
         self.metadata.extend(incoming.metadata);
         self
     }
@@ -838,8 +842,14 @@ pub struct TimelineEntry {
     pub tool: Option<Box<ToolCallView>>,
     /// Protocol inputs for rebuilding the row after a streamed update.
     pub tool_source: Option<Arc<ToolSource>>,
+    /// The tool call that brought another agent's message, as it came.
+    #[serde(default)]
+    pub delivery: Option<Arc<Value>>,
     /// A notification or error row's level.
     pub notice: Option<NoticeLevel>,
+    /// The error row came as a notification of that level.
+    #[serde(default)]
+    pub notified: bool,
     /// What a divider row marks.
     pub marker: Option<TimelineMarker>,
     /// The chunks folded into `body`, oldest first; empty while the row stands for one chunk.
@@ -2891,6 +2901,7 @@ mod tests {
             cwd: None,
             metadata: BTreeMap::new(),
             mcp: None,
+            error: None,
         };
         source.bound_detail();
         TimelineEntry {

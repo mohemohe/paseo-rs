@@ -187,6 +187,9 @@ pub struct ComposerPillContribution {
     pub workspace_id: String,
     /// Empty for a header button. See [`Self::agent`].
     pub agent_id: String,
+    /// Counts the registrations of all plugins, whose buttons share one row.
+    #[serde(default)]
+    pub order: u64,
     pub title: String,
     pub icon: Option<PluginIcon>,
     /// The icon is a component, drawn as [`ComposerSurface::Icon`].
@@ -258,7 +261,7 @@ pub enum ComposerSurface {
     /// An `addNewWorkspaceItem` component. `target` names the screen and its project.
     NewWorkspace { id: String, target: String },
     /// An `addChatFooterItem` component, at the end of the agent's chat.
-    ChatFooter { id: String },
+    ChatFooter { id: String, agent: String },
 }
 
 /// The composers a plugin reaches, as the JSON its handles are made of.

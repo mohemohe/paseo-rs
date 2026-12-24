@@ -15613,6 +15613,7 @@ fn permission_preview(
                 cwd: None,
                 metadata: Default::default(),
                 mcp: None,
+                error: None,
             },
             ToolStatus::Running,
             None,
@@ -16481,6 +16482,7 @@ fn timeline_entry(
             ..
         } if message.event == paseo_protocol::AgentMessageEvent::Message => {
             entry.sender = Some(message.sender.clone());
+            entry.delivery = serde_json::to_value(item).ok().map(Arc::new);
             (
                 TimelineKind::User,
                 message.sender.id.as_str().to_owned(),
@@ -16495,8 +16497,12 @@ fn timeline_entry(
             metadata,
             status,
             error,
-            ..
+            agent_message,
         } => {
+            // Any other word of an agent, which plugins read with the call.
+            if agent_message.is_some() {
+                entry.delivery = serde_json::to_value(item).ok().map(Arc::new);
+            }
             let (view, source) = tool_call_view(
                 ToolCallInput {
                     call_id,
@@ -16538,6 +16544,7 @@ fn timeline_entry(
                 NotificationLevel::Warning => NoticeLevel::Warning,
                 NotificationLevel::Error => NoticeLevel::Error,
             });
+            entry.notified = true;
             (
                 TimelineKind::System,
                 tr(lang, "お知らせ").to_owned(),
@@ -16663,6 +16670,10 @@ fn tool_call_view(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         mcp: input.mcp.cloned(),
+        error: Some(error)
+            .filter(|error| !error.is_null() && !error.is_string())
+            .filter(|error| error.to_string().len() <= timeline::TOOL_FIELD_BYTES)
+            .cloned(),
     };
     source.bound_detail();
     let status = match status {
@@ -17373,6 +17384,18 @@ mod directory_subscription_tests {
         let plugin = row.plugin.unwrap();
         assert_eq!(plugin.version.as_f64(), Some(2.0));
         assert_eq!(plugin.data, serde_json::json!({"a":[1]}));
+        let notified =
+            convert(serde_json::json!({"type":"notification","level":"error","message":"broke"}));
+        assert!(notified.notified);
+        let failed = |error: Value| {
+            serde_json::json!({"type":"tool_call","callId":"c","name":"Bash","status":"failed",
+                "error":error,"detail":{"type":"shell","command":"ls"}})
+        };
+        let error = serde_json::json!({"code":2});
+        let row = convert(failed(error.clone()));
+        assert_eq!(row.tool_source.unwrap().error, Some(error));
+        let row = convert(failed("no".into()));
+        assert_eq!(row.tool_source.unwrap().error, None);
     }
 
     #[test]
@@ -17406,6 +17429,9 @@ mod directory_subscription_tests {
         };
         let prompt = item(paseo_protocol::AgentMessageEvent::Message);
         let live = timeline_entry(&mut directory, "agent", "claude", &prompt, place());
+        let delivery = live.delivery.clone().expect("plugins read the call");
+        assert_eq!(delivery["type"], "tool_call");
+        assert_eq!(delivery["agentMessage"]["sender"]["title"], "Reviewer");
         let fetched = historical_timeline_entry(
             &mut directory,
             "agent",
@@ -17435,6 +17461,10 @@ mod directory_subscription_tests {
         let notice = timeline_entry(&mut directory, "agent", "claude", &finished, place());
         assert_eq!(notice.kind, TimelineKind::Tool);
         assert!(notice.sender.is_none());
+        assert_eq!(
+            notice.delivery.unwrap()["agentMessage"]["event"],
+            "finished"
+        );
     }
 
     fn session(message: Value) -> SessionOutboundMessage {

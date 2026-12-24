@@ -78,7 +78,7 @@ fn composer_location(surface: &ComposerSurface) -> String {
         }
         ComposerSurface::Toolbar { composer, .. } => format!("composer:{composer}"),
         ComposerSurface::NewWorkspace { target, .. } => format!("new-workspace:{target}"),
-        ComposerSurface::ChatFooter { .. } => "chat-footer".to_owned(),
+        ComposerSurface::ChatFooter { agent, .. } => format!("chat-footer:{agent}"),
     }
 }
 
@@ -2251,7 +2251,7 @@ fn composer_component(
     match surface {
         ComposerSurface::Toolbar { id, .. }
         | ComposerSurface::NewWorkspace { id, .. }
-        | ComposerSurface::ChatFooter { id } => {
+        | ComposerSurface::ChatFooter { id, .. } => {
             let items = match surface {
                 ComposerSurface::Toolbar { .. } => &state.composer_items,
                 ComposerSurface::ChatFooter { .. } => &state.chat_footer_items,

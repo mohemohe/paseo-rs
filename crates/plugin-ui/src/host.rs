@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 static NEXT_EVENT_HANDLER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BUTTON_ORDER: AtomicU64 = AtomicU64::new(1);
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -6749,6 +6750,7 @@ fn validate_button(
             id,
             workspace_id,
             agent_id,
+            order: 0,
             title,
             icon,
             component_icon: icon_component.is_some(),
@@ -7259,7 +7261,7 @@ fn add_button(args: &[JsValue], header: bool, context: &mut Context) -> JsResult
         let mut state = state.0.borrow_mut();
         (state.allocate_registration_id(), state.runtime_generation)
     };
-    let Some(pill) = validate_button(
+    let Some(mut pill) = validate_button(
         &source,
         header,
         registration_id,
@@ -7280,6 +7282,7 @@ fn add_button(args: &[JsValue], header: bool, context: &mut Context) -> JsResult
             let id = &pill.metadata.id;
             return Err(plugin_error(format!("Duplicate plugin button: {id}")));
         }
+        pill.metadata.order = NEXT_BUTTON_ORDER.fetch_add(1, Ordering::Relaxed);
         state.composer_pills.insert(pill.metadata.key.clone(), pill);
         state.registrations.insert(
             registration_id,
@@ -7635,6 +7638,7 @@ fn registration_update(
                 };
                 pill.metadata.icon_revision =
                     existing_pill.metadata.icon_revision + u64::from(!same_icon || !same_menu);
+                pill.metadata.order = existing_pill.metadata.order;
                 pill.metadata.pending = existing_pill.metadata.pending;
                 let close = pill.metadata.hidden || pill.metadata.disabled || !same_content;
                 *existing_pill = pill;

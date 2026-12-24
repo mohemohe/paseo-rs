@@ -165,7 +165,7 @@ fn replacement(plugin: &str, source: &TimelineEntry, items: Vec<TransformedTimel
 /// The type of the protocol item `row` came from, for the rows plugins may replace.
 fn item_type(row: &TimelineEntry) -> Option<&'static str> {
     match row.kind {
-        // Another agent's message came as a tool call, whose input the row does not keep.
+        _ if row.delivery.is_some() => Some("tool_call"),
         TimelineKind::User => row.sender.is_none().then_some("user_message"),
         TimelineKind::Tool => row
             .tool
@@ -177,8 +177,7 @@ fn item_type(row: &TimelineEntry) -> Option<&'static str> {
         TimelineKind::Todo => Some("todo"),
         TimelineKind::System => match (&row.marker, row.notice) {
             (Some(TimelineMarker::Compaction(_)), _) => Some("compaction"),
-            // The row does not keep whether it came as an `error` or as such a notification.
-            (None, Some(NoticeLevel::Error)) => Some("error"),
+            (None, Some(NoticeLevel::Error)) if !row.notified => Some("error"),
             (None, Some(_)) => Some("notification"),
             _ => None,
         },
@@ -196,6 +195,7 @@ fn source_item(row: &TimelineEntry) -> Value {
         Some("notification") => {
             let level = match row.notice {
                 Some(NoticeLevel::Warning) => "warning",
+                Some(NoticeLevel::Error) => "error",
                 _ => "info",
             };
             json!({"level": level, "message": row.body})
@@ -242,6 +242,9 @@ fn source_item(row: &TimelineEntry) -> Value {
 }
 
 fn tool_call(row: &TimelineEntry) -> Value {
+    if let Some(delivery) = &row.delivery {
+        return Value::clone(delivery);
+    }
     let (Some(tool), Some(source)) = (&row.tool, &row.tool_source) else {
         return json!({});
     };
@@ -251,7 +254,10 @@ fn tool_call(row: &TimelineEntry) -> Value {
         "name": tool.name,
         "detail": source.detail,
         "status": tool.status.label(),
-        "error": tool.error,
+        "error": match (tool.status, &source.error) {
+            (ToolStatus::Failed, Some(error)) => error.clone(),
+            _ => json!(tool.error),
+        },
     });
     if let Some(mcp) = &source.mcp {
         item["mcp"] = json!(mcp);

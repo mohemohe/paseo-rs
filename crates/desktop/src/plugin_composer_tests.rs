@@ -599,12 +599,20 @@ fn a_plugin_command_is_offered_and_runs_instead_of_being_sent() {
 
 #[test]
 fn chat_footer_items_follow_the_chat_they_were_drawn_for() {
-    let surface = |id: &str| ComposerSurface::ChatFooter { id: id.into() };
+    let of = |agent: &str, id: &str| ComposerSurface::ChatFooter {
+        id: id.into(),
+        agent: agent.into(),
+    };
+    let surface = |id: &str| of(AGENT, id);
     let mut plugin = snapshot(vec![]);
     plugin.composer.chat_footer_items = vec!["summary".into(), "broken".into()];
     plugin.composer.surfaces = BTreeMap::from([
         (surface("summary"), Ok(tree(1, words("Three files")))),
         (surface("broken"), Err("no data".into())),
+        (
+            of("agent-review", "summary"),
+            Ok(tree(2, words("One file"))),
+        ),
     ]);
     let (mut rt, rx) = runtime(plugin);
     rt.state.connection = crate::state::ConnectionStatus::Connected {
@@ -616,6 +624,51 @@ fn chat_footer_items_follow_the_chat_they_were_drawn_for() {
     assert!(shows(&rt, "プラグインパネルの描画に失敗しました: no data"));
     let entries = rt.find("timeline-entries").unwrap();
     assert!(rt.find("plugin-chat-footer-items").unwrap().1 > entries.1);
+    assert!(!shows(&rt, "One file"), "another chat's");
+
+    // Each pane shows its own chat's.
+    rt.update(|state, _| {
+        use crate::state::PaneDirection::{Left, Right};
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+    });
+    settle(&mut rt);
+    let chats = rx.try_iter().filter_map(|command| match command {
+        BridgeCommand::PluginComposer(mount) => Some(mount.chats),
+        _ => None,
+    });
+    assert_eq!(chats.last().unwrap(), [AGENT, "agent-review"]);
+    assert!(shows(&rt, "Three files"));
+    assert!(shows(&rt, "One file"));
+}
+
+#[test]
+fn buttons_of_several_plugins_show_in_the_order_they_were_registered() {
+    let button = |id: &str, order| ComposerPillContribution {
+        order,
+        ..header_button(id, ComposerPillBehavior::Action)
+    };
+    let pill = |id: &str, order| ComposerPillContribution {
+        order,
+        ..contribution(id, ComposerPillBehavior::Action)
+    };
+    let (mut rt, _rx) = runtime(snapshot(vec![
+        button("last", 5),
+        pill("second", 3),
+        pill("third", 6),
+    ]));
+    rt.update(move |state, _| {
+        let mut other = snapshot(vec![button("first", 1), pill("first", 2)]);
+        other.plugin_id = "other".into();
+        state.plugin_runtime_snapshots.push(other);
+    });
+    settle(&mut rt);
+    let left = |name: &str| rt.find(name).unwrap().0;
+    assert!(left("header-plugin-button-other-first") < left("header-plugin-button-cache-last"));
+    let pills = ["other-first", "cache-second", "cache-third"]
+        .map(|id| left(&format!("composer-plugin-pill-{id}")));
+    assert!(pills.is_sorted(), "{pills:?}");
 }
 
 fn header_button(id: &str, behavior: ComposerPillBehavior) -> ComposerPillContribution {

@@ -34,28 +34,28 @@ pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut 
             item_pills(state, plugin, &item.id, &item.title, t, layer, pills);
         }
     }
-    let (workspace, agent) = (&state.selected_workspace, &state.selected_agent);
-    for plugin in &state.plugin_runtime_snapshots {
-        for contribution in &plugin.composer_pills {
-            if !contribution.hidden
-                && contribution.workspace_id == *workspace
-                && contribution.agent() == Some(agent)
-            {
-                let place = Place::Composer;
-                pills.push(button(state, plugin, contribution, place, t, layer));
-            }
-        }
+    for (plugin, contribution) in buttons(state, Some(&state.selected_agent)) {
+        let place = Place::Composer;
+        pills.push(button(state, plugin, contribution, place, t, layer));
     }
 }
 
-/// What plugins draw at the end of the selected agent's chat (upstream `PluginChatFooterItems`).
-pub(super) fn chat_footers(state: &State, t: &Theme) -> Option<El> {
+/// What plugins draw at the end of an agent's chat (upstream `PluginChatFooterItems`).
+pub(super) fn chat_footers(
+    state: &State,
+    agent: &str,
+    pane_key: impl Fn(&str) -> String,
+    t: &Theme,
+) -> Option<El> {
     let mut items = Vec::new();
     for plugin in &state.plugin_runtime_snapshots {
         let id = &plugin.plugin_id;
         for item in &plugin.composer.chat_footer_items {
-            let surface = ComposerSurface::ChatFooter { id: item.clone() };
-            let key = format!("plugin-chat-footer-{id}-{item}");
+            let surface = ComposerSurface::ChatFooter {
+                id: item.clone(),
+                agent: agent.to_owned(),
+            };
+            let key = pane_key(&format!("plugin-chat-footer-{id}-{item}"));
             match plugin.composer.surfaces.get(&surface) {
                 Some(Ok(tree)) if tree.root != NeutralNode::Empty => {
                     items.push(component(state, tree, id, &key, t));
@@ -79,7 +79,7 @@ pub(super) fn chat_footers(state: &State, t: &Theme) -> Option<El> {
     }
     (!items.is_empty()).then(|| {
         col()
-            .key("plugin-chat-footer-items")
+            .key(pane_key("plugin-chat-footer-items"))
             .w_full()
             .min_w(0.0)
             .children(items)
@@ -448,23 +448,26 @@ fn header_button(key: String, look: Look<'_>, t: &Theme) -> El {
 
 pub(super) type Button<'a> = (&'a PluginRuntimeSnapshot, &'a ComposerPillContribution);
 
-/// The `addHeaderButton` buttons of the workspace on screen.
-fn workspace_buttons(state: &State) -> Vec<Button<'_>> {
+/// The buttons of the workspace on screen for `agent`, or for its header, in the order the plugins
+/// registered them.
+fn buttons<'a>(state: &'a State, agent: Option<&str>) -> Vec<Button<'a>> {
     let plugins = state.plugin_runtime_snapshots.iter();
-    plugins
+    let mut buttons: Vec<_> = plugins
         .flat_map(|plugin| plugin.composer_pills.iter().map(move |pill| (plugin, pill)))
         .filter(|(_, button)| {
-            button.agent().is_none()
+            button.agent() == agent
                 && !button.hidden
                 && button.workspace_id == state.selected_workspace
         })
-        .collect()
+        .collect();
+    buttons.sort_by_key(|(_, button)| button.order);
+    buttons
 }
 
 /// The buttons that a compact header leaves to the workspace's menu.
 pub(super) fn menu_buttons(state: &State, window_width: f32) -> Vec<Button<'_>> {
     if super::is_compact(window_width) {
-        workspace_buttons(state)
+        buttons(state, None)
     } else {
         Vec::new()
     }
@@ -480,7 +483,7 @@ pub(super) fn header(
     if super::is_compact(window_width) {
         return None;
     }
-    let buttons = workspace_buttons(state);
+    let buttons = buttons(state, None);
     let limit = if window_width < 1100.0 { 1 } else { 3 };
     let (shown, rest) = buttons.split_at(limit.min(buttons.len()));
     let mut children: Vec<_> = shown
