@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::fake_hub::FakeHub;
@@ -13,7 +14,11 @@ const STATUS: &str = "hub.management.daemon.get_status";
 const DISCONNECT: &str = "hub.management.daemon.disconnect";
 const UPDATE: &str = "hub.management.daemon.permissions.update";
 
-async fn ask(client: &mut Client, kind: &str, mut message: Value) -> Value {
+async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut Client<S>,
+    kind: &str,
+    mut message: Value,
+) -> Value {
     message["type"] = json!(format!("{kind}.request"));
     client.request(message, &format!("{kind}.response")).await
 }
@@ -223,5 +228,229 @@ async fn an_enrollment_is_tried_again_unless_the_hub_rejects_it() {
     assert_eq!(rejected["error"], "Hub enrollment failed (403)");
     assert_eq!(saved(home.path()), None);
     until(&mut owner, "not_connected").await;
+    daemon.shutdown().await.unwrap();
+}
+
+const RUN: &str = "hub.execution.agent.create";
+const CHECK: &str = "hub.execution.agent.validate";
+const CONTROL: &str = "hub.execution.control";
+
+/// The agents of the daemon that belong to an execution.
+fn executions(home: &Path) -> Vec<paseo_core::agent_storage::StoredAgentRecord> {
+    let storage = paseo_core::agent_storage::AgentStorage::new(home.join("agents"));
+    let mut records = storage.list_all().unwrap();
+    records.retain(|record| record.owner.is_some());
+    records
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_hub_runs_watches_and_archives_the_agent_of_an_execution() {
+    let mut hub = FakeHub::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let fake = crate::fake_claude::find().unwrap();
+    let config = json!({"agents": {"providers": {"claude": {"command": [fake]}}}});
+    std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(
+            git.args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let daemon = start(home.path()).await;
+    let mut owner = Client::connect(&daemon, None).await;
+    let request = json!({"executionId": "run-1", "provider": "claude", "cwd": repo,
+        "model": "claude-sonnet-4-5", "prompt": "hello"});
+    let denied = refused(&mut owner, RUN, request.clone()).await;
+    assert!(
+        denied["error"].as_str().unwrap().contains("Only a Hub"),
+        "{denied}"
+    );
+
+    ask(&mut owner, CONNECT, to(&hub, &["hub.execute"])).await;
+    let (mut session, _) = hello(hub.socket().await.socket).await;
+
+    let mut wanted = json!({"provider": "claude"});
+    let valid = ask(&mut session, CHECK, wanted.clone()).await;
+    assert_eq!(
+        (&valid["valid"], &valid["issues"]),
+        (&json!(true), &json!([])),
+        "{valid}"
+    );
+    wanted["model"] = json!("no-model");
+    wanted["modeId"] = json!("no-mode");
+    let invalid = ask(&mut session, CHECK, wanted).await;
+    let paths = invalid["issues"].as_array().unwrap().iter();
+    let paths: Vec<_> = paths.map(|issue| issue["path"].clone()).collect();
+    assert_eq!(paths, [json!(["model"]), json!(["modeId"])], "{invalid}");
+    assert_eq!(invalid["valid"], false);
+    let unknown = ask(&mut session, CHECK, json!({"provider": "nobody"})).await;
+    assert_eq!(
+        unknown["issues"][0]["message"],
+        "Provider 'nobody' is not configured"
+    );
+
+    for (field, value, error) in [
+        ("prompt", json!(" "), "Hub agent prompt cannot be blank"),
+        ("cwd", json!("repo"), "Hub agent cwd must be absolute"),
+        (
+            "mcpServers",
+            json!({"paseo": {"type": "http", "url": "http://127.0.0.1:9"}}),
+            "Hub execution MCP server name \"paseo\" is reserved by the daemon",
+        ),
+        (
+            "toolPolicy",
+            json!({"preapproved": [{"kind": "mcp", "server": "docs", "tool": "find"}]}),
+            "Hub tool preapproval 'docs.find' requires MCP server 'docs' in the same create request",
+        ),
+        ("provider", json!("nobody"), "Unknown provider 'nobody'"),
+    ] {
+        let mut wrong = request.clone();
+        wrong[field] = value;
+        let failed = ask(&mut session, RUN, wrong).await;
+        assert_eq!(failed["success"], false, "{failed}");
+        assert_eq!(
+            failed["error"],
+            json!({"code": "create_failed", "message": error})
+        );
+        assert_eq!(executions(home.path()).len(), 0);
+    }
+
+    let mut first = request.clone();
+    first["worktree"] = json!({"mode": "branch-off", "newBranch": "hub-run", "base": "main"});
+    first["toolPolicy"] = json!({"preapproved": [{"kind": "tool", "name": "Read"}]});
+    first["prompt"] = json!("Do what the Hub says.\nThis is the third run.");
+    first["provider"] = json!("claude/claude-sonnet-4-5");
+    first.as_object_mut().unwrap().remove("model");
+    let created = ask(&mut session, RUN, first.clone()).await;
+    assert_eq!(created["success"], true, "{created}");
+    assert_eq!(created["toolPolicyApplied"], true);
+    assert_eq!(created["executionId"], "run-1");
+    assert_eq!(created["agent"]["provider"], "claude");
+    assert_eq!(created["agent"]["model"], "claude-sonnet-4-5");
+    assert_eq!(created["agent"]["title"], first["prompt"]);
+    let id = created["agentId"].as_str().unwrap().to_owned();
+    let worktree = std::path::PathBuf::from(created["agent"]["cwd"].as_str().unwrap());
+    assert!(worktree.is_dir() && worktree != repo);
+    let stored = executions(home.path()).remove(0);
+    let policy = serde_json::to_value(stored.config.as_option().unwrap()).unwrap();
+    assert_eq!(policy["toolPolicy"]["unmatched"], "deny", "{policy}");
+
+    // The Hub sees what the agent does, and a retry gets the same agent.
+    loop {
+        let event = session.event("hub.execution.agent.stream").await;
+        assert_eq!(
+            (&event["executionId"], &event["agentId"]),
+            (&json!("run-1"), &json!(id))
+        );
+        if event["event"]["type"] == "turn_completed" {
+            break;
+        }
+    }
+    let shown = session.event("hub.execution.agent.update").await;
+    assert_eq!(
+        (&shown["executionId"], &shown["agent"]["id"]),
+        (&json!("run-1"), &json!(id))
+    );
+    assert_ne!(shown["agent"]["status"], "closed");
+    let again = ask(&mut session, RUN, first).await;
+    assert_eq!(
+        (&again["agentId"], &again["toolPolicyApplied"]),
+        (&json!(id), &json!(true))
+    );
+    assert_eq!(executions(home.path()).len(), 1);
+
+    // Another connection starts with the agents that run.
+    drop(session);
+    let socket = hub.socket().await.socket;
+    let capabilities = Some(json!({"explicit_event_subscriptions": true}));
+    let (mut session, _) = Client::hello(socket, "the hub".to_owned(), None, capabilities).await;
+    let running = session.event("hub.execution.agent.update").await;
+    assert_eq!(running["agentId"], json!(id));
+
+    // One that owns its subscriptions gets the events that it asks for.
+    drop(session);
+    let socket = hub.socket().await.socket;
+    let capabilities = Some(json!({"owned_subscriptions": true}));
+    let (mut session, _) = Client::hello(socket, "the hub".to_owned(), None, capabilities).await;
+    let events = json!({"events": ["hub.execution.agent.update"]});
+    let subscribed = ask(&mut session, "session.events.set_subscription", events).await;
+    let running = session.event("hub.execution.agent.update").await;
+    assert_eq!(running["subscriptionId"], subscribed["subscriptionId"]);
+    assert_eq!(
+        (&running["executionId"], &running["agentId"]),
+        (&json!("run-1"), &json!(id))
+    );
+
+    let control =
+        |execution: &str, action: &str| json!({"executionId": execution, "action": action});
+    for (execution, action) in [
+        ("run-1", "interrupt"),
+        ("nothing", "interrupt"),
+        ("run-1", "archive"),
+        ("run-1", "archive"),
+    ] {
+        let done = ask(&mut session, CONTROL, control(execution, action)).await;
+        assert_eq!(
+            (&done["success"], &done["error"]),
+            (&json!(true), &json!(null)),
+            "{done}"
+        );
+    }
+    assert!(!worktree.exists());
+    while session.event("hub.execution.agent.update").await["agent"]["status"] != "closed" {}
+    assert!(executions(home.path())[0].archived_at.as_option().is_some());
+    let closed = ask(&mut session, RUN, request.clone()).await;
+    assert_eq!(
+        (&closed["agentId"], &closed["agent"]["status"]),
+        (&json!(id), &json!("closed"))
+    );
+    let mut kinds = session.events.iter().map(|event| &event["type"]);
+    assert!(kinds.all(|kind| kind != "hub.execution.agent.stream"));
+
+    // Nothing remains of an execution whose Hub leaves while its agent starts.
+    let worktrees = || {
+        let mut git = std::process::Command::new("git");
+        let listed = git.args(["worktree", "list"]).current_dir(&repo).output();
+        String::from_utf8(listed.unwrap().stdout)
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(worktrees(), 1);
+    let mut second = request;
+    second["type"] = json!(format!("{RUN}.request"));
+    second["requestId"] = json!("second");
+    second["executionId"] = json!("run-2");
+    second["worktree"] = json!({"mode": "branch-off", "newBranch": "hub-gone", "base": "main"});
+    second["env"] = json!({"PASEO_FAKE_CLAUDE_SCRIPT": "initialize-delayed",
+        "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS": "1500"});
+    session.send_session(second).await;
+    let eventually = async |done: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    };
+    assert!(eventually(&|| worktrees() == 2).await);
+    ask(&mut owner, DISCONNECT, json!({"force": true})).await;
+    assert!(eventually(&|| worktrees() == 1).await);
+    let remaining = executions(home.path());
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, id);
     daemon.shutdown().await.unwrap();
 }

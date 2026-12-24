@@ -164,6 +164,17 @@ impl WorkspaceService {
             .ok_or_else(|| format!("Workspace not found: {id}"))
     }
 
+    /// Also for a workspace that is gone.
+    pub(in crate::services) async fn is_archived(&self, id: &str) -> Result<bool, String> {
+        let registry = self.inner.workspaces.clone();
+        let key = id.to_owned();
+        let record = tokio::task::spawn_blocking(move || registry.get(&key))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(record.is_none_or(|record| record.archived_at.as_option().is_some()))
+    }
+
     pub(crate) async fn handle_mark_unread(
         &self,
         agents: &AgentService,

@@ -1509,6 +1509,12 @@ pub enum SessionInboundMessage {
     HubDisconnect(Box<HubDisconnectRequest>),
     #[serde(rename = "hub.management.daemon.permissions.update.request")]
     HubPermissionsUpdate(Box<HubPermissionsUpdateRequest>),
+    #[serde(rename = "hub.execution.agent.create.request")]
+    HubExecutionAgentCreate(Box<crate::hub::HubExecutionAgentCreateRequest>),
+    #[serde(rename = "hub.execution.agent.validate.request")]
+    HubExecutionAgentValidate(Box<crate::hub::HubExecutionAgentValidateRequest>),
+    #[serde(rename = "hub.execution.control.request")]
+    HubExecutionControl(Box<crate::hub::HubExecutionControlRequest>),
     #[serde(rename = "subscription.release.request")]
     SubscriptionRelease {
         request_id: String,
@@ -2287,6 +2293,26 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "hub.management.daemon.permissions.update.response")]
     HubPermissionsUpdateResponse {
         payload: Box<HubStatusResponsePayload>,
+    },
+    #[serde(rename = "hub.execution.agent.create.response")]
+    HubExecutionAgentCreateResponse {
+        payload: Box<crate::hub::HubExecutionAgentCreateResponsePayload>,
+    },
+    #[serde(rename = "hub.execution.agent.validate.response")]
+    HubExecutionAgentValidateResponse {
+        payload: Box<crate::hub::HubExecutionAgentValidateResponsePayload>,
+    },
+    #[serde(rename = "hub.execution.control.response")]
+    HubExecutionControlResponse {
+        payload: Box<crate::hub::HubExecutionControlResponsePayload>,
+    },
+    #[serde(rename = "hub.execution.agent.update")]
+    HubExecutionAgentUpdate {
+        payload: Box<crate::hub::HubExecutionAgentUpdatePayload>,
+    },
+    #[serde(rename = "hub.execution.agent.stream")]
+    HubExecutionAgentStream {
+        payload: Box<crate::hub::HubExecutionAgentStreamPayload>,
     },
     #[serde(rename = "daemon.clients.changed")]
     DaemonClientsChanged {
@@ -5041,6 +5067,11 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 prune_agent_create_fields(message, &base, &mut output);
             }
         }
+        Some("hub.execution.agent.create.request") => {
+            if let Some(message) = value.get_mut("message") {
+                prune_agent_session_config(message, &base, &mut output);
+            }
+        }
         Some("send_agent_message_request" | "agent.provider.switch.request") => {
             if let Some(message) = value.get_mut("message") {
                 prune_normalized_attachments(message, &base, &mut output);
@@ -5680,6 +5711,9 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "hub.management.daemon.get_status.request"
                         | "hub.management.daemon.disconnect.request"
                         | "hub.management.daemon.permissions.update.request"
+                        | "hub.execution.agent.create.request"
+                        | "hub.execution.agent.validate.request"
+                        | "hub.execution.control.request"
                         | "access.status.get.request"
                         | "access.policy.set.request"
                         | "access.accounts.list.request"
@@ -5975,6 +6009,11 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "hub.management.daemon.get_status.response"
                     | "hub.management.daemon.disconnect.response"
                     | "hub.management.daemon.permissions.update.response"
+                    | "hub.execution.agent.create.response"
+                    | "hub.execution.agent.validate.response"
+                    | "hub.execution.control.response"
+                    | "hub.execution.agent.update"
+                    | "hub.execution.agent.stream"
                     | "access.status.get.response"
                     | "access.policy.set.response"
                     | "access.accounts.list.response"
@@ -6528,6 +6567,9 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::HubGetStatus(payload) => Some(&payload.request_id),
         SessionInboundMessage::HubDisconnect(payload) => Some(&payload.request_id),
         SessionInboundMessage::HubPermissionsUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubExecutionAgentCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubExecutionAgentValidate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HubExecutionControl(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessStatusGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessPolicySet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountsList(payload) => Some(&payload.request_id),

@@ -230,6 +230,19 @@ pub(super) fn fold_feature_values(
     }
 }
 
+/// Upstream `convertLegacyOptions`: Codex once took `fast_mode` for its `service_tier`.
+pub(super) fn convert_codex_fast_mode(options: &mut ProviderOptions) -> Result<(), String> {
+    let tier = match options.get("fast_mode") {
+        None => return Ok(()),
+        Some(Value::Null) => Value::Null,
+        Some(Value::Bool(fast)) => if *fast { "fast" } else { "default" }.into(),
+        Some(_) => return Err("Codex fast_mode must be true, false or null".into()),
+    };
+    options.remove("fast_mode");
+    options.entry("service_tier".to_owned()).or_insert(tier);
+    Ok(())
+}
+
 /// Upstream `applyProviderOptionsPatch`: `null` removes a key.
 fn apply_options_patch(options: &ProviderOptions, patch: &ProviderOptions) -> ProviderOptions {
     let mut next = options.clone();

@@ -8,6 +8,7 @@ mod clear_attention;
 mod config;
 mod create_config;
 mod directory;
+mod executions;
 mod finish_store;
 mod fork_context;
 pub(crate) mod guidance;
@@ -289,6 +290,7 @@ struct AgentServiceInner {
     availability: catalog::AvailabilityCache,
     snapshots: provider_snapshot::SnapshotManager,
     instances: provider_instances::ProviderInstances,
+    executions: executions::Executions,
     /// Plugin providers registered by enabled server plugins (weak to avoid a cycle).
     plugin: std::sync::OnceLock<std::sync::Weak<super::PluginService>>,
     /// Creations and background queue resumes can outlive the requesting connection.
@@ -908,6 +910,7 @@ impl AgentService {
                 sessions: Mutex::new(HashMap::new()),
                 resume: default_agent_resumer(),
                 next_session_generation: AtomicU64::new(1),
+                executions: Default::default(),
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
                 paseo_mcp: Default::default(),
@@ -2268,6 +2271,16 @@ impl AgentService {
         if !resolved_provider.enabled {
             return Err(format!("Provider '{requested_provider}' is disabled"));
         }
+        let agent_config = &mut request.fields.config;
+        agent_config.provider_options = config::fold_feature_values(
+            agent_config.feature_values.take().as_ref(),
+            agent_config.provider_options.as_ref(),
+        );
+        if resolved_provider.kind == ProviderKind::Codex
+            && let Some(options) = &mut agent_config.provider_options
+        {
+            config::convert_codex_fast_mode(options)?;
+        }
 
         if resolved_provider.kind != ProviderKind::Claude {
             return self
@@ -2325,13 +2338,9 @@ impl AgentService {
         agent_config.provider_options = config::normalize_create_options(
             agent_config.model.as_deref(),
             agent_config.thinking_option_id.as_deref(),
-            config::fold_feature_values(
-                agent_config.feature_values.as_ref(),
-                agent_config.provider_options.as_ref(),
-            ),
+            agent_config.provider_options.take(),
             independent_ultracode,
         );
-        agent_config.feature_values = None;
         let stored_config = serializable_config(&agent_config)?;
         let effective =
             config::effective_options(&provider, agent_config.provider_options.as_ref());
@@ -2404,6 +2413,7 @@ impl AgentService {
             resolved.cwd.clone(),
             now.clone(),
         );
+        record.owner = inner.executions.owner(&agent_id);
         record.workspace_id = Some(resolved.workspace_id.clone());
         record.title = optional_string_to_stored(provisional_title);
         record.labels = request.fields.labels.clone();
@@ -2608,6 +2618,7 @@ impl AgentService {
             resolved.cwd.clone(),
             now.clone(),
         );
+        record.owner = inner.executions.owner(&agent_id);
         record.workspace_id = Some(resolved.workspace_id.clone());
         record.title = optional_string_to_stored(provisional_title);
         record.labels = request.fields.labels.clone();
@@ -3316,6 +3327,8 @@ impl AgentService {
         register_delivery_connection(self.inner.clone(), ctx).await;
         let release = ctx.event_subscription_release(ids.id.clone());
         let subscription_id = ctx.owned_frame_tag(&ids.response_id);
+        let executions = &SessionEventSubscription::HubExecutionAgentUpdate;
+        let observes_executions = request.events.contains(executions);
         for displaced in ctx.register_subscription_with_publish(
             EVENTS_SUBSCRIPTION_FAMILY,
             ids.clone(),
@@ -3334,11 +3347,14 @@ impl AgentService {
             SessionOutboundMessage::SessionEventsSetSubscriptionResponse {
                 payload: Box::new(SessionEventsSetSubscriptionResponsePayload {
                     request_id: request.request_id,
-                    subscription_id,
+                    subscription_id: subscription_id.clone(),
                 }),
             },
         )
         .await;
+        if observes_executions {
+            self.replay_executions(ctx, subscription_id).await;
+        }
     }
 
     async fn respond_to_permission(
@@ -10174,6 +10190,7 @@ async fn deliver_agent_stream(
     if payload.event.is_internal_provider_event() {
         return;
     }
+    executions::publish_stream(&inner, agent_id, &payload.event).await;
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
     for recipient in timeline_recipients(&inner, agent_id, attention).await {
         if let AgentStreamEvent::Timeline { item, .. } = &payload.event
@@ -11470,6 +11487,9 @@ async fn broadcast_agent_upsert(
         .await
         .unwrap_or_default();
     let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
+    if only_subscription.is_none() {
+        executions::publish_update(&inner, &record, &snapshot).await;
+    }
     broadcast_directory_update(
         &inner,
         &record.id,
@@ -12461,6 +12481,7 @@ mod tests {
             availability: Default::default(),
             snapshots: Default::default(),
             instances: provider_instances::ProviderInstances::new(home),
+            executions: Default::default(),
             plugin: std::sync::OnceLock::new(),
             creations: std::sync::Mutex::default(),
             interrupt_session_timeout_ms: AtomicU64::new(

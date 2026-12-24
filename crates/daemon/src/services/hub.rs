@@ -22,6 +22,7 @@ use super::access::Account;
 use super::password::PasswordStore;
 use crate::router::{SessionContext, inbound_message_type, iso8601_utc_now};
 
+pub(crate) mod executions;
 mod record;
 mod remote;
 
@@ -168,6 +169,7 @@ pub(crate) struct HubService {
     enrolling: tokio::sync::RwLock<()>,
     /// One permission update follows the other.
     updates: tokio::sync::Mutex<()>,
+    executions: executions::Lanes,
 }
 
 impl HubService {
@@ -208,6 +210,7 @@ impl HubService {
             }),
             enrolling: tokio::sync::RwLock::default(),
             updates: tokio::sync::Mutex::default(),
+            executions: Default::default(),
         }
     }
 
@@ -254,6 +257,22 @@ impl HubService {
             connected_at: state.connected_at.clone().into(),
             last_error: state.last_error.clone().into(),
         }
+    }
+
+    /// The ID that the Hub knows the daemon by, while `principal_id` is what its connections act
+    /// for.
+    fn daemon_id_of(&self, principal_id: &str) -> Option<String> {
+        match &self.lock().record {
+            Some(Record::Active(active)) if active.principal_id() == principal_id => {
+                Some(active.relationship.daemon_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for a session. `None` for one that is not the Hub's.
+    pub(crate) fn session_daemon_id(&self, ctx: &SessionContext) -> Option<String> {
+        self.daemon_id_of(&ctx.principal().account_id)
     }
 
     /// The Hub as an account, while `principal_id` is what its connections act for.

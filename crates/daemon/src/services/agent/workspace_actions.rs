@@ -564,6 +564,11 @@ impl AgentService {
         Ok(())
     }
 
+    pub(super) async fn remove_agent(&self, agent_id: &str) -> Result<(), String> {
+        let mutated = self.mutate_agent(None, agent_id, Mutation::Delete);
+        mutated.await.map(drop)
+    }
+
     pub(crate) async fn delete_agent(
         &self,
         ctx: &SessionContext,

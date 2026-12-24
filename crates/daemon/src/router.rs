@@ -1729,6 +1729,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::HubDisconnect(_) => {
             InboundPermissionRequirement::Any(&[DaemonPermission::TunnelManage])
         }
+        SessionInboundMessage::HubExecutionAgentCreate(_)
+        | SessionInboundMessage::HubExecutionAgentValidate(_)
+        | SessionInboundMessage::HubExecutionControl(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::HubExecute])
+        }
         SessionInboundMessage::DaemonGetPairingOffer(_)
         | SessionInboundMessage::HubPermissionsUpdate(_)
         | SessionInboundMessage::AccessPolicySet(_)
@@ -2156,6 +2161,11 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::HubPermissionsUpdate(_) => {
             "hub.management.daemon.permissions.update.request"
         }
+        SessionInboundMessage::HubExecutionAgentCreate(_) => "hub.execution.agent.create.request",
+        SessionInboundMessage::HubExecutionAgentValidate(_) => {
+            "hub.execution.agent.validate.request"
+        }
+        SessionInboundMessage::HubExecutionControl(_) => "hub.execution.control.request",
         SessionInboundMessage::ScheduleList(_) => "schedule/list",
         SessionInboundMessage::ScheduleCreate(_) => "schedule/create",
         SessionInboundMessage::ScheduleInspect(_) => "schedule/inspect",
@@ -3886,6 +3896,11 @@ fn request_handler(
         | SessionInboundMessage::HubDisconnect(_)
         | SessionInboundMessage::HubPermissionsUpdate(_) => {
             Box::pin(crate::services::hub::handle(&ctx, &services, message)).await;
+        }
+        SessionInboundMessage::HubExecutionAgentCreate(_)
+        | SessionInboundMessage::HubExecutionAgentValidate(_)
+        | SessionInboundMessage::HubExecutionControl(_) => {
+            crate::services::hub::executions::handle(&ctx, &services, message).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
             crate::services::password::set(&ctx, &services, *request).await;

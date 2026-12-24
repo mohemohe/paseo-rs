@@ -2642,6 +2642,9 @@ async fn receive_hello(
     {
         return false;
     }
+    if let Some(daemon_id) = services.hub.session_daemon_id(ctx) {
+        services.agent.observe_executions(ctx, daemon_id).await;
+    }
     connection.decoder = FrameDecoder::new(config);
     if !ctx.owned_subscriptions()
         && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])

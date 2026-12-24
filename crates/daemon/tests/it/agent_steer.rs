@@ -103,7 +103,9 @@ async fn a_message_that_cannot_join_the_turn_replaces_it() {
     let created = client
         .request(
             json!({"type": "agent.create.request",
-                "config": {"provider": "codex", "cwd": cwd.path(), "title": "Steered"}}),
+                "config": {"provider": "codex", "cwd": cwd.path(), "title": "Steered",
+                    // Older clients name the options so.
+                    "featureValues": {"plan_mode": true, "fast_mode": false}}}),
             "agent.create.response",
         )
         .await;
@@ -112,6 +114,10 @@ async fn a_message_that_cannot_join_the_turn_replaces_it() {
     let controls = &created["agent"]["controls"];
     assert_eq!(controls[0]["key"], "service_tier", "{created}");
     assert_eq!(controls[1]["key"], "plan_mode");
+    assert_eq!(
+        created["agent"]["options"],
+        json!({"plan_mode": true, "service_tier": "default"})
+    );
     client
         .request(
             json!({"type": "agent.timeline.set_subscription.request", "agentIds": [id]}),
