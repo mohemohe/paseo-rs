@@ -126,6 +126,97 @@ pub(crate) enum RegistrationKind {
     Generic,
 }
 
+impl RegistrationKind {
+    /// What upstream calls it in the errors about its id.
+    fn name(self) -> &'static str {
+        match self {
+            Self::TimelineRenderer => "timeline renderer",
+            Self::WorkspacePanel => "workspace panel",
+            Self::Screen => "screen",
+            Self::SidebarHeaderItem | Self::LegacySidebarItem => "sidebar header item",
+            Self::SidebarFooterItem | Self::SidebarFooterIcon => "sidebar footer item",
+            Self::WorkspaceRowBadgeItem => "workspace row badge item",
+            Self::SettingsScreen => "settings screen",
+            Self::CommandCenterItem => "Command Center item",
+            Self::AttachmentSource => "attachment source",
+            Self::ComposerPill => "plugin button",
+            Self::ComposerPillItem => "composer pill item",
+            Self::ComposerItem => "composer item",
+            Self::NewWorkspaceItem => "New workspace item",
+            Self::FilePanel => "file panel",
+            Self::Action => "action",
+            Self::Keybinding => "keybinding",
+            Self::Generic => "contribution",
+        }
+    }
+
+    /// `name` as upstream starts the other errors with it.
+    fn subject(self, id: &str) -> String {
+        let name = match self {
+            Self::SidebarHeaderItem
+            | Self::LegacySidebarItem
+            | Self::SidebarFooterItem
+            | Self::SidebarFooterIcon => "sidebar item",
+            kind => kind.name(),
+        };
+        let (first, rest) = name.split_at(1);
+        format!("{}{rest} {id}", first.to_uppercase())
+    }
+
+    /// Upstream `requireId`.
+    pub(crate) fn id(self, source: &JsObject, context: &mut Context) -> JsResult<String> {
+        contribution_id(source, "id", &format!("{} id", self.name()), context)
+    }
+
+    pub(crate) fn title(
+        self,
+        id: &str,
+        source: &JsObject,
+        context: &mut Context,
+    ) -> JsResult<String> {
+        let title = source.get(js_string!("title"), context)?;
+        plugin_text(&title, context)?
+            .ok_or_else(|| plugin_error(format!("{} has no title", self.subject(id))))
+    }
+
+    /// Fails like upstream `parsePluginIcon` for an icon that is missing.
+    pub(crate) fn needs_icon(
+        self,
+        id: &str,
+        source: &JsObject,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let icon = source.get(js_string!("icon"), context)?;
+        if icon.is_null_or_undefined() {
+            return Err(plugin_error(format!("{} has no icon", self.subject(id))));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn not_a_component(self, id: &str) -> JsError {
+        plugin_error(format!("{} is not a component", self.subject(id)))
+    }
+}
+
+pub(crate) fn contribution_id(
+    source: &JsObject,
+    field: &str,
+    label: &str,
+    context: &mut Context,
+) -> JsResult<String> {
+    let value = source.get(JsString::from(field), context)?;
+    let id = value.as_string().map(|id| id.to_std_string_escaped());
+    let id = id.unwrap_or_default().trim().to_owned();
+    if valid_contribution_id(&id) {
+        return Ok(id);
+    }
+    let value = match value.as_string() {
+        Some(value) => value.to_std_string_escaped(),
+        None => value.display().to_string(),
+    };
+    Err(plugin_error(format!("Invalid {label}: {value}")))
+}
+
 pub(crate) struct Registration {
     pub kind: RegistrationKind,
     pub source: JsObject,
@@ -4813,44 +4904,34 @@ fn register_surface(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let kind = *kind;
-    let name = match kind {
-        RegistrationKind::SidebarHeaderItem => "sidebar header item",
-        RegistrationKind::SidebarFooterItem | RegistrationKind::SidebarFooterIcon => {
-            "sidebar footer item"
-        }
-        RegistrationKind::WorkspaceRowBadgeItem => "workspace row badge item",
-        RegistrationKind::ComposerPillItem => "composer pill item",
-        _ => "screen",
-    };
     let source = args
         .first()
         .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("expected { id, title, Component }"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid {name} id: {id}")));
-    }
+        .ok_or_else(|| plugin_error("addScreen takes { id, title, Component }"))?;
+    let id = kind.id(&source, context)?;
     let value = source.get(js_string!("title"), context)?;
     let title = if value.is_callable() {
         None
     } else {
         plugin_text(&value, context)?
     };
-    if title.is_none() && (kind != RegistrationKind::Screen || !value.is_callable()) {
-        return Err(type_error(format!("Invalid {name} title: {id}")));
+    if title.is_none() && kind != RegistrationKind::Screen {
+        return Err(plugin_error(format!("{} has no title", kind.subject(&id))));
+    }
+    if title.is_none() && !value.is_callable() {
+        return Err(plugin_error(format!(
+            "Screen {id} needs a title: a non-empty string or a function of params"
+        )));
     }
     let icon = if kind == RegistrationKind::WorkspaceRowBadgeItem {
-        let icon = source.get(js_string!("icon"), context)?;
-        if icon.is_null_or_undefined() {
-            return Err(type_error(format!("{name} {id} has no icon")));
-        }
+        kind.needs_icon(&id, &source, context)?;
         parse_component_icon(&source, context)?
     } else {
         None
     };
     let component = source.get(js_string!("Component"), context)?;
-    let component = component_function(&component, context)?
-        .ok_or_else(|| type_error(format!("{name} {id} is not a component")))?;
+    let component =
+        component_function(&component, context)?.ok_or_else(|| kind.not_a_component(&id))?;
     let snapshot = ObjectInitializer::new(context)
         .property(js_string!("title"), value, Attribute::all())
         .build();
@@ -4957,27 +5038,12 @@ fn add_sidebar_item(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addSidebarItem expects a registration object"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid sidebar item id: {id}")));
-    }
-    let surface = required_string(&source, "surface", context)?
-        .trim()
-        .to_owned();
-    if !valid_contribution_id(&surface) {
-        return Err(type_error(format!("Invalid sidebar surface id: {surface}")));
-    }
-    let title = source.get(js_string!("title"), context)?;
-    let title = plugin_text(&title, context)?
-        .ok_or_else(|| type_error(format!("Sidebar item {id} has no title")))?;
-    if source
-        .get(js_string!("icon"), context)?
-        .is_null_or_undefined()
-    {
-        return Err(type_error(format!("Sidebar item {id} has no icon")));
-    }
-    let icon = parse_component_icon(&source, context)?;
     let kind = RegistrationKind::LegacySidebarItem;
+    let id = contribution_id(&source, "id", "sidebar item id", context)?;
+    let surface = contribution_id(&source, "surface", "sidebar surface id", context)?;
+    let title = kind.title(&id, &source, context)?;
+    kind.needs_icon(&id, &source, context)?;
+    let icon = parse_component_icon(&source, context)?;
     let handle = HostStateHandle::get(context)?;
     let mut state = handle.0.borrow_mut();
     ensure_unique_contribution(&state, kind, &id)?;
@@ -6019,22 +6085,22 @@ pub(crate) fn parse_icon(object: &JsObject, context: &mut Context) -> JsResult<O
     if let Some(name) = icon.as_string() {
         let name = name.to_std_string_escaped();
         if name.is_empty() {
-            return Err(type_error("contribution icon name must not be empty"));
+            return Err(plugin_error("contribution icon name must not be empty"));
         }
         return Ok(Some(PluginIcon::Named(name)));
     }
     let Some(icon_object) = icon.as_object() else {
-        return Err(type_error(
+        return Err(plugin_error(
             "contribution icon must be a string or an inline SVG object",
         ));
     };
     let svg = icon_object.get(js_string!("svg"), context)?;
     let Some(svg) = svg.as_string() else {
-        return Err(type_error("inline icon must contain a string svg field"));
+        return Err(plugin_error("inline icon must contain a string svg field"));
     };
     let svg = svg.to_std_string_escaped();
     validate_inline_svg(&svg)
-        .map_err(|message| type_error(format!("invalid inline icon: {message}")))?;
+        .map_err(|message| plugin_error(format!("invalid inline icon: {message}")))?;
     Ok(Some(PluginIcon::InlineSvg(svg)))
 }
 
@@ -6400,50 +6466,69 @@ fn validate_panel(
     source: &JsObject,
     panel_context: String,
     context: &mut Context,
-) -> JsResult<(WorkspacePanelContribution, JsFunction)> {
-    let id = required_string(source, "id", context)?;
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid contribution ID: {id}")));
-    }
-    let title = required_plugin_text(source, "title", context)?;
+) -> JsResult<Option<(WorkspacePanelContribution, JsFunction)>> {
+    let kind = RegistrationKind::WorkspacePanel;
+    let id = kind.id(source, context)?;
+    let title = kind.title(&id, source, context)?;
     let icon = parse_icon(source, context)?;
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
-    if locations_value.is_undefined() || locations_value.is_null() {
+    if locations_value.is_undefined() {
         locations.push("workspace".to_owned());
     } else {
-        let Some(array) = locations_value.as_object().filter(|array| array.is_array()) else {
-            return Err(type_error("workspace panel locations must be an array"));
+        let none = || {
+            plugin_error(format!(
+                "Workspace panel {id} must support at least one location"
+            ))
         };
+        let array = locations_value.as_object().filter(JsObject::is_array);
+        let array = array.ok_or_else(none)?;
         let length = array
             .get(js_string!("length"), context)?
             .to_length(context)?;
+        if length == 0 {
+            return Err(none());
+        }
         for index in 0..length {
             let value = array.get(index, context)?;
-            let Some(value) = value.as_string() else {
-                return Err(type_error("workspace panel locations must contain strings"));
-            };
-            let location = value.to_std_string_escaped();
-            if !matches!(location.as_str(), "workspace" | "explorer") {
-                return Err(type_error(format!(
-                    "Invalid workspace panel location {location:?}"
-                )));
-            }
+            let location = value.as_string().ok_or_else(|| {
+                plugin_error(format!("Workspace panel {id} has invalid location"))
+            })?;
+            let location = location.to_std_string_escaped();
             if locations.contains(&location) {
-                return Err(type_error(format!(
-                    "Duplicate workspace panel location {location:?}"
+                return Err(plugin_error(format!(
+                    "Workspace panel {id} has duplicate locations"
                 )));
             }
             locations.push(location);
         }
-    }
-    if locations.is_empty() {
-        return Err(type_error("workspace panel requires at least one location"));
+        let known = |location: &String| matches!(location.as_str(), "workspace" | "explorer");
+        let (known, unknown): (Vec<_>, Vec<_>) = locations.into_iter().partition(known);
+        locations = known;
+        if !unknown.is_empty() {
+            let message = format!(
+                "[Plugins] Workspace panel {id} ignored unsupported locations: {}",
+                unknown.join(", ")
+            );
+            emit_console(
+                &[JsString::from(message).into()],
+                ConsoleStream::Stderr,
+                context,
+            )?;
+        }
+        if locations.is_empty() {
+            warn_skipped(
+                &format!("workspace panel {id}: no supported locations"),
+                context,
+            )?;
+            return Ok(None);
+        }
     }
     let min_width = panel_min_width(source, &format!("Workspace panel {id}"), context)?;
-    let component = extract_function(source, "Component", context)?;
+    let component =
+        extract_function(source, "Component", context).map_err(|_| kind.not_a_component(&id))?;
     let component = crate::file_panel::wrap("workspacePanel", component.into(), context)?;
-    Ok((
+    Ok(Some((
         WorkspacePanelContribution {
             id,
             title,
@@ -6453,7 +6538,7 @@ fn validate_panel(
             min_width,
         },
         component,
-    ))
+    )))
 }
 
 pub(crate) fn panel_min_width(
@@ -6469,17 +6554,15 @@ pub(crate) fn panel_min_width(
         .as_number()
         .filter(|width| width.is_finite() && *width > 0.)
         .map(|width| Some(width.ceil() as u32))
-        .ok_or_else(|| type_error(format!("{label} minWidth must be a positive finite number")))
+        .ok_or_else(|| plugin_error(format!("{label} minWidth must be a positive finite number")))
 }
 
 fn validate_command_center_item(
     source: &JsObject,
     context: &mut Context,
 ) -> JsResult<Option<(CommandCenterItemContribution, Option<JsFunction>)>> {
-    let id = required_string(source, "id", context)?;
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid contribution ID: {id}")));
-    }
+    let kind = RegistrationKind::CommandCenterItem;
+    let id = kind.id(source, context)?;
     let keywords = source.get(js_string!("keywords"), context)?;
     let keywords = match keywords.to_json(context)? {
         Some(serde_json::Value::Array(words)) => words,
@@ -6494,7 +6577,7 @@ fn validate_command_center_item(
     if !action.is_undefined() {
         for field in ["onSelect", "title", "icon", "context"] {
             if source.has_property(JsString::from(field), context)? {
-                return Err(type_error(format!(
+                return Err(plugin_error(format!(
                     "Command Center item {id} runs an action, so it takes its title, icon and \
                      context from the action and has no onSelect"
                 )));
@@ -6518,16 +6601,18 @@ fn validate_command_center_item(
         };
         return Ok(Some((item, None)));
     }
-    let title = required_plugin_text(source, "title", context)?;
+    let title = kind.title(&id, source, context)?;
     let icon = parse_icon(source, context)?;
-    let context_value =
-        optional_string(source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
+    let context_value = optional_string(source, "context", context)
+        .map_err(|_| plugin_error(format!("Command Center item {id} has invalid context")))?
+        .unwrap_or_else(|| "workspace".to_owned());
     if !matches!(context_value.as_str(), "workspace" | "agent" | "global") {
-        return Err(type_error(format!(
-            "Invalid command-center item context: {context_value:?}"
-        )));
+        let what = format!("Command Center item {id}: unsupported context \"{context_value}\"");
+        warn_skipped(&what, context)?;
+        return Ok(None);
     }
-    let on_select = extract_function(source, "onSelect", context)?;
+    let on_select = extract_function(source, "onSelect", context)
+        .map_err(|_| plugin_error(format!("Command Center item {id} has no callback")))?;
     let item = CommandCenterItemContribution {
         id,
         title,
@@ -6545,17 +6630,22 @@ fn validate_composer_pill(
     runtime_generation: u64,
     context: &mut Context,
 ) -> JsResult<Option<ComposerPillRegistration>> {
-    let id = required_string(source, "id", context)?;
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid contribution ID: {id}")));
-    }
-    let workspace_id = required_string(source, "workspaceId", context)?;
-    let agent_id = required_string(source, "agentId", context)?;
+    let id = RegistrationKind::ComposerPill.id(source, context)?;
+    let mut target = |field, missing: &str| {
+        let value = required_string(source, field, context).unwrap_or_default();
+        if value.trim().is_empty() {
+            return Err(plugin_error(missing));
+        }
+        Ok(value)
+    };
+    let agent_id = target("agentId", "Plugin composer pill needs an agent")?;
+    let workspace_id = target("workspaceId", "Plugin button needs a workspace")?;
     let button = source.get(js_string!("button"), context)?;
     let Some(button) = button.as_object() else {
         return Err(type_error("composer pill requires a button object"));
     };
-    let title = required_plugin_text(&button, "title", context)?;
+    let title = required_plugin_text(&button, "title", context)
+        .map_err(|_| plugin_error("Plugin button needs title"))?;
     let icon = parse_component_icon(&button, context)?;
     let icon_value = button.get(js_string!("icon"), context)?;
     let icon_component = if icon.is_none() {
@@ -6603,7 +6693,7 @@ fn optional_button_flag(
     }
     value
         .as_boolean()
-        .ok_or_else(|| type_error("Plugin button visibility and disabled state must be booleans"))
+        .ok_or_else(|| plugin_error("Plugin button visibility and disabled state must be booleans"))
 }
 
 /// Upstream `validateBehavior`: `None` for a behavior kind this host does not know, which skips
@@ -6615,12 +6705,13 @@ fn validate_pill_behavior(
     let behavior = owner
         .get(js_string!("behavior"), context)?
         .as_object()
-        .ok_or_else(|| type_error("Invalid plugin button behavior"))?;
-    let kind = required_string(&behavior, "kind", context)?;
+        .ok_or_else(|| plugin_error("Invalid plugin button behavior"))?;
+    let kind = required_string(&behavior, "kind", context)
+        .map_err(|_| plugin_error("Invalid plugin button behavior"))?;
     match kind.as_str() {
         "action" => {
             let on_press = extract_function(&behavior, "onPress", context)
-                .map_err(|_| type_error("Plugin button action needs onPress"))?;
+                .map_err(|_| plugin_error("Plugin button action needs onPress"))?;
             Ok(Some((
                 ComposerPillBehavior::Action,
                 PillBehavior::Action(on_press),
@@ -6629,7 +6720,7 @@ fn validate_pill_behavior(
         "popover" => {
             let content = behavior.get(js_string!("Content"), context)?;
             let content = component_function(&content, context)?
-                .ok_or_else(|| type_error("Plugin button popover needs Content"))?;
+                .ok_or_else(|| plugin_error("Plugin button popover needs Content"))?;
             Ok(Some((
                 ComposerPillBehavior::Popover,
                 PillBehavior::Popover(content),
@@ -6640,7 +6731,7 @@ fn validate_pill_behavior(
                 .get(js_string!("items"), context)?
                 .as_object()
                 .filter(JsObject::is_array)
-                .ok_or_else(|| type_error("Plugin button menu needs items"))?;
+                .ok_or_else(|| plugin_error("Plugin button menu needs items"))?;
             let length = source
                 .get(js_string!("length"), context)?
                 .to_length(context)?;
@@ -6651,17 +6742,25 @@ fn validate_pill_behavior(
                 let item = source
                     .get(index, context)?
                     .as_object()
-                    .ok_or_else(|| type_error("Invalid plugin button menu entry"))?;
-                let id = required_string(&item, "id", context)?.trim().to_owned();
-                if id.is_empty() {
-                    return Err(type_error("Invalid plugin button menu item id"));
+                    .ok_or_else(|| plugin_error("Invalid plugin button menu entry"))?;
+                let id = item.get(js_string!("id"), context)?;
+                let known = id.as_string().map(|id| id.to_std_string_escaped());
+                let known = known.unwrap_or_default().trim().to_owned();
+                if known.is_empty() {
+                    return Err(plugin_error(format!(
+                        "Invalid plugin button menu item id: {}",
+                        id.to_string(context)?.to_std_string_escaped()
+                    )));
                 }
+                let id = known;
                 if !seen.insert(id.clone()) {
-                    return Err(type_error(format!(
+                    return Err(plugin_error(format!(
                         "Duplicate plugin button menu item: {id}"
                     )));
                 }
-                match required_string(&item, "kind", context)?.as_str() {
+                let kind = required_string(&item, "kind", context)
+                    .map_err(|_| plugin_error("Invalid plugin button menu entry"))?;
+                match kind.as_str() {
                     "separator" => items.push(ComposerPillMenuEntry::Separator { id }),
                     "item" => {
                         let Some((behavior, handler)) = validate_pill_behavior(&item, context)?
@@ -6669,7 +6768,8 @@ fn validate_pill_behavior(
                             continue;
                         };
                         items.push(ComposerPillMenuEntry::Item {
-                            title: required_plugin_text(&item, "title", context)?,
+                            title: required_plugin_text(&item, "title", context)
+                                .map_err(|_| plugin_error("Plugin button needs menu item title"))?,
                             icon: parse_component_icon(&item, context)?,
                             hidden: !optional_button_flag(&item, "visible", true, context)?,
                             disabled: optional_button_flag(&item, "disabled", false, context)?,
@@ -6737,9 +6837,8 @@ pub(crate) fn ensure_unique_contribution(
             state.new_workspace_items.values().any(|r| r.metadata == id)
         }
         RegistrationKind::FilePanel => state.file_panels.values().any(|r| r.metadata.id == id),
-        RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
-            state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
-        }
+        RegistrationKind::WorkspacePanel => state.workspace_panels.contains_key(id),
+        RegistrationKind::CommandCenterItem => state.command_center_items.contains_key(id),
         RegistrationKind::SettingsScreen => {
             state.settings_screens.values().any(|s| s.metadata.id == id)
         }
@@ -6752,14 +6851,8 @@ pub(crate) fn ensure_unique_contribution(
         | RegistrationKind::Keybinding
         | RegistrationKind::Generic => false,
     };
-    if duplicate && kind == RegistrationKind::TimelineRenderer {
-        return Err(type_error(format!("Duplicate timeline renderer: {id}")));
-    }
-    if duplicate && kind == RegistrationKind::SettingsScreen {
-        return Err(type_error(format!("Duplicate settings screen: {id}")));
-    }
     if duplicate {
-        return Err(type_error(format!("Duplicate contribution ID: {id}")));
+        return Err(plugin_error(format!("Duplicate {}: {id}", kind.name())));
     }
     Ok(())
 }
@@ -6773,13 +6866,11 @@ fn add_settings_screen(
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addSettingsScreen expects a registration object"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid settings screen id: {id}")));
-    }
+    let kind = RegistrationKind::SettingsScreen;
+    let id = kind.id(&source, context)?;
     let title_value = source.get(js_string!("title"), context)?;
     let Some(title) = plugin_text(&title_value, context)? else {
-        return Err(type_error(format!("Invalid settings screen: {id}")));
+        return Err(plugin_error(format!("Invalid settings screen: {id}")));
     };
     let icon = parse_icon(&source, context)?;
     let field = if source.has_property(js_string!("Component"), context)? {
@@ -6790,7 +6881,6 @@ fn add_settings_screen(
     let component = extract_function(&source, field, context)?;
     let state = HostStateHandle::get(context)?;
     let mut state = state.0.borrow_mut();
-    let kind = RegistrationKind::SettingsScreen;
     ensure_unique_contribution(&state, kind, &id)?;
     let registration_id = state.allocate_registration_id();
     state.settings_screens.insert(
@@ -6817,25 +6907,17 @@ fn add_timeline_renderer(
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addTimelineRenderer expects a registration object"))?;
-    let value = source.get(js_string!("kind"), context)?;
-    let raw = value
-        .as_string()
-        .ok_or_else(|| type_error("timeline renderer kind must be a string"))?
-        .to_std_string_escaped();
-    let kind = raw.trim().to_owned();
-    if !valid_contribution_id(&kind) {
-        return Err(type_error(format!("Invalid timeline renderer kind: {raw}")));
-    }
+    let kind = contribution_id(&source, "kind", "timeline renderer kind", context)?;
     let version = source
         .get(js_string!("version"), context)?
         .as_number()
         .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n < u64::MAX as f64)
-        .ok_or_else(|| type_error(format!("Timeline renderer {kind} has invalid version")))?
+        .ok_or_else(|| plugin_error(format!("Timeline renderer {kind} has invalid version")))?
         as u64;
     let key = format!("{kind}/{version}");
     let state = HostStateHandle::get(context)?;
     ensure_unique_contribution(&state.0.borrow(), RegistrationKind::TimelineRenderer, &key)?;
-    let no_schema = || type_error(format!("Timeline renderer {key} has no schema"));
+    let no_schema = || plugin_error(format!("Timeline renderer {key} has no schema"));
     let schema = source
         .get(js_string!("schema"), context)?
         .as_object()
@@ -6844,7 +6926,7 @@ fn add_timeline_renderer(
         return Err(no_schema());
     }
     let component = extract_function(&source, "Component", context)
-        .map_err(|_| type_error(format!("Timeline renderer {key} is not a component")))?;
+        .map_err(|_| plugin_error(format!("Timeline renderer {key} is not a component")))?;
     let mut state = state.0.borrow_mut();
     let registration_id = state.allocate_registration_id();
     state.timeline_renderers.insert(
@@ -6884,7 +6966,14 @@ fn add_workspace_panel(
     } else {
         value
             .as_string()
-            .ok_or_else(|| type_error("workspace panel context must be a string"))?
+            .ok_or_else(|| {
+                let id = source.get(js_string!("id"), context);
+                let id = id.unwrap_or_default().display().to_string();
+                plugin_error(format!(
+                    "Workspace panel {} has invalid context",
+                    id.trim_matches('"')
+                ))
+            })?
             .to_std_string_escaped()
     };
     if !matches!(panel_context.as_str(), "workspace" | "agent") {
@@ -6898,11 +6987,7 @@ fn add_workspace_panel(
             ConsoleStream::Stderr,
             context,
         )?;
-        return Ok(
-            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
-                .to_js_function(context.realm())
-                .into(),
-        );
+        return Ok(crate::shortcuts::nothing_registered(context));
     }
     register_panel(source, panel_context, context)
 }
@@ -6920,7 +7005,9 @@ fn register_panel(
     panel_context: String,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let (metadata, component) = validate_panel(&source, panel_context, context)?;
+    let Some((metadata, component)) = validate_panel(&source, panel_context, context)? else {
+        return Ok(crate::shortcuts::nothing_registered(context));
+    };
     let state = HostStateHandle::get(context)?;
     let id = {
         let mut state = state.0.borrow_mut();
@@ -6997,15 +7084,13 @@ fn add_attachment_source(
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addAttachmentSource expects a registration object"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid attachment source ID: {id}")));
-    }
-    let search = source
-        .get(js_string!("search"), context)?
-        .as_object()
-        .ok_or_else(|| type_error("attachment source requires a search RPC"))?;
-    let method = required_string(&search, "name", context)?.trim().to_owned();
+    let kind = RegistrationKind::AttachmentSource;
+    let id = kind.id(&source, context)?;
+    let no_search = || plugin_error(format!("Attachment source {id} has no search RPC"));
+    let search = source.get(js_string!("search"), context)?;
+    let search = search.as_object().ok_or_else(no_search)?;
+    let method = required_string(&search, "name", context).map_err(|_| no_search())?;
+    let method = method.trim().to_owned();
     if !valid_rpc_name(&method) {
         return Err(type_error(format!("Invalid plugin RPC method: {method}")));
     }
@@ -7013,24 +7098,23 @@ fn add_attachment_source(
     let output = (!output.is_undefined())
         .then(|| schema_shape_from_value(&output).map_err(type_error))
         .transpose()?;
-    let mut label = |key| {
+    let mut label = |key, name| {
         let value = source.get(JsString::from(key), context)?;
         plugin_text(&value, context)?
-            .ok_or_else(|| type_error(format!("attachment source requires {key}")))
+            .ok_or_else(|| plugin_error(format!("Attachment source {id} has no {name}")))
     };
     let metadata = AttachmentSourceContribution {
         output,
+        title: label("title", "title")?,
+        picker_title: label("pickerTitle", "picker title")?,
+        search_placeholder: label("searchPlaceholder", "search placeholder")?,
         id,
-        title: label("title")?,
-        picker_title: label("pickerTitle")?,
-        search_placeholder: label("searchPlaceholder")?,
         icon: parse_icon(&source, context)?,
         method,
     };
     let state = HostStateHandle::get(context)?;
     let registration_id = {
         let mut state = state.0.borrow_mut();
-        let kind = RegistrationKind::AttachmentSource;
         ensure_unique_contribution(&state, kind, &metadata.id)?;
         let registration_id = state.allocate_registration_id();
         state.attachment_sources.insert(registration_id, metadata);
@@ -7069,10 +7153,8 @@ fn add_composer_pill(
                 && existing.metadata.workspace_id == pill.metadata.workspace_id
                 && existing.metadata.agent_id == pill.metadata.agent_id
         }) {
-            return Err(type_error(format!(
-                "Duplicate composer pill contribution {} for workspace {} and agent {}",
-                pill.metadata.id, pill.metadata.workspace_id, pill.metadata.agent_id
-            )));
+            let id = &pill.metadata.id;
+            return Err(plugin_error(format!("Duplicate plugin button: {id}")));
         }
         state.composer_pills.insert(pill.metadata.key.clone(), pill);
         state.registrations.insert(
@@ -7310,7 +7392,10 @@ fn registration_update(
                 .find(|panel| panel.registration_id == *id)
                 .map(|panel| (panel.metadata.id.clone(), panel.metadata.context.clone()))
                 .ok_or_else(|| type_error("workspace panel registration is no longer active"))?;
-            let (metadata, component) = validate_panel(&candidate, panel_context, context)?;
+            let Some((metadata, component)) = validate_panel(&candidate, panel_context, context)?
+            else {
+                return Ok(JsValue::undefined());
+            };
             if metadata.id != existing {
                 return Err(type_error(
                     "registration update cannot change contribution id",
@@ -8719,6 +8804,11 @@ pub(crate) fn own_string_keys(
         keys.push((key, name));
     }
     Ok(keys)
+}
+
+/// What upstream throws as `new Error`.
+pub(crate) fn plugin_error(message: impl Into<String>) -> JsError {
+    JsNativeError::error().with_message(message.into()).into()
 }
 
 pub(crate) fn type_error(message: impl Into<String>) -> JsError {

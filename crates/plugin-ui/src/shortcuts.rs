@@ -4,8 +4,8 @@ use boa_engine::object::builtins::JsFunction;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string};
 
 use crate::host::{
-    HostStateHandle, Registration, RegistrationKind, optional_function, parse_icon,
-    registration_remover, required_plugin_text, type_error, warn_skipped,
+    HostStateHandle, Registration, RegistrationKind, optional_function, parse_icon, plugin_error,
+    registration_remover, type_error, warn_skipped,
 };
 use crate::types::{ActionContribution, KeybindingContribution, SurfaceShortcuts};
 
@@ -87,7 +87,7 @@ fn bare_id(value: &JsValue, label: &str) -> JsResult<String> {
     if id.starts_with(|first: char| first.is_ascii_lowercase()) && id.split('.').all(part) {
         return Ok(id);
     }
-    Err(type_error(format!(
+    Err(plugin_error(format!(
         "Invalid {label}: {} (expected a lowercase id like \"list.next\")",
         value.display()
     )))
@@ -174,20 +174,20 @@ pub(crate) fn add_action(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let source = args.first().and_then(JsValue::as_object);
-    let source = source.ok_or_else(|| type_error("addAction expects a registration object"))?;
+    let source = source.ok_or_else(|| plugin_error("addAction expects a registration object"))?;
     let id = bare_id(&source.get(js_string!("id"), context)?, "action id")?;
     let handle = HostStateHandle::get(context)?;
     {
         let state = handle.0.borrow();
         let mut known = state.actions.values().map(|action| &action.metadata.id);
         if known.any(|known| *known == id) || state.skipped_actions.values().any(|old| *old == id) {
-            return Err(type_error(format!("Duplicate action: {id}")));
+            return Err(plugin_error(format!("Duplicate action: {id}")));
         }
     }
-    let title = required_plugin_text(&source, "title", context)?;
+    let title = RegistrationKind::Action.title(&id, &source, context)?;
     let kind = source.get(js_string!("context"), context)?;
     let Some(kind) = kind.as_string().map(|kind| kind.to_std_string_escaped()) else {
-        return Err(type_error(format!("Action {id} has invalid context")));
+        return Err(plugin_error(format!("Action {id} has invalid context")));
     };
     let skipped = !matches!(kind.as_str(), "global" | "workspace" | "agent");
     let run = if skipped {
@@ -197,7 +197,8 @@ pub(crate) fn add_action(
         )?;
         None
     } else {
-        optional_function(&source, "run", context)?
+        optional_function(&source, "run", context)
+            .map_err(|_| plugin_error(format!("Action {id} run must be a function")))?
     };
     let icon = if skipped {
         None
@@ -235,7 +236,8 @@ pub(crate) fn add_keybinding(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let source = args.first().and_then(JsValue::as_object);
-    let source = source.ok_or_else(|| type_error("addKeybinding expects a registration object"))?;
+    let source =
+        source.ok_or_else(|| plugin_error("addKeybinding expects a registration object"))?;
     let action = source.get(js_string!("action"), context)?;
     let action = match known_action(&action, context)? {
         KnownAction::Registered(action) => action,
@@ -259,7 +261,7 @@ pub(crate) fn add_keybinding(
         state.keybindings.values().any(|binding| binding.id == id)
     };
     if taken {
-        return Err(type_error(if named.is_undefined() {
+        return Err(plugin_error(if named.is_undefined() {
             format!(
                 "Keybinding for {action} needs its own id: \
                  the action's first keybinding already uses \"{action}\""
@@ -274,7 +276,7 @@ pub(crate) fn add_keybinding(
         .map(|combo| combo.to_std_string_escaped().trim().to_owned())
         .filter(|combo| valid_combo(combo))
         .ok_or_else(|| {
-            type_error(format!(
+            plugin_error(format!(
                 "Invalid combo for keybinding {id}: {}",
                 combo.display()
             ))
@@ -285,7 +287,7 @@ pub(crate) fn add_keybinding(
     } else {
         let when = when.as_object().filter(|when| !when.is_array());
         let when =
-            when.ok_or_else(|| type_error(format!("Keybinding {id}: when supports only scope")))?;
+            when.ok_or_else(|| plugin_error(format!("Keybinding {id}: when supports only scope")))?;
         let mut unknown = Vec::new();
         for key in when.own_property_keys(context)? {
             let key = key.to_string();

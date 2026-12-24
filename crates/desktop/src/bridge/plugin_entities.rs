@@ -48,7 +48,14 @@ pub(super) fn plugin_entities(directory: &DirectoryState) -> PluginEntities {
         let (bucket, parent) = roots
             .remove(&workspace.id)
             .map_or_else(Default::default, |(_, bucket, parent)| (bucket, parent));
-        workspace_entity(host, lang, workspace, bucket, parent).to_string()
+        // Upstream `deriveEffectiveWorkspaceStatus`: the daemon's status unless it is done.
+        let status = serde_json::to_value(workspace.status).unwrap_or_default();
+        let status = StatusBucket::from_wire(status.as_str().unwrap_or_default());
+        let indicator = match directory.shown_status(&workspace.id, status) {
+            StatusBucket::Done => bucket,
+            status => status,
+        };
+        workspace_entity(host, lang, workspace, indicator, parent).to_string()
     });
     let workspaces = workspaces.collect();
     let projects = directory.projects.rows.values().map(|project| {
@@ -111,16 +118,10 @@ fn workspace_entity(
     host: &str,
     lang: Lang,
     workspace: &WorkspaceDescriptor,
-    root_bucket: StatusBucket,
+    indicator: StatusBucket,
     parent_agent: Value,
 ) -> Value {
     let project = (!workspace.project_id.is_null()).then_some(workspace);
-    let status = serde_json::to_value(workspace.status).unwrap_or_default();
-    // Upstream `deriveEffectiveWorkspaceStatus`: the daemon's status unless it is done.
-    let indicator = match StatusBucket::from_wire(status.as_str().unwrap_or_default()) {
-        StatusBucket::Done => root_bucket,
-        bucket => bucket,
-    };
     let git = workspace.git_runtime.as_value();
     let diff = workspace.diff_stat.as_value();
     json!({
@@ -149,7 +150,7 @@ fn workspace_entity(
         "kind": workspace.workspace_kind,
         "name": workspace.name,
         "title": workspace.title.as_value(),
-        "status": status,
+        "status": workspace.status,
         "statusEnteredAt": workspace.status_entered_at,
         "archivingAt": workspace.archiving_at,
         "diffStat": diff.map(|diff| json!({

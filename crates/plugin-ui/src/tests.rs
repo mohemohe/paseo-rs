@@ -570,9 +570,14 @@ fn plugin_agent_panel_registration_shares_ids_and_skips_unknown_contexts() {
                 client.addWorkspacePanel(panel);
                 throw new Error("duplicate accepted");
             } catch (error) {
-                if (!String(error).includes("Duplicate contribution ID: details")) throw error;
+                if (!String(error).includes("Error: Duplicate workspace panel: details")) throw error;
             }
             const legacy = client.addWorkspacePanel({...panel, id: "legacy", context: "agent"});
+            // An item may have the id of a panel.
+            client.addCommandCenterItem({id: "details", title: "Details", onSelect() {}});
+            client.addCommandCenterItem({id: "other", title: "Other", context: "other", onSelect() {}});
+            client.addWorkspacePanel({...panel, id: "elsewhere", locations: ["elsewhere"]});
+            client.addWorkspacePanel({...panel, id: "both", locations: ["elsewhere", "explorer"]})();
             client.addCommandCenterItem({id: "replace", title: "Replace", onSelect() {
                 remove();
                 client.addWorkspacePanel(panel);
@@ -1505,7 +1510,7 @@ fn duplicate_composer_pill_tuple_is_rejected_but_agent_scoping_is_allowed() {
     let Err(error) = duplicate else {
         panic!("duplicate pill tuple started");
     };
-    assert!(error.to_string().contains("Duplicate composer pill"));
+    assert!(error.to_string().contains("Duplicate plugin button: "));
 
     let runtime = start_synthetic(&two_pill_source("agent-2")).expect("agent-scoped pills start");
     assert_eq!(runtime.contributions().composer_pills.len(), 2);

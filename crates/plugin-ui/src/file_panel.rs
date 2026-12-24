@@ -11,9 +11,8 @@ use boa_engine::{
 use crate::host::{
     ComponentRegistration, HostStateHandle, PendingOperation, Registration, RegistrationKind,
     SubscriptionObserver, component_function, emit_console, ensure_unique_contribution,
-    open_subscription, parse_component_icon, registration_remover, required_plugin_text,
-    required_string, subscription_handle, type_error, use_effect, use_ref, use_state,
-    valid_contribution_id,
+    open_subscription, parse_component_icon, plugin_error, registration_remover, required_string,
+    subscription_handle, type_error, use_effect, use_ref, use_state,
 };
 use crate::runtime::WorkerCommand;
 use crate::types::{
@@ -97,17 +96,12 @@ pub(crate) fn add_file_panel(
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("addFilePanel expects a registration object"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid file panel id: {id}")));
-    }
-    let title = required_plugin_text(&source, "title", context)?;
-    let icon = source.get(js_string!("icon"), context)?;
-    if icon.is_null_or_undefined() {
-        return Err(type_error(format!("File panel {id} has no icon")));
-    }
+    let kind = RegistrationKind::FilePanel;
+    let id = kind.id(&source, context)?;
+    let title = kind.title(&id, &source, context)?;
+    kind.needs_icon(&id, &source, context)?;
     let icon = parse_component_icon(&source, context)?;
-    let invalid = || type_error(format!("File panel {id} has invalid selector"));
+    let invalid = || plugin_error(format!("File panel {id} has invalid selector"));
     let files = source
         .get(js_string!("files"), context)?
         .as_object()
@@ -160,7 +154,7 @@ pub(crate) fn add_file_panel(
     crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
     let component = source.get(js_string!("Component"), context)?;
     if component_function(&component, context)?.is_none() {
-        return Err(type_error(format!("File panel {id} is not a component")));
+        return Err(kind.not_a_component(&id));
     }
     let component = wrap("filePanel", component, context)?;
     let handle = HostStateHandle::get(context)?;

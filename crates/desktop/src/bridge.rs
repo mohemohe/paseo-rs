@@ -59,7 +59,7 @@ use crate::composer::{
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_panel::{PluginCommandRef, PluginPanelCommand, PluginPanelSupervisor};
 use crate::schedules::{Reply as ScheduleReply, Request as ScheduleRequest};
-use crate::sidebar_model::{ProjectInfo, UsageReportView};
+use crate::sidebar_model::{ProjectInfo, StatusBucket, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
     MAX_PLUGIN_LOG_ENTRIES, PendingPermission, PluginActionKind, PluginActionOutcome,
@@ -4006,9 +4006,29 @@ struct DirectoryState {
     saved_timelines: Option<PathBuf>,
     /// Set while these lists are the ones to show at the next start.
     saving: Option<saved_directory::Saving>,
+    /// The workspace and draft of each first agent whose creation the host has not answered yet,
+    /// with when it started.
+    creating: BTreeMap<(String, String), String>,
 }
 
 impl DirectoryState {
+    /// What a workspace shows when its host calls it done: upstream
+    /// `deriveEffectiveWorkspaceStatus` has it running while its first agent is created.
+    fn shown_status(&self, workspace_id: &str, status: StatusBucket) -> StatusBucket {
+        if self.creating_since(workspace_id, status).is_some() {
+            StatusBucket::Running
+        } else {
+            status
+        }
+    }
+
+    fn creating_since(&self, workspace_id: &str, status: StatusBucket) -> Option<&String> {
+        let creating = self.creating.iter();
+        let starts = creating.filter(|((id, _), _)| id == workspace_id);
+        let latest = starts.map(|(_, start)| start).max();
+        latest.filter(|_| status == StatusBucket::Done)
+    }
+
     /// Shows the saved rows of the agents in view that none were shown of yet. Their history is
     /// then read forward from where the rows end.
     fn restore_timelines(
@@ -4084,6 +4104,7 @@ impl DirectoryState {
             shown_projects: None,
             saved_timelines: None,
             saving: None,
+            creating: BTreeMap::new(),
         }
     }
 
@@ -8673,19 +8694,7 @@ async fn run_connected(
                                     }
                                 }
                                 live.request_visible_history(viewed, &timeline_commands, &mut directory, events, waker);
-                                if directory.ready()
-                                    && let Some(supervisor) = &plugin_panels
-                                {
-                                    supervisor.send(PluginPanelCommand::DirectoryChanged {
-                                        panel_workspaces: directory_members(&directory)
-                                            .map(|(workspace, agent)| (agent.id.clone(), workspace))
-                                            .collect(),
-                                        workspace_ids: directory.workspaces.keys().cloned().collect(),
-                                        entities: (!streamed).then(|| {
-                                            plugin_entities::plugin_entities(&directory).into()
-                                        }),
-                                    });
-                                }
+                                tell_plugins(&directory, plugin_panels.as_ref(), !streamed);
                             }
                             // A retry or timeout may have retired the request. A late
                             // error belongs to the retired probe or file search.
@@ -9141,6 +9150,12 @@ async fn run_connected(
                                 match &*event {
                                     BridgeEvent::ProvidersLoaded { hash, .. } => directory.provider_icon_hash.clone_from(hash),
                                     BridgeEvent::ProviderIconsHydrated { hash, .. } => directory.provider_icon_hash = Some(hash.clone()),
+                                    BridgeEvent::AgentCreated { workspace_id, draft_id, .. }
+                                    | BridgeEvent::AgentCreateFailed { workspace_id, draft_id, .. }
+                                        if directory.creating.remove(&(workspace_id.clone(), draft_id.clone())).is_some() =>
+                                    {
+                                        show_creation(&mut directory, plugin_panels.as_ref(), events, waker);
+                                    }
                                     _ => {}
                                 }
                                 if !emit(events, waker, *event) {
@@ -9522,6 +9537,11 @@ async fn run_connected(
                                     );
                                 }
                                 Ok(BridgeCommand::CreateAgent(request)) => {
+                                    if !directory_members(&directory).any(|(workspace, _)| workspace == request.workspace_id) {
+                                        let draft = (request.workspace_id.clone(), request.draft_id.clone());
+                                        directory.creating.insert(draft, crate::locale_time::iso8601_now());
+                                        show_creation(&mut directory, plugin_panels.as_ref(), events, waker);
+                                    }
                                     queue_composer_command(
                                         lang.get(),
                                         &composer_commands,
@@ -10665,6 +10685,10 @@ async fn run_connected(
     };
 
     directory.disconnect_setup_runs(&exit, waker);
+    // Nobody will answer: the rows that stay on screen no longer show a creation.
+    if !std::mem::take(&mut directory.creating).is_empty() && directory.ready() {
+        emit_directory(&mut directory, events, waker);
+    }
     if let Some(id) = queue.release() {
         let _ = time::timeout(
             Duration::from_millis(250),
@@ -15097,6 +15121,37 @@ fn emit_directory(
         && emit(events, waker, BridgeEvent::Directory { workspaces })
 }
 
+/// Shows that an agent is being created in a workspace, or no longer is.
+fn show_creation(
+    directory: &mut DirectoryState,
+    plugins: Option<&PluginPanelSupervisor>,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
+) {
+    if directory.ready() {
+        emit_directory(directory, events, waker);
+        tell_plugins(directory, plugins, true);
+    }
+}
+
+/// Tells plugins which workspaces and agents there are, and with `entities` what they look like.
+fn tell_plugins(
+    directory: &DirectoryState,
+    plugins: Option<&PluginPanelSupervisor>,
+    entities: bool,
+) {
+    let Some(plugins) = plugins.filter(|_| directory.ready()) else {
+        return;
+    };
+    plugins.send(PluginPanelCommand::DirectoryChanged {
+        panel_workspaces: directory_members(directory)
+            .map(|(workspace, agent)| (agent.id.clone(), workspace))
+            .collect(),
+        workspace_ids: directory.workspaces.keys().cloned().collect(),
+        entities: entities.then(|| plugin_entities::plugin_entities(directory).into()),
+    });
+}
+
 // Workspace projection can omit an agent awaiting workspace placement.
 fn emit_schedule_agents(
     directory: &mut DirectoryState,
@@ -15200,10 +15255,13 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 pinned_at: workspace.pinned_at.as_value().cloned(),
                 labels: workspace.labels.clone().unwrap_or_default(),
                 archiving_at: workspace.archiving_at.clone(),
-                server_status: facts.server_status,
+                server_status: directory.shown_status(&workspace.id, facts.server_status),
                 waiting_on: workspace.waiting_on.unwrap_or(0),
                 heartbeat_count: workspace.heartbeat_count.unwrap_or(0),
-                status_entered_at: workspace.status_entered_at.clone(),
+                status_entered_at: directory
+                    .creating_since(&workspace.id, facts.server_status)
+                    .or(workspace.status_entered_at.as_ref())
+                    .cloned(),
                 last_user_message_at: workspace.last_user_message_at.clone(),
                 created_at: workspace.created_at.clone(),
                 activity_at: workspace.activity_at.as_option().cloned(),
@@ -19125,6 +19183,24 @@ mod sidebar_projection_tests {
             workspace["indicatorLabel"],
             bucket.label(directory.lang.get())
         );
+        // Until the host answers, a workspace whose agent is created runs.
+        let started = "2026-12-25T00:00:00.000Z";
+        let draft = ("wks_b".into(), "draft".into());
+        directory.creating.insert(draft, started.into());
+        let entities = plugin_entities::plugin_entities(&directory);
+        let workspaces: Vec<_> = entities.workspaces.iter().map(read).collect();
+        let indicator = |id: &str| {
+            let workspace = workspaces.iter().find(|w| w["id"] == id).unwrap();
+            workspace["indicator"].clone()
+        };
+        assert_eq!(
+            (indicator("wks_a"), indicator("wks_b")),
+            (json!("done"), json!("running"))
+        );
+        let rows = directory_snapshot(&directory);
+        let shown = rows.iter().find(|row| row.id == "wks_b").unwrap();
+        assert_eq!(shown.server_status, StatusBucket::Running);
+        assert_eq!(shown.status_entered_at.as_deref(), Some(started));
     }
 
     #[test]

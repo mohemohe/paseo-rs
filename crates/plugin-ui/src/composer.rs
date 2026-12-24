@@ -8,7 +8,7 @@ use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Source, j
 use crate::host::{
     ComponentRegistration, HostStateHandle, PendingOperation, Registration, RegistrationKind,
     component_function, composer_pill_failed, ensure_unique_contribution, registration_remover,
-    required_string, type_error, use_effect, use_ref, use_state, valid_contribution_id,
+    type_error, use_effect, use_ref, use_state,
 };
 use crate::runtime::WorkerCommand;
 use crate::types::{ComposerSurface, HostCallError, HostCompletion, PluginComposerRequest};
@@ -91,22 +91,14 @@ pub(crate) fn add_new_workspace_item(
 }
 
 fn add_item(kind: RegistrationKind, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let name = if kind == RegistrationKind::ComposerItem {
-        "composer item"
-    } else {
-        "new workspace item"
-    };
     let source = args
         .first()
         .and_then(JsValue::as_object)
         .ok_or_else(|| type_error("expected { id, Component }"))?;
-    let id = required_string(&source, "id", context)?.trim().to_owned();
-    if !valid_contribution_id(&id) {
-        return Err(type_error(format!("Invalid {name} id: {id}")));
-    }
+    let id = kind.id(&source, context)?;
     let component = source.get(js_string!("Component"), context)?;
-    let component = component_function(&component, context)?
-        .ok_or_else(|| type_error(format!("{name} {id} is not a component")))?;
+    let component =
+        component_function(&component, context)?.ok_or_else(|| kind.not_a_component(&id))?;
     let handle = HostStateHandle::get(context)?;
     let registration_id = {
         let mut state = handle.0.borrow_mut();
