@@ -24,6 +24,7 @@ export default function contribute(server) {
                 sessionMetadata: { team: "a" } }),
             brief: () => ({ type: "allow", expiresAt: new Date(Date.now() + 1500).toISOString() }),
             late: () => ({ type: "allow", expiresAt: "2020-01-01T00:00:00Z" }),
+            scoped: () => ({ type: "allow", scope: { projectIds: [] } }),
             deny: () => ({ type: "deny", reason: "sso_required", message: "Sign in first",
                 action: { type: "open_url", url: "https://example.com/sign-in" } }),
             broken: () => { throw new Error("policy broke"); },
@@ -200,6 +201,18 @@ async fn limits_sessions(source: &str) {
                "sessionMetadata":{"team":"a"}})
     );
 
+    f.inspect("scoped").await;
+    let mut scoped = Client::connect(&f.daemon, None).await;
+    let elsewhere = json!({"type":"checkout_status_request","cwd":"/"});
+    let refused = scoped.request(elsewhere, "rpc_error").await;
+    assert_eq!(refused["code"], "access_denied", "{refused}");
+    f.event(|event| event["request"]["scope"] == json!({"projectIds":[]}))
+        .await;
+    let denied = f
+        .event(|event| event["name"] == "access.denied.after")
+        .await;
+    assert_eq!(denied["requirement"], json!({"kind":"scope"}), "{denied}");
+
     // A refused request tells the plugins what was missing.
     let dir = tempfile::tempdir().unwrap();
     limited
@@ -207,9 +220,8 @@ async fn limits_sessions(source: &str) {
             "source":{"kind":"directory","path":dir.path()}}))
         .await;
     let denied = f
-        .event(|event| event["name"] == "access.denied.after")
+        .event(|event| event["operation"] == "workspace.create.request")
         .await;
-    assert_eq!(denied["operation"], "workspace.create.request", "{denied}");
     assert_eq!(
         denied["requirement"],
         json!({"kind":"any_permission","permissions":["workspace.manage"]}),
@@ -394,7 +406,17 @@ export default function contribute(server) {
 
 #[tokio::test]
 async fn plugins_rule_on_access_changes_and_hear_of_them() {
-    let mut f = Fixture::new(RULES).await;
+    rule_on_access_changes(RULES).await;
+}
+
+#[tokio::test]
+async fn node_plugins_rule_on_access_changes_and_hear_of_them() {
+    let source = format!("import {{ existsSync }} from \"node:fs\";\nexistsSync(\".\");\n{RULES}");
+    rule_on_access_changes(&source).await;
+}
+
+async fn rule_on_access_changes(source: &str) {
+    let mut f = Fixture::new(source).await;
     let policy = json!({"type":"access.policy.set.request","relayRequiresAuth":true});
     let invitation = json!({"type":"access.invitation.create.request",
         "targetKind":"new_account","targetLabel":"Teammate","targetPermissions":["daemon.read"]});

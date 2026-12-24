@@ -111,6 +111,7 @@ mod request_survives_disconnect;
 mod restart;
 mod schedule_runs;
 mod schedules;
+mod session_scope;
 mod shared_registries;
 mod sidebar_git;
 #[cfg(unix)]

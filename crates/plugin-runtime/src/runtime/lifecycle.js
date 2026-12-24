@@ -79,13 +79,30 @@
     const at = typeof decision.expiresAt === "string" ? Date.parse(decision.expiresAt) : NaN;
     return Number.isNaN(at) ? decision : { ...decision, expiresAt: new Date(at).toISOString() };
   }
+  // What both scopes reach. The daemon resolves the paths, so here they only compare as they are.
+  function commonScope(own, next) {
+    const within = (root, path) => path === root || path.startsWith(root.replace(/\/?$/, "/"));
+    const common = {
+      projectIds: (a, b) => a.filter((id) => b.includes(id)),
+      workspaceIds: (a, b) => a.filter((id) => b.includes(id)),
+      pathPrefixes: (a, b) => [
+        ...a.filter((path) => b.some((root) => within(root, path))),
+        ...b.filter((path) => a.some((root) => root !== path && within(root, path))),
+      ],
+    };
+    const scope = { ...own, ...next };
+    for (const [name, both] of Object.entries(common))
+      if (own?.[name] && next[name]) scope[name] = both(own[name], next[name]);
+    return scope;
+  }
   // What the next `access.admit.before` handler of a plugin sees once one allowed `limits`. The
   // daemon checks every decision and combines them.
   function nextAdmission(request, limits) {
-    const { permissions, expiresAt, sessionMetadata } = limits;
+    const { permissions, scope, expiresAt, sessionMetadata } = limits;
     const next = { ...request };
     if (permissions !== undefined)
       next.permissions = request.permissions.filter((own) => permissions.includes(own));
+    if (scope !== undefined) next.scope = commonScope(request.scope, scope);
     if (expiresAt !== undefined &&
         !(Date.parse(request.expiresAt) <= Date.parse(expiresAt))) next.expiresAt = expiresAt;
     if (sessionMetadata !== undefined)

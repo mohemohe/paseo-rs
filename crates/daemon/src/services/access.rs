@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 mod avatars;
+pub(crate) mod scope;
 pub(crate) mod session;
 mod store;
 
@@ -36,6 +37,7 @@ pub(crate) enum Requirement {
     All(Vec<DaemonPermission>),
     ProvenDevice,
     OwnerAccount,
+    Scope,
 }
 
 impl Requirement {
@@ -47,6 +49,7 @@ impl Requirement {
             }
             Self::ProvenDevice => json!({"kind": "proven_device"}),
             Self::OwnerAccount => json!({"kind": "owner_account"}),
+            Self::Scope => json!({"kind": "scope"}),
         }
     }
 }

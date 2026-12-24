@@ -2,7 +2,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use paseo_protocol::DaemonPermission;
+use paseo_protocol::{DaemonPermission, SessionScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -12,6 +12,7 @@ use super::caller::{self, Caller, Metadata};
 use super::lifecycle;
 use super::runtime_controller::worktree::WorktreeCall;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms, unix_time_ms};
+use crate::services::access::scope;
 use crate::services::network_tunnel::Network;
 use crate::services::password::AuthMethod;
 use crate::services::workspace::iso8601_to_unix_ms;
@@ -32,7 +33,7 @@ const ACTION_LABEL_MAX: usize = 120;
 enum Decision {
     Allow {
         permissions: Option<Vec<DaemonPermission>>,
-        scope: Option<Value>,
+        scope: Option<SessionScope>,
         expires_at: Option<String>,
         session_metadata: Option<Metadata>,
     },
@@ -90,6 +91,7 @@ impl Action {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Limits {
     permissions: Option<Vec<DaemonPermission>>,
+    pub(crate) scope: Option<SessionScope>,
     /// Unix milliseconds.
     expires_at: Option<i64>,
     pub(crate) session_metadata: Option<Metadata>,
@@ -103,6 +105,10 @@ impl Limits {
                 own.retain(|permission| next.contains(permission));
                 Some(own)
             }
+            (own, next) => own.or(next),
+        };
+        self.scope = match (self.scope.take(), next.scope) {
+            (Some(own), Some(next)) => Some(scope::intersect(own, next)),
             (own, next) => own.or(next),
         };
         self.expires_at = match (self.expires_at, next.expires_at) {
@@ -183,13 +189,6 @@ impl Admission {
                     expires_at,
                     session_metadata,
                 } => {
-                    if scope.is_some() {
-                        // Admitting without the limit would give the session more than allowed.
-                        return Ok(Err(Refusal::new(
-                            "access_denied",
-                            "This daemon does not support session scopes",
-                        )));
-                    }
                     let expires_at = expires_at
                         .map(|raw| {
                             iso8601_to_unix_ms(&raw)
@@ -198,6 +197,7 @@ impl Admission {
                         .transpose()?;
                     limits.merge(Limits {
                         permissions,
+                        scope: scope.map(scope::normalize),
                         expires_at,
                         session_metadata,
                     });
@@ -293,6 +293,9 @@ impl PluginService {
             });
             if let Some(session_id) = &session_id {
                 request["sessionId"] = json!(session_id);
+            }
+            if let Some(scope) = &admission.limits.scope {
+                request["scope"] = json!(scope);
             }
             if let Some(at) = admission.limits.expires_at {
                 request["expiresAt"] = json!(iso8601_utc_from_unix_ms(at));
@@ -419,6 +422,22 @@ mod tests {
     }
 
     #[test]
+    fn scopes_only_narrow() {
+        let mut session = admission();
+        session
+            .narrow(vec![
+                json!({"type": "allow", "scope": {"workspaceIds": ["w1", "w2"]}}),
+                json!({"type": "allow", "scope": {"workspaceIds": ["w2", "w3"], "projectIds": []}}),
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            json!(session.limits.scope),
+            json!({"projectIds": [], "workspaceIds": ["w2"]})
+        );
+    }
+
+    #[test]
     fn a_resumed_session_keeps_its_limits() {
         let mut first = admission();
         first
@@ -464,8 +483,6 @@ mod tests {
                 "action": {"type": "open_url", "url": url}}));
             assert_eq!((refusal.reason.as_str(), refusal.action), ("sso", None));
         }
-        let scoped = refuse(json!({"type": "allow", "scope": {"workspaceIds": ["w1"]}}));
-        assert_eq!(scoped.reason, "access_denied");
     }
 
     #[test]
@@ -475,6 +492,7 @@ mod tests {
             json!({"type": "allow", "permission": []}),
             json!({"type": "allow", "permissions": ["everything"]}),
             json!({"type": "allow", "expiresAt": "tomorrow"}),
+            json!({"type": "allow", "scope": {"workspaceIds": [""]}}),
             json!({"type": "deny", "reason": ""}),
             json!({"type": "deny", "message": "x".repeat(401)}),
         ] {

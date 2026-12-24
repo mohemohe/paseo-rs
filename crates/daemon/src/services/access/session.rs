@@ -10,13 +10,14 @@ use paseo_protocol::{
     AccessCredentialRevokeResponsePayload, AccessInvitationCreateResponsePayload,
     AccessInvitationListResponsePayload, AccessInvitationRevokeResponsePayload, AccessMode,
     AccessPolicySetRequest, AccessPolicySetResponsePayload, AccessSessionEvictRequest,
-    AccessSessionEvictResponsePayload, AccessStatusGetResponsePayload, OptionalNullable,
-    SessionInboundMessage as Request, SessionOutboundMessage as Response,
+    AccessSessionEvictResponsePayload, AccessSessionSetScopeResponsePayload,
+    AccessStatusGetResponsePayload, OptionalNullable, SessionInboundMessage as Request,
+    SessionOutboundMessage as Response,
 };
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use super::{Access, AccessError, Actor, Change, Device, OWNER, Result};
+use super::{Access, AccessError, Actor, Change, Device, OWNER, Result, scope};
 use crate::router::{SessionContext, inbound_message_type, inbound_request_id};
 use crate::services::DaemonServices;
 use crate::services::clients::Key;
@@ -242,6 +243,20 @@ async fn execute(
                 payload: Box::new(AccessSessionEvictResponsePayload {
                     request_id: request.request_id,
                     evicted,
+                }),
+            }
+        }
+        Request::AccessSessionSetScope(request) => {
+            let clients = &password.clients;
+            let owner = clients.session_account(&request.session_id);
+            access.authorize_evict(&actor, owner.as_deref())?;
+            let scope = request.scope.0.map(scope::normalize);
+            Response::AccessSessionSetScopeResponse {
+                payload: Box::new(AccessSessionSetScopeResponsePayload {
+                    request_id: request.request_id,
+                    updated: clients.set_scope(&request.session_id, &scope),
+                    session_id: request.session_id,
+                    scope: scope.into(),
                 }),
             }
         }

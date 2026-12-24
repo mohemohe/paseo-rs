@@ -1478,6 +1478,8 @@ pub enum SessionInboundMessage {
     AccessInvitationRevoke(Box<AccessInvitationRevokeRequest>),
     #[serde(rename = "access.session.evict.request")]
     AccessSessionEvict(Box<AccessSessionEvictRequest>),
+    #[serde(rename = "access.session.set_scope.request")]
+    AccessSessionSetScope(Box<AccessSessionSetScopeRequest>),
     #[serde(rename = "daemon.auth.password.set.request")]
     DaemonAuthPasswordSetRequest(Box<DaemonAuthPasswordSetRequest>),
     #[serde(rename = "subscription.release.request")]
@@ -2214,6 +2216,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "access.session.evict.response")]
     AccessSessionEvictResponse {
         payload: Box<AccessSessionEvictResponsePayload>,
+    },
+    #[serde(rename = "access.session.set_scope.response")]
+    AccessSessionSetScopeResponse {
+        payload: Box<AccessSessionSetScopeResponsePayload>,
     },
     #[serde(rename = "access.accounts.changed")]
     AccessAccountsChanged {
@@ -5582,6 +5588,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "access.invitation.list.request"
                         | "access.invitation.revoke.request"
                         | "access.session.evict.request"
+                        | "access.session.set_scope.request"
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
@@ -5864,6 +5871,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "access.invitation.list.response"
                     | "access.invitation.revoke.response"
                     | "access.session.evict.response"
+                    | "access.session.set_scope.response"
                     | "access.accounts.changed"
                     | "daemon.clients.changed"
                     | "subscription.release.response"
@@ -6402,6 +6410,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AccessInvitationList(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessInvitationRevoke(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessSessionEvict(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessSessionSetScope(payload) => Some(&payload.request_id),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),

@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use crate::services::DaemonServices;
-use crate::services::access::{Access, Principal, Requirement};
+use crate::services::access::{Access, Principal, Requirement, scope};
 use crate::services::agent::AgentRequest;
 use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
@@ -226,6 +226,8 @@ pub(crate) struct OutboundSender {
     // Host IDs are unique even when a legacy response ID is reused.
     owner: Option<(std::sync::Weak<SubscriptionRegistry>, String)>,
     hides_projectless: Arc<AtomicBool>,
+    /// What the session may hear about. Set once it is admitted.
+    scope: Arc<OnceLock<scope::Guard>>,
 }
 
 impl OutboundSender {
@@ -255,7 +257,14 @@ impl OutboundSender {
         self.send_text(text).await
     }
 
-    pub(crate) async fn send_text(&self, text: String) -> bool {
+    pub(crate) async fn send_text(&self, mut text: String) -> bool {
+        if let Some(guard) = self.scope.get().filter(|guard| guard.limits()) {
+            match guard.outbound(text).await {
+                Some(allowed) => text = allowed,
+                // The connection is fine. The client just does not hear about it.
+                None => return true,
+            }
+        }
         self.send_frame(OutboundFrame::Text(text), false).await
     }
 
@@ -433,6 +442,7 @@ pub(crate) fn outbound_channel(
             cancellation,
             owner: None,
             hides_projectless: Arc::default(),
+            scope: Arc::default(),
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         receiver,
@@ -469,6 +479,7 @@ pub(crate) fn outbound_connection_channel_with_physical_limit(
             cancellation,
             owner: None,
             hides_projectless: Arc::default(),
+            scope: Arc::default(),
             close_queued: Arc::new(AtomicBool::new(false)),
         },
         OutboundConnectionReceiver {
@@ -807,11 +818,24 @@ impl SessionContext {
                 .is_none_or(|limits| limits.borrow().allows(permission))
     }
 
-    /// Whether another connection of the session took permissions away since the hello.
-    pub(crate) fn lost_permissions(&self) -> bool {
+    /// Whether the session was allowed something else at the hello.
+    pub(crate) fn limits_changed(&self) -> bool {
         self.effective_permissions
             .get()
             .is_some_and(|permissions| !permissions.iter().all(|own| self.holds(own)))
+            || self.scope().is_some_and(scope::Guard::changed)
+    }
+
+    /// Holds the session to its scope from now on.
+    pub(crate) fn guard_scope(&self, services: &Arc<DaemonServices>) {
+        if let Some(limits) = self.session_limits() {
+            let guard = scope::Guard::new(services, limits.clone());
+            let _ = self.outbound.scope.set(guard);
+        }
+    }
+
+    pub(crate) fn scope(&self) -> Option<&scope::Guard> {
+        self.outbound.scope.get()
     }
 
     pub(crate) fn set_session_limits(&self, limits: watch::Receiver<Limits>) {
@@ -1611,6 +1635,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AccessInvitationList(_)
         | SessionInboundMessage::AccessInvitationRevoke(_)
         | SessionInboundMessage::AccessSessionEvict(_)
+        | SessionInboundMessage::AccessSessionSetScope(_)
         | SessionInboundMessage::DaemonClientsListRequest(_) => {
             InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
         }
@@ -2003,6 +2028,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::AccessInvitationList(_) => "access.invitation.list.request",
         SessionInboundMessage::AccessInvitationRevoke(_) => "access.invitation.revoke.request",
         SessionInboundMessage::AccessSessionEvict(_) => "access.session.evict.request",
+        SessionInboundMessage::AccessSessionSetScope(_) => "access.session.set_scope.request",
         SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
             "daemon.auth.password.set.request"
         }
@@ -2148,6 +2174,33 @@ async fn send_authorization_denied(
     .await;
 }
 
+/// Whether the message stays within the scope of the session.
+pub(crate) async fn check_scope(
+    ctx: &SessionContext,
+    message: &SessionInboundMessage,
+) -> Result<(), String> {
+    match ctx.scope().filter(|guard| guard.limits()) {
+        Some(guard) => guard.inbound(message).await,
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn send_scope_denied(
+    services: &DaemonServices,
+    ctx: &SessionContext,
+    message: &SessionInboundMessage,
+    reason: String,
+) {
+    let operation = inbound_message_type(message);
+    let requirement = Requirement::Scope.to_json();
+    services.plugin.denied(ctx, operation, requirement, &reason);
+    if let Some(request_id) = inbound_request_id(message).filter(|id| !id.is_empty()) {
+        let code = Some("access_denied".to_owned());
+        ctx.send_rpc_error(request_id, Some(operation.to_owned()), reason, code)
+            .await;
+    }
+}
+
 fn installation_result<T>(
     result: Result<Option<T>, String>,
 ) -> (RequiredNullable<T>, RequiredNullable<String>) {
@@ -2184,6 +2237,10 @@ pub(crate) async fn dispatch(
 ) {
     if !ctx.allows_inbound(&message) {
         send_authorization_denied(&services, &ctx, &message).await;
+        return;
+    }
+    if let Err(reason) = check_scope(&ctx, &message).await {
+        send_scope_denied(&services, &ctx, &message, reason).await;
         return;
     }
 
@@ -3586,8 +3643,12 @@ fn request_handler(
             .await;
         }
         SessionInboundMessage::DirectorySuggestions(request) => {
-            let payload =
+            let root = request.cwd.clone();
+            let mut payload =
                 crate::services::suggestions::handle(services.paseo_home.clone(), *request).await;
+            if let Some(guard) = ctx.scope().filter(|guard| guard.limits()) {
+                guard.suggestions(root, &mut payload).await;
+            }
             ctx.send_session(SessionOutboundMessage::DirectorySuggestionsResponse {
                 payload: Box::new(payload),
             })
@@ -3633,7 +3694,8 @@ fn request_handler(
         | SessionInboundMessage::AccessInvitationCreate(_)
         | SessionInboundMessage::AccessInvitationList(_)
         | SessionInboundMessage::AccessInvitationRevoke(_)
-        | SessionInboundMessage::AccessSessionEvict(_) => {
+        | SessionInboundMessage::AccessSessionEvict(_)
+        | SessionInboundMessage::AccessSessionSetScope(_) => {
             crate::services::access::session::handle(&ctx, &services, message).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {

@@ -346,6 +346,14 @@ impl WorkspaceService {
         }
     }
 
+    /// Every project and workspace, archived ones as well.
+    pub(crate) fn places(&self) -> std::io::Result<(Vec<ProjectRecord>, Vec<WorkspaceRecord>)> {
+        Ok((
+            self.inner.projects.list_all()?,
+            self.inner.workspaces.list_all()?,
+        ))
+    }
+
     pub(crate) fn update_publisher(&self) -> WorkspaceUpdatePublisher {
         WorkspaceUpdatePublisher {
             inner: Arc::clone(&self.inner),

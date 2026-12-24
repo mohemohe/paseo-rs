@@ -1,5 +1,5 @@
 //! Who may connect: accounts, their devices, invitations and the access policy.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 use crate::{DaemonPermission, EntityMetadata, OptionalNullable, RequiredNullable};
 
@@ -467,6 +467,59 @@ pub struct AccessSessionEvictRequest {
 pub struct AccessSessionEvictResponsePayload {
     pub request_id: String,
     pub evicted: u64,
+}
+
+fn nonempty_strings<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if values.iter().any(String::is_empty) {
+        return Err(D::Error::custom("expected non-empty strings"));
+    }
+    Ok(Some(values))
+}
+
+/// The part of a daemon a session reaches. A list that is missing does not limit it, an empty
+/// one matches nothing, and every list that is there must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionScope {
+    #[serde(
+        default,
+        deserialize_with = "nonempty_strings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "nonempty_strings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_ids: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "nonempty_strings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path_prefixes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessSessionSetScopeRequest {
+    pub request_id: String,
+    pub session_id: String,
+    /// Null lifts the limit.
+    pub scope: RequiredNullable<SessionScope>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessSessionSetScopeResponsePayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub updated: bool,
+    pub scope: RequiredNullable<SessionScope>,
 }
 
 /// The bytes a device signs to answer `hello.challenge`.

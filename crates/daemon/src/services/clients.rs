@@ -6,7 +6,7 @@ use paseo_protocol::{
     ClientHeartbeatPayload, ClientType, DaemonClientsChangedPayload, DaemonClientsListRequest,
     DaemonClientsListResponsePayload, DaemonPermission, DaemonSessionIpSource,
     DaemonSessionSummary, DaemonSessionTransport, HelloClientInfo, OptionalNullable,
-    RequiredNullable, SessionOutboundMessage,
+    RequiredNullable, SessionOutboundMessage, SessionScope,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -237,6 +237,23 @@ impl Registry {
             .iter()
             .find(|(_, session)| session.summary.session_id == session_id)
             .map(|(key, _)| key.account_id.clone())
+    }
+
+    /// Changes what a session and the ones opened through it reach. Returns whether there is one.
+    pub(super) fn set_scope(&self, session_id: &str, scope: &Option<SessionScope>) -> bool {
+        let sessions = self.sessions.lock().expect("client registry");
+        let mut updated = false;
+        for session in sessions.values().filter(|session| {
+            let summary = &session.summary;
+            summary.session_id == session_id
+                || summary.via_session_id.as_deref() == Some(session_id)
+        }) {
+            session
+                .limits
+                .send_modify(|limits| limits.scope.clone_from(scope));
+            updated = true;
+        }
+        updated
     }
 
     /// Forgets the sessions that match.

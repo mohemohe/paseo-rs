@@ -1792,6 +1792,8 @@ pub(crate) struct SessionAdmission {
     user_agent: Option<String>,
     parent: Option<(u64, AuthMethod, Principal)>,
     via_session_id: Option<String>,
+    /// The limits of the session it belongs to.
+    limits: Limits,
 }
 
 impl SessionAdmission {
@@ -1799,6 +1801,10 @@ impl SessionAdmission {
         Self {
             via_session_id: Some(ctx.hosts.session_id().to_owned()),
             parent: Some((ctx.connection_id(), ctx.auth_method(), ctx.principal())),
+            limits: ctx
+                .session_limits()
+                .map(|limits| limits.borrow().clone())
+                .unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -1881,16 +1887,16 @@ pub(crate) async fn run_session(
             _ = disconnect_watch.changed() => {
                 break;
             }
-            // Another connection of the session narrowed it.
+            // Another connection of the session narrowed it, or someone changed its scope.
             Ok(()) = async {
                 match &mut connection.limits {
                     Some(limits) => limits.changed().await,
                     None => std::future::pending().await,
                 }
             } => {
-                // Its subscriptions were opened with the old permissions. The client gets the
+                // Its subscriptions were opened with the old limits. The client gets the
                 // new ones when it reconnects.
-                if ctx.lost_permissions() {
+                if ctx.limits_changed() {
                     send_close(&outbound, WS_CLOSE_SERVER_SHUTDOWN, "Session permissions changed")
                         .await;
                     break;
@@ -2452,7 +2458,7 @@ async fn receive_hello(
     let Admission {
         permissions: negotiated_permissions,
         limits,
-    } = admission;
+    } = admission.resume(std::mem::take(&mut connection.admission.limits));
     let mut info = server_info.clone();
     if method != AuthMethod::Plugin {
         info.source_id = Some(principal.account_id.clone());
@@ -2512,6 +2518,7 @@ async fn receive_hello(
     };
     connection.client = Some(attachment);
     connection.limits = ctx.session_limits().cloned();
+    ctx.guard_scope(services);
     ctx.set_effective_permissions(negotiated_permissions);
     services.plugin.admitted(ctx, was_resumed);
     // Queue server_info before a concurrent observer can send this
@@ -2687,6 +2694,10 @@ async fn handle_text_message(
             if let SessionInboundMessage::FileUpload(request) = &message
                 && ctx.allows_inbound(&message)
             {
+                if let Err(reason) = crate::router::check_scope(ctx, &message).await {
+                    crate::router::send_scope_denied(services, ctx, &message, reason).await;
+                    return true;
+                }
                 connection.uploads.begin(request).await;
                 return true;
             }
