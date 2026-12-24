@@ -1558,6 +1558,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                     "settings-devices-invite" | "settings-devices-invite-link" => {
                         "settings-devices"
                     }
+                    "settings-mcp-server" | "settings-mcp-server-connect" => "settings-mcp-server",
                     "settings-agent-profiles" => "settings-agent-profiles",
                     "settings-remote-daemon" => "settings-daemon",
                     "settings-remote-projects" => "settings-projects",
@@ -1572,6 +1573,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "mcp-server-approval" {
+            assert!(rt.find("mcp-approval-approve").is_some());
+            continue;
+        }
         if name == "plugin-greeting-screen" {
             assert!(rt.find("plugin-screen").is_some());
             assert!(rt.find("workspace-tabs").is_none());
