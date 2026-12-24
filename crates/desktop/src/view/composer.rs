@@ -2473,6 +2473,8 @@ mod tests {
                 plugin_id: "tracker".into(),
                 error: None,
                 last_shutdown_cleanup_invoked: false,
+                timeline_transformers: Vec::new(),
+                timeline_renderers: Vec::new(),
                 timeline: Default::default(),
                 panels: vec![],
                 diagnostics: vec![],

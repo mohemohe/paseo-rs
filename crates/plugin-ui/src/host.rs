@@ -106,6 +106,7 @@ enum ZodSchemaKind {
 #[boa_gc(empty_trace)]
 pub(crate) enum RegistrationKind {
     TimelineRenderer,
+    TimelineTransformer,
     WorkspacePanel,
     Screen,
     SidebarHeaderItem,
@@ -133,6 +134,7 @@ impl RegistrationKind {
     fn name(self) -> &'static str {
         match self {
             Self::TimelineRenderer => "timeline renderer",
+            Self::TimelineTransformer => "timeline transformer",
             Self::WorkspacePanel => "workspace panel",
             Self::Screen => "screen",
             Self::SidebarHeaderItem | Self::LegacySidebarItem => "sidebar header item",
@@ -155,7 +157,7 @@ impl RegistrationKind {
     }
 
     /// `name` as upstream starts the other errors with it.
-    fn subject(self, id: &str) -> String {
+    pub(crate) fn subject(self, id: &str) -> String {
         let name = match self {
             Self::SidebarHeaderItem
             | Self::LegacySidebarItem
@@ -449,6 +451,8 @@ pub(crate) struct PluginClientHostState {
     pub skipped_actions: BTreeMap<u64, String>,
     pub keybindings: BTreeMap<u64, crate::KeybindingContribution>,
     pub slash_commands: BTreeMap<u64, SlashCommandRegistration>,
+    pub timeline_transformers: BTreeMap<u64, crate::timeline_transform::TimelineTransformer>,
+    pub timeline_projector: Option<JsObject>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
@@ -535,6 +539,8 @@ impl PluginClientHostState {
             skipped_actions: BTreeMap::new(),
             keybindings: BTreeMap::new(),
             slash_commands: BTreeMap::new(),
+            timeline_transformers: BTreeMap::new(),
+            timeline_projector: None,
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
@@ -622,6 +628,11 @@ impl PluginClientHostState {
                 .timeline_renderers
                 .values()
                 .map(|renderer| renderer.metadata.clone())
+                .collect(),
+            timeline_transformers: self
+                .timeline_transformers
+                .values()
+                .map(|transformer| transformer.metadata.clone())
                 .collect(),
             workspace_panels: self
                 .workspace_panels
@@ -793,6 +804,7 @@ impl PluginClientHostState {
         self.skipped_actions.clear();
         self.keybindings.clear();
         self.slash_commands.clear();
+        self.timeline_transformers.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
@@ -5723,7 +5735,10 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addHeaderButton", add_header_button),
         ("addTheme", add_theme),
         ("addKeybinding", crate::shortcuts::add_keybinding),
-        ("addTimelineTransformer", register_generic_contribution),
+        (
+            "addTimelineTransformer",
+            crate::timeline_transform::add_timeline_transformer,
+        ),
         ("onNotificationOpen", register_generic_contribution),
         ("openPanel", client_open_panel),
         ("openScreen", client_open_screen),
@@ -6038,6 +6053,7 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             | RegistrationKind::ChatFooterItem
             | RegistrationKind::Keybinding
             | RegistrationKind::SlashCommand
+            | RegistrationKind::TimelineTransformer
             | RegistrationKind::Generic => None,
         };
         if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
@@ -6931,6 +6947,10 @@ pub(crate) fn ensure_unique_contribution(
             state.attachment_sources.values().any(|item| item.id == id)
         }
         RegistrationKind::TimelineRenderer => state.timeline_renderers.contains_key(id),
+        RegistrationKind::TimelineTransformer => {
+            let mut transformers = state.timeline_transformers.values();
+            transformers.any(|transformer| transformer.id == id)
+        }
         RegistrationKind::ComposerPill
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
@@ -7312,6 +7332,9 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         RegistrationKind::SlashCommand => {
             state.slash_commands.remove(&id);
         }
+        RegistrationKind::TimelineTransformer => {
+            state.timeline_transformers.remove(&id);
+        }
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.remove(&id);
         }
@@ -7466,6 +7489,7 @@ fn registration_update(
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
         | RegistrationKind::SlashCommand
+        | RegistrationKind::TimelineTransformer
         | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }

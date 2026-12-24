@@ -5554,8 +5554,7 @@ fn is_recorded(state: &State, agent_id: &str, message_id: &str) -> bool {
         .find(|agent| agent.id == agent_id)
         .is_some_and(|agent| {
             agent.timeline.iter().any(|entry| {
-                entry.kind == TimelineKind::User
-                    && entry.client_message_id.as_deref() == Some(message_id)
+                entry.kind == TimelineKind::User && entry.sent_id() == Some(message_id)
             })
         })
 }

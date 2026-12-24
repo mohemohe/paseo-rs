@@ -39,6 +39,7 @@ mod shortcuts;
 mod shortcuts_tests;
 #[cfg(test)]
 mod tests;
+mod timeline_transform;
 mod timers;
 mod translations;
 mod types;
@@ -46,6 +47,9 @@ mod types;
 pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
+pub use timeline_transform::{
+    TimelineTransformInput, TimelineTransformerContribution, TransformedTimelineItem,
+};
 pub use types::{
     ActionContribution, AttachmentSourceContribution, CommandCenterItemContribution, CommandTarget,
     ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,

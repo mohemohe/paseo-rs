@@ -4244,6 +4244,7 @@ fn timeline_plugin_rows_request_only_visible_items_and_mount_the_cached_tree() {
     let mut tree = scenes::live_counter_tree(7, 0, 42);
     tree.panel_id = format!("timeline:build/1:{}", key.item);
     let expected = tree.panel_id.clone();
+    let changed = key.item.clone();
     let paseo_plugin_ui::NeutralNode::Element { mut children, .. } = tree.root else {
         panic!("expected panel children");
     };
@@ -4257,6 +4258,17 @@ fn timeline_plugin_rows_request_only_visible_items_and_mount_the_cached_tree() {
     );
     rt.invalidate();
     rt.frame(0.2);
+    assert!(rt.find(&path).is_some());
+    // The tree stays while the plugin draws the changed data.
+    let entries = &mut rt.state.agent_by_id_mut("agent-claude").unwrap().timeline;
+    let entry = entries.iter_mut().find(|entry| {
+        let item = entry.plugin.as_ref().unwrap();
+        item.id == changed
+    });
+    let item = entry.unwrap().plugin.as_mut().unwrap();
+    std::sync::Arc::make_mut(item).data = "changed".into();
+    rt.invalidate();
+    rt.frame(0.25);
     assert!(rt.find(&path).is_some());
     rt.click(&path);
     assert!(received.try_iter().any(|command| matches!(command,
@@ -6723,6 +6735,8 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         plugin_id: "local-example".into(),
         error: None,
         last_shutdown_cleanup_invoked: false,
+        timeline_transformers: Vec::new(),
+        timeline_renderers: Vec::new(),
         timeline: Default::default(),
         panels: vec![PluginWorkspacePanelSnapshot {
             modified: false,

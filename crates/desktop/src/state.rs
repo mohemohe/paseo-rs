@@ -1719,6 +1719,8 @@ pub struct PluginRuntimeSnapshot {
     pub plugin_id: String,
     pub error: Option<String>,
     pub last_shutdown_cleanup_invoked: bool,
+    pub timeline_transformers: Vec<paseo_plugin_ui::TimelineTransformerContribution>,
+    pub timeline_renderers: Vec<paseo_plugin_ui::TimelineRendererRegistration>,
     pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
     /// The pre-0.11 `addSidebarItem` rows, which the sidebar draws itself.
@@ -2441,6 +2443,8 @@ pub struct State {
     pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
+    pub(crate) timeline_transforms:
+        std::cell::RefCell<crate::timeline_transform::TimelineTransforms>,
     /// What the bridge last heard: the sidebar's visibility, the open screen and the hidden items.
     pub(crate) plugin_navigation: std::cell::RefCell<(
         bool,
@@ -2982,6 +2986,7 @@ impl Default for State {
             explorer_agent_tabs: BTreeMap::new(),
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
+            timeline_transforms: Default::default(),
             plugin_navigation: std::cell::RefCell::new((true, None, BTreeSet::new())),
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
@@ -5790,6 +5795,7 @@ impl State {
         let at = agent.timeline.iter().position(|entry| entry.id == row)?;
         timeline::present_slots(
             &agent.timeline,
+            &self.timeline_transforms.borrow().shown(agent_id),
             self.prompt_index(agent_id),
             agent.turn_running(),
             self.settings.auto_expand_reasoning,

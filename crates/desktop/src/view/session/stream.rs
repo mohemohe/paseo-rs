@@ -189,12 +189,7 @@ impl Source {
         slots: &[Slot],
         rows: &[TimelineEntry],
     ) {
-        for entry in slots
-            .iter()
-            .filter_map(Slot::first_row)
-            .filter_map(|index| rows.get(index))
-            .filter(|row| row.kind == TimelineKind::Plugin)
-        {
+        for entry in slots.iter().filter_map(|slot| slot.plugin_row(rows)) {
             let Some((_, key, input)) = plugin_row_input(state, session, entry) else {
                 continue;
             };

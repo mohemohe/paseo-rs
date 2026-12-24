@@ -1499,6 +1499,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::PluginActionDeclined(run_id) => {
                 crate::shortcuts::declined(state, run_id, tx)
             }
+            BridgeEvent::TimelineTransformed(rows) => {
+                state.timeline_transforms.get_mut().apply(*rows)
+            }
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
             BridgeEvent::PluginComposerCall(call) => {
                 if state.plugin_allowed(&call.plugin_id) {

@@ -897,6 +897,8 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         plugin_id: "p".into(),
         error: None,
         last_shutdown_cleanup_invoked: false,
+        timeline_transformers: Vec::new(),
+        timeline_renderers: Vec::new(),
         panels: vec![crate::state::PluginWorkspacePanelSnapshot {
             modified: false,
             min_width: None,

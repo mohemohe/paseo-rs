@@ -1073,6 +1073,8 @@ pub enum BridgeCommand {
         proposals: Vec<serde_json::Value>,
     },
     PluginTimelineRows(crate::state::PluginRows),
+    /// Asks the plugins what they draw in place of these rows.
+    TransformTimeline(Box<crate::timeline_transform::TransformRequest>),
     PluginCompact(bool),
     PluginNavigation {
         sidebar_visible: bool,
@@ -1464,6 +1466,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("PluginTimelineRows")
                 .field(&rows.len())
                 .finish(),
+            Self::TransformTimeline(_) => formatter.write_str("TransformTimeline"),
             Self::PluginWorkspaceInput { workspace_id, .. } => formatter
                 .debug_struct("PluginWorkspaceInput")
                 .field("workspace_id", workspace_id)
@@ -3378,6 +3381,8 @@ pub enum BridgeEvent {
     },
     /// Every handler of the action the user asked for passed it on, and it has no `run`.
     PluginActionDeclined(u64),
+    /// What plugins draw in place of the rows of a [`BridgeCommand::TransformTimeline`].
+    TimelineTransformed(Box<crate::timeline_transform::TransformedRows>),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
     /// A plugin changes a composer or the New workspace screen.
     PluginComposerCall(Box<crate::plugin_composers::PluginComposerCall>),
@@ -6980,6 +6985,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginCompact(_))
             | Ok(BridgeCommand::PluginNavigation { .. })
             | Ok(BridgeCommand::PluginTimelineRows(_))
+            | Ok(BridgeCommand::TransformTimeline(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
@@ -9860,6 +9866,11 @@ async fn run_connected(
                                 Ok(BridgeCommand::PluginTimelineRows(rows)) => {
                                     if let Some(supervisor) = &plugin_panels {
                                         supervisor.send(PluginPanelCommand::TimelineRows(rows));
+                                    }
+                                }
+                                Ok(BridgeCommand::TransformTimeline(request)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::TransformTimeline(request));
                                     }
                                 }
                                 Ok(BridgeCommand::PluginWorkspaceInput {
@@ -15573,6 +15584,7 @@ fn permission_preview(
                 json_previews: [None, None],
                 cwd: None,
                 metadata: Default::default(),
+                mcp: None,
             },
             ToolStatus::Running,
             None,
@@ -16411,7 +16423,7 @@ fn timeline_entry(
         } => {
             entry.author = author.clone();
             entry.message_id = message_id.clone();
-            entry.client_message_id = client_message_id.clone().or_else(|| message_id.clone());
+            entry.client_message_id = client_message_id.clone();
             entry.images = images
                 .iter()
                 .flatten()
@@ -16450,6 +16462,7 @@ fn timeline_entry(
         AgentTimelineItem::ToolCall {
             call_id,
             name,
+            mcp,
             detail,
             metadata,
             status,
@@ -16462,6 +16475,7 @@ fn timeline_entry(
                     name,
                     detail,
                     metadata: metadata.as_ref(),
+                    mcp: mcp.as_deref(),
                     cwd: cwd.as_deref(),
                 },
                 *status,
@@ -16578,6 +16592,7 @@ struct ToolCallInput<'a> {
     name: &'a str,
     detail: &'a ToolCallDetail,
     metadata: Option<&'a BTreeMap<String, Value>>,
+    mcp: Option<&'a paseo_protocol::McpToolIdentity>,
     /// The agent's directory, which shown paths are relative to.
     cwd: Option<&'a str>,
 }
@@ -16611,12 +16626,15 @@ fn tool_call_view(
         json_previews: [None, None],
         detail: input.detail.clone(),
         cwd: input.cwd.map(str::to_owned),
+        // Plugins read all of it; a value too long to keep is left out whole.
         metadata: input
             .metadata
-            .and_then(|metadata| metadata.get_key_value("subAgentActivity"))
-            .map(|(key, value)| (key.clone(), value.clone()))
             .into_iter()
+            .flatten()
+            .filter(|(_, value)| value.to_string().len() <= timeline::TOOL_FIELD_BYTES)
+            .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        mcp: input.mcp.cloned(),
     };
     source.bound_detail();
     let status = match status {
@@ -17007,6 +17025,7 @@ mod tool_display_tests {
                 name,
                 detail: &detail,
                 metadata: metadata.as_ref(),
+                mcp: None,
                 cwd,
             },
             ToolCallStatus::Completed,
@@ -17016,7 +17035,7 @@ mod tool_display_tests {
     }
 
     #[test]
-    fn tool_metadata_keeps_only_present_activity_including_null() {
+    fn tool_metadata_is_kept_including_null_unless_a_value_is_too_long() {
         let detail = ToolCallDetail::Unknown {
             input: Value::Null,
             output: Value::Null,
@@ -17028,6 +17047,7 @@ mod tool_display_tests {
                     name: "Task",
                     detail: &detail,
                     metadata: Some(&metadata),
+                    mcp: None,
                     cwd: None,
                 },
                 ToolCallStatus::Running,
@@ -17036,14 +17056,13 @@ mod tool_display_tests {
             .1
             .metadata
         };
-        let mut metadata =
-            BTreeMap::from([("paseoStructuredOutput".into(), serde_json::json!({}))]);
-        assert!(retained(metadata.clone()).is_empty());
-        metadata.insert("subAgentActivity".into(), Value::Null);
-        assert_eq!(
-            retained(metadata),
-            BTreeMap::from([("subAgentActivity".into(), Value::Null)])
-        );
+        let mut metadata = BTreeMap::from([
+            ("intent".into(), "Look around".into()),
+            ("subAgentActivity".into(), Value::Null),
+        ]);
+        let expected = metadata.clone();
+        metadata.insert("raw".into(), "a".repeat(timeline::TOOL_FIELD_BYTES).into());
+        assert_eq!(retained(metadata), expected);
     }
 
     #[test]
@@ -17060,6 +17079,7 @@ mod tool_display_tests {
                 name: "Shell",
                 detail: &detail,
                 metadata: None,
+                mcp: None,
                 cwd: None,
             },
             ToolCallStatus::Completed,

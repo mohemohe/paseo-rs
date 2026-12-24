@@ -148,6 +148,7 @@ const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(900);
 
 pub(crate) enum PluginPanelCommand {
     TimelineRows(PluginRows),
+    TransformTimeline(Box<crate::timeline_transform::TransformRequest>),
     PluginsReplaced(Vec<PluginInstallation>),
     SetPluginApprovals {
         allowed: BTreeSet<String>,
@@ -744,6 +745,7 @@ impl SupervisorState {
                 }
                 self.emit_snapshot();
             }
+            PluginPanelCommand::TransformTimeline(request) => self.transform_timeline(*request),
             PluginPanelCommand::PluginsReplaced(plugins) => self.replace_plugins(plugins),
             PluginPanelCommand::SetPluginApprovals { allowed, bypass } => {
                 if self.approved_plugins != allowed || self.bypass_approvals != bypass {
@@ -1335,6 +1337,23 @@ impl SupervisorState {
         self.render_row_badges(plugin_id, true);
         self.render_composer(plugin_id, true);
         self.render_file_panels(plugin_id, true);
+    }
+
+    fn transform_timeline(&mut self, request: crate::timeline_transform::TransformRequest) {
+        // The view asks again as soon as the language changes.
+        self.follow_language();
+        let plugins = self.entries.iter().filter_map(|(id, entry)| {
+            let contributions = entry.runtime.as_ref()?.contributions();
+            Some((id.as_str(), contributions.timeline_transformers))
+        });
+        let ask = |id: &str, items| {
+            let runtime = self.entries[id].runtime.as_ref();
+            let answers = runtime.and_then(|runtime| runtime.transform_timeline(items).ok());
+            answers.unwrap_or_default()
+        };
+        let rows = crate::timeline_transform::TransformedRows::new(request, plugins, ask);
+        let event = BridgeEvent::TimelineTransformed(Box::new(rows));
+        let _ = emit(&self.events, &self.waker, event);
     }
 
     /// Rows whose input did not change are drawn again only with `refresh`.
@@ -2419,6 +2438,8 @@ impl SupervisorState {
                         })
                     }),
                     last_shutdown_cleanup_invoked: entry.last_shutdown_cleanup_invoked,
+                    timeline_transformers: contributions.timeline_transformers,
+                    timeline_renderers: contributions.timeline_renderers,
                     timeline: entry.timeline.clone(),
                     // Keep settings tabs and sidebar items in registration order.
                     panels: entry
@@ -4262,6 +4283,89 @@ mod tests {
             serde_json::to_string(&tree(&state, "b").root)
                 .unwrap()
                 .contains("b:1")
+        );
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn timeline_transformers_reach_the_view_through_the_plugins() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("transform");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"export default function contribute(client) {
+                return client.addTimelineTransformer({id: "calls", query: {itemType: "tool_call"},
+                    transform({item, phase}) {
+                        const {callId, name, mcp, detail, metadata, status, error} = item;
+                        return {items: [{type: "plugin", kind: "call", version: 1,
+                            data: {callId, name, mcp, detail, status, error, phase}}]};
+                    }});
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        state.catalog_loaded(vec![catalog]);
+        let snapshots = updates.try_iter().filter_map(|event| match event {
+            BridgeEvent::PluginPanelsUpdated { plugins } => Some(plugins),
+            _ => None,
+        });
+        let mut view = crate::state::State::default();
+        view.plugin_runtime_snapshots = snapshots.last().unwrap();
+        let (commands, sent) = channel();
+        view.bridge_commands = Some(commands);
+
+        let detail = paseo_protocol::ToolCallDetail::Unknown {
+            input: serde_json::json!({"query": "rust"}),
+            output: Value::Null,
+        };
+        let source = crate::timeline::ToolSource {
+            detail,
+            json_previews: [None, None],
+            cwd: None,
+            metadata: Default::default(),
+            mcp: Some(paseo_protocol::McpToolIdentity {
+                server: "docs".into(),
+                tool: "search".into(),
+            }),
+        };
+        let status = crate::timeline::ToolStatus::Running;
+        let tool = crate::bridge::tool_display("c", "mcp__docs__search", &source, status, None);
+        let row = crate::timeline::TimelineEntry {
+            id: "row".into(),
+            kind: crate::timeline::TimelineKind::Tool,
+            tool: Some(Box::new(tool)),
+            tool_source: Some(source.into()),
+            turn_id: Some("turn".into()),
+            ..Default::default()
+        };
+        crate::timeline_transform::sync(&view, "agent", std::slice::from_ref(&row), true);
+        let Ok(crate::bridge::BridgeCommand::TransformTimeline(request)) = sent.try_recv() else {
+            panic!("nothing was sent")
+        };
+        state.process_command(PluginPanelCommand::TransformTimeline(request));
+        let Some(BridgeEvent::TimelineTransformed(rows)) = updates.try_iter().last() else {
+            panic!("no answer")
+        };
+        view.timeline_transforms.get_mut().apply(*rows);
+        let shown = crate::timeline_transform::sync(&view, "agent", &[row], true);
+        let entry = &shown["row"][0];
+        assert_eq!(entry.turn_id.as_deref(), Some("turn"));
+        assert_eq!(
+            entry.plugin.as_ref().unwrap().data,
+            serde_json::json!({
+                "callId": "c",
+                "name": "mcp__docs__search",
+                "mcp": {"server": "docs", "tool": "search"},
+                "detail": {"type": "unknown", "input": {"query": "rust"}, "output": null},
+                "status": "running",
+                "error": null,
+                "phase": "streaming",
+            })
         );
         state.shutdown_all_runtimes();
     }

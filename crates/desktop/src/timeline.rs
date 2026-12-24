@@ -30,6 +30,7 @@ use serde_json::Value;
 use crate::i18n::{Lang, tr, trf};
 use crate::preferences::TurnDisplayMode;
 use crate::sidebar_model::iso_millis;
+use crate::timeline_transform::Replacements;
 
 /// The live row budget per agent, in addition to any explicitly loaded history window.
 pub(crate) const MAX_LIVE_TIMELINE_ENTRIES: usize = 1_000;
@@ -248,6 +249,9 @@ pub struct ToolSource {
     pub(crate) json_previews: [Option<String>; 2],
     pub(crate) cwd: Option<String>,
     pub(crate) metadata: BTreeMap<String, Value>,
+    /// The configured server and tool behind an MCP call.
+    #[serde(default)]
+    pub(crate) mcp: Option<paseo_protocol::McpToolIdentity>,
 }
 
 // Protocol details here come from JSON, whose numbers exclude NaN.
@@ -341,6 +345,17 @@ fn cap_array<T>(values: &mut Vec<T>, bytes: impl Fn(&T) -> usize) {
 }
 
 impl ToolSource {
+    /// The source with the long labels that only `view` keeps whole.
+    pub(crate) fn restored(self: &Arc<Self>, view: &ToolCallView) -> Self {
+        let mut source = Self::clone(self);
+        source.visit_labels(view, |value, shown| {
+            if shown.len() > TOOL_FIELD_BYTES {
+                *value = shown.to_owned();
+            }
+        });
+        source
+    }
+
     // Labels and paths are displayed in full. Keep only a prefix in the typed
     // copy and recover oversized labels from the view while folding updates.
     fn visit_labels(&mut self, view: &ToolCallView, mut visit: impl FnMut(&mut String, &str)) {
@@ -512,6 +527,7 @@ impl ToolSource {
         self.detail = merge_detail(self.detail, incoming.detail);
         self.bound_detail();
         self.cwd = incoming.cwd.or(self.cwd);
+        self.mcp = incoming.mcp.or(self.mcp);
         self.metadata.extend(incoming.metadata);
         self
     }
@@ -549,14 +565,7 @@ fn merge_tool_views(
     newer: (ToolCallView, Option<Arc<ToolSource>>),
 ) -> (ToolCallView, Option<Arc<ToolSource>>) {
     let restore = |view: &ToolCallView, source: Option<Arc<ToolSource>>| {
-        source.map(Arc::unwrap_or_clone).map(|mut source| {
-            source.visit_labels(view, |value, shown| {
-                if shown.len() > TOOL_FIELD_BYTES {
-                    *value = shown.to_owned();
-                }
-            });
-            source
-        })
+        source.map(|source| source.restored(view))
     };
     let mut source = match (restore(&older.0, older.1), restore(&newer.0, newer.1)) {
         (Some(old), Some(new)) => Some(old.merged(new)),
@@ -835,8 +844,8 @@ pub struct TimelineEntry {
     pub marker: Option<TimelineMarker>,
     /// The chunks folded into `body`, oldest first; empty while the row stands for one chunk.
     pub parts: Vec<TextPart>,
-    /// The client message id a prompt row was sent under (`clientMessageId`, else
-    /// `messageId`): the composer's pending row for that send goes once this row is here.
+    /// The client message id a prompt row was sent under (`clientMessageId`); see
+    /// [`Self::sent_id`].
     pub client_message_id: Option<String>,
     /// A peer prompt keeps its wire identity so a later agent rename updates its label.
     pub sender: Option<paseo_protocol::AgentMessageSender>,
@@ -856,6 +865,13 @@ pub struct MessageImage {
 }
 
 impl TimelineEntry {
+    /// The id a prompt row was sent under (`clientMessageId`, else `messageId`): the composer's
+    /// pending row for that send goes once this row is here.
+    pub(crate) fn sent_id(&self) -> Option<&str> {
+        let id = self.client_message_id.as_deref();
+        id.or(self.message_id.as_deref())
+    }
+
     /// A projected envelope can contain another row's sequence between its source ranges.
     pub(crate) fn contains_seq(&self, epoch: &str, seq: u64) -> bool {
         self.position.as_ref().is_some_and(|at| {
@@ -1987,6 +2003,17 @@ fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
     }
 }
 
+/// The row that an open turn still writes: the last one, or the one above the prompts that
+/// steered the turn, which a reply continues past.
+pub(crate) fn written_row(rows: &[TimelineEntry]) -> Option<usize> {
+    let mut at = rows.len().checked_sub(1)?;
+    while at > 0 && rows[at].kind == TimelineKind::User && continues_turn(&rows[at - 1], &rows[at])
+    {
+        at -= 1;
+    }
+    Some(at)
+}
+
 /// Upstream `findTurnFooterSource`: the last assistant reply, or a trailing tool call.
 fn footer_anchor(turn: &[TimelineEntry]) -> Option<usize> {
     turn.iter()
@@ -2122,12 +2149,26 @@ pub(crate) enum Slot {
         key: String,
         started_ms: Option<i64>,
     },
+    /// A row that a plugin draws in place of the one at `index`.
+    Replaced {
+        index: usize,
+        entry: Arc<TimelineEntry>,
+    },
 }
 
 impl Slot {
     /// What to draw; `None` once `rows` no longer has it.
-    pub(crate) fn item<'a>(&self, rows: &'a [TimelineEntry]) -> Option<StreamItem<'a>> {
+    pub(crate) fn item<'a>(&'a self, rows: &'a [TimelineEntry]) -> Option<StreamItem<'a>> {
+        match self {
+            Self::Replaced { entry, .. } => Some(StreamItem::Plugin(entry)),
+            _ => self.own_item(rows),
+        }
+    }
+
+    /// [`Self::item`] for what `rows` holds itself.
+    fn own_item<'a>(&self, rows: &'a [TimelineEntry]) -> Option<StreamItem<'a>> {
         Some(match self {
+            Self::Replaced { .. } => return None,
             Self::Row {
                 index,
                 streaming,
@@ -2188,6 +2229,7 @@ impl Slot {
             Self::Work { run, .. } => format!("work-{}", id(run.start)),
             Self::Footer { turn, .. } => format!("turn-footer-{}", id(turn.end.saturating_sub(1))),
             Self::Summary { key, .. } | Self::Running { key, .. } => key.clone(),
+            Self::Replaced { entry, .. } => entry.id.clone(),
         }
     }
 
@@ -2200,15 +2242,26 @@ impl Slot {
                 _ => Shape::Other,
             },
             Self::Work { .. } | Self::Summary { .. } => Shape::Work,
-            Self::Footer { .. } | Self::Running { .. } => Shape::Other,
+            Self::Footer { .. } | Self::Running { .. } | Self::Replaced { .. } => Shape::Other,
         }
     }
 
     /// The first of the rows it draws; `None` for a turn's footer, summary and indicator.
     pub(crate) fn first_row(&self) -> Option<usize> {
         match self {
-            Self::Row { index, .. } => Some(*index),
+            Self::Row { index, .. } | Self::Replaced { index, .. } => Some(*index),
             Self::Work { run, .. } => Some(run.start),
+            _ => None,
+        }
+    }
+
+    /// The row that a plugin draws.
+    pub(crate) fn plugin_row<'a>(&'a self, rows: &'a [TimelineEntry]) -> Option<&'a TimelineEntry> {
+        match self {
+            Self::Replaced { entry, .. } => Some(entry),
+            Self::Row { index, .. } => rows
+                .get(*index)
+                .filter(|row| row.kind == TimelineKind::Plugin),
             _ => None,
         }
     }
@@ -2216,7 +2269,7 @@ impl Slot {
     /// Whether it draws, or folds away, the row at `index`.
     pub(crate) fn holds(&self, index: usize) -> bool {
         match self {
-            Self::Row { index: row, .. } => *row == index,
+            Self::Row { index: row, .. } | Self::Replaced { index: row, .. } => *row == index,
             Self::Work { run: rows, .. } | Self::Summary { folded: rows, .. } => {
                 rows.contains(&index)
             }
@@ -2315,6 +2368,7 @@ pub(crate) fn present_with_reasoning<'a>(
 ) -> Vec<StreamItem<'a>> {
     present_slots(
         rows,
+        &Replacements::new(),
         &[],
         turn_open,
         auto_expand_reasoning,
@@ -2322,14 +2376,16 @@ pub(crate) fn present_with_reasoning<'a>(
         expanded_rows,
     )
     .iter()
-    .filter_map(|slot| slot.item(rows))
+    .filter_map(|slot| slot.own_item(rows))
     .collect()
 }
 
 /// Where each thing the timeline draws sits in `rows` (see [`present`]). `prompts` is the host's
-/// index of them, for turns whose prompt is not among the loaded rows.
+/// index of them, for turns whose prompt is not among the loaded rows, and `replaced` what plugins
+/// draw in place of some of the rows.
 pub(crate) fn present_slots(
     rows: &[TimelineEntry],
+    replaced: &Replacements,
     prompts: &[AgentTimelinePrompt],
     turn_open: bool,
     auto_expand_reasoning: bool,
@@ -2361,9 +2417,11 @@ pub(crate) fn present_slots(
         let turn = &rows[range.clone()];
         let open = running && turn_index + 1 == turn_count;
         let footer = !open && has_footer(turn);
-        let last_assistant = turn
-            .iter()
-            .rposition(|row| row.kind == TimelineKind::Assistant && row.tool.is_none());
+        let last_assistant = turn.iter().rposition(|row| {
+            row.kind == TimelineKind::Assistant
+                && row.tool.is_none()
+                && replaced.get(&row.id).is_none_or(|rows| !rows.is_empty())
+        });
         let indexed = indexed_start_ms(turn, start.checked_sub(1).map(|at| &rows[at]), prompts);
         let details = if !open && mode == TurnDisplayMode::CollapseTurns {
             turn_details(turn, last_assistant, indexed.is_some())
@@ -2388,6 +2446,18 @@ pub(crate) fn present_slots(
             }
             let nested = details.as_ref().is_some_and(|rows| rows.contains(&index));
             if nested && !expanded && foldable(row) {
+                continue;
+            }
+            if let Some(entries) = replaced.get(&row.id) {
+                slots.extend(work.take().map(|run| Slot::Work {
+                    run,
+                    thinking: false,
+                }));
+                let index = start + index;
+                slots.extend(entries.iter().map(|entry| Slot::Replaced {
+                    index,
+                    entry: entry.clone(),
+                }));
                 continue;
             }
             if mode != TurnDisplayMode::All
@@ -2820,6 +2890,7 @@ mod tests {
             json_previews: [None, None],
             cwd: None,
             metadata: BTreeMap::new(),
+            mcp: None,
         };
         source.bound_detail();
         TimelineEntry {
@@ -3142,6 +3213,7 @@ mod tests {
         let shown = |prompts: &[AgentTimelinePrompt]| {
             let slots = present_slots(
                 &rows,
+                &Replacements::new(),
                 prompts,
                 false,
                 false,

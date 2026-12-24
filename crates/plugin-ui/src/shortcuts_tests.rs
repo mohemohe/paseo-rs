@@ -314,3 +314,86 @@ fn slash_commands_run_where_they_belong_and_report_their_failures() {
     assert_eq!(failures, ["a: why"]);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn timeline_transformers_replace_items_and_skip_what_fails() {
+    let runtime = start_synthetic(
+        r#"function throws(add, text) {
+            try { add(); } catch (error) {
+                if (error.message === text) return;
+                throw error;
+            }
+            throw new Error("accepted: " + text);
+        }
+        export default function contribute(client) {
+            const answer = {id: "answer", query: {itemType: "assistant_message"},
+                transform({item, phase}) {
+                    if (item.text === "keep") return undefined;
+                    if (item.text === "hide") return {items: []};
+                    if (item.text === "bad") return {items: [{type: "plugin", kind: "card", version: 1, data: () => {}}]};
+                    if (item.text === "loop") while (true) {}
+                    try { item.text = "changed"; } catch {}
+                    return {items: [
+                        {type: "plugin", id: "a", kind: "card", version: 1, data: {text: item.text, phase, frozen: Object.isFrozen(item.nested)}},
+                        {type: "plugin", kind: "card", version: 2, data: [1]},
+                    ]};
+                }};
+            client.addTimelineTransformer(answer);
+            client.addTimelineTransformer({...answer, id: "second", transform: ({item}) => item.text === "bad"
+                ? {items: [{type: "plugin", kind: "second", version: 1, data: null}]} : undefined});
+            client.addTimelineTransformer({...answer, id: "gone"})();
+            client.addTimelineTransformer({...answer, id: "later", query: {itemType: "picture"}})();
+            const bad = (change, text) => throws(() => client.addTimelineTransformer({...answer, id: "bad", ...change}), text);
+            bad({id: "No Way"}, "Invalid timeline transformer id: No Way");
+            bad({id: "answer"}, "Duplicate timeline transformer: answer");
+            bad({query: undefined}, "Timeline transformer bad has no item type");
+            bad({transform: null}, "Timeline transformer bad has no transform");
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let transformers = runtime.contributions().timeline_transformers;
+    let types: Vec<_> = transformers.iter().map(|t| t.item_type.as_str()).collect();
+    assert_eq!(types, ["assistant_message", "assistant_message"]);
+    assert_ne!(transformers[0].key, transformers[1].key);
+    let skipped = log(&runtime);
+    assert!(
+        skipped[0]
+            .ends_with("Skipping timeline transformer later: unsupported item type \"picture\""),
+        "{skipped:?}"
+    );
+
+    let input = |item: serde_json::Value| crate::TimelineTransformInput {
+        item,
+        streaming: true,
+    };
+    let texts = ["keep", "hide", "bad", "loop", "show"];
+    let mut items: Vec<_> = texts
+        .into_iter()
+        .map(|text| input(json!({"type": "assistant_message", "text": text, "nested": {}})))
+        .collect();
+    items.push(input(json!({"type": "reasoning", "text": "show"})));
+    let outputs = runtime.transform_timeline(items).unwrap();
+    let outputs = serde_json::to_value(outputs).unwrap();
+    let expected = json!([
+        null,
+        [],
+        [{"id": null, "kind": "second", "version": 1, "data": null}],
+        null,
+        [
+            {"id": "a", "kind": "card", "version": 1,
+             "data": {"text": "show", "phase": "streaming", "frozen": true}},
+            {"id": null, "kind": "card", "version": 2, "data": [1]},
+        ],
+        null,
+    ]);
+    assert_eq!(outputs, expected);
+    let failures = log(&runtime);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures[0].contains("Timeline transformer failed: answer ")
+            && failures[0].contains("transformed timeline item card data must be JSON-compatible"),
+        "{failures:?}"
+    );
+    runtime.shutdown().unwrap();
+}

@@ -382,6 +382,7 @@ impl State {
     fn timeline_slots(&self, agent: &super::AgentSession) -> Vec<Slot> {
         timeline::present_slots(
             &agent.timeline,
+            &self.timeline_transforms.borrow().shown(&agent.id),
             self.prompt_index(&agent.id),
             agent.turn_running(),
             self.settings.auto_expand_reasoning,

@@ -1407,6 +1407,8 @@ mod tests {
                 plugin_id: plugin_id.clone(),
                 error: None,
                 last_shutdown_cleanup_invoked: false,
+                timeline_transformers: Vec::new(),
+                timeline_renderers: Vec::new(),
                 panels: vec![],
                 diagnostics: vec![],
                 command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {

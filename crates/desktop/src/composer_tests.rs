@@ -4093,6 +4093,8 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         plugin_id: "local-example".to_owned(),
         error: None,
         last_shutdown_cleanup_invoked: false,
+        timeline_transformers: Vec::new(),
+        timeline_renderers: Vec::new(),
         panels: Vec::new(),
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),

@@ -316,6 +316,8 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         plugin_id: "status".into(),
         error: None,
         last_shutdown_cleanup_invoked: false,
+        timeline_transformers: Vec::new(),
+        timeline_renderers: Vec::new(),
         timeline: Default::default(),
         panels: Vec::new(),
         diagnostics: Vec::new(),

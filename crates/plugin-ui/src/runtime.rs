@@ -88,6 +88,10 @@ pub(crate) enum WorkerCommand {
         input: Arc<TimelineRenderInput>,
         respond: Sender<Option<NeutralUiTree>>,
     },
+    TransformTimeline {
+        items: Vec<crate::TimelineTransformInput>,
+        respond: Sender<Vec<Option<Vec<crate::TransformedTimelineItem>>>>,
+    },
     RenderPanel {
         target: RenderTarget,
         input: Box<PanelRenderInput>,
@@ -395,6 +399,19 @@ impl PluginUiRuntime {
         })?;
         response.recv().map_err(|_| {
             PluginError::transport("plugin client runtime stopped during timeline rendering")
+        })
+    }
+
+    /// What the plugin draws in place of each item: `None` leaves the item as it is, and no items
+    /// hide it. A transformer that fails is skipped, with a line in the plugin's log.
+    pub fn transform_timeline(
+        &self,
+        items: Vec<crate::TimelineTransformInput>,
+    ) -> Result<Vec<Option<Vec<crate::TransformedTimelineItem>>>, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::TransformTimeline { items, respond })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped while it transformed a timeline")
         })
     }
 
@@ -735,6 +752,9 @@ fn worker_main(
                 };
                 let target = RenderTarget::Timeline(key, input);
                 let _ = respond.send(worker.render_panel_inner(&target, panel).ok());
+            }
+            WorkerCommand::TransformTimeline { items, respond } => {
+                let _ = respond.send(worker.transform_timeline(&items));
             }
             WorkerCommand::RenderPanel {
                 target,
@@ -1865,6 +1885,28 @@ impl ClientWorker {
             }
             failure
         })
+    }
+
+    fn transform_timeline(
+        &mut self,
+        items: &[crate::TimelineTransformInput],
+    ) -> Vec<Option<Vec<crate::TransformedTimelineItem>>> {
+        const PHASE: &str = "timeline transform";
+        let mut outputs = Vec::with_capacity(items.len());
+        for item in items {
+            let output = crate::timeline_transform::transform(item, &mut self.context);
+            outputs.push(output.unwrap_or_else(|error| {
+                let error =
+                    js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message));
+                record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+                None
+            }));
+        }
+        if let Err(error) = pump_jobs(&mut self.context, &self.executor, PHASE) {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(false);
+        outputs
     }
 
     fn run_slash_command(
@@ -3243,7 +3285,7 @@ fn contribution_validation_error(message: String) -> PluginError {
     unsupported_module_error(&message).unwrap_or(PluginError::ContributionValidation { message })
 }
 
-fn describe_js_error(error: &JsError) -> String {
+pub(crate) fn describe_js_error(error: &JsError) -> String {
     error.to_string()
 }
 

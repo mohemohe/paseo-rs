@@ -94,6 +94,9 @@ pub mod theme;
 pub mod timeline;
 pub mod timeline_cache;
 mod timeline_images;
+pub mod timeline_transform;
+#[cfg(test)]
+mod timeline_transform_tests;
 mod tracks;
 #[cfg(test)]
 mod tracks_tests;

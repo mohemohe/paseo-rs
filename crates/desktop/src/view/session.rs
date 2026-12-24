@@ -481,38 +481,32 @@ fn timeline_entries(
     let lang = state.settings.lang();
     let child = session.child;
     let rows = child.map_or(&agent.timeline, |child| &child.entries);
-    let (mut slots, pending) = match child {
-        Some(child) => (
-            timeline::present_slots(
-                rows,
-                &[],
-                child.status.eq_ignore_ascii_case("running"),
-                state.settings.auto_expand_reasoning,
-                state.settings.turn_display_mode,
-                &state.timeline_expanded,
-            ),
-            Vec::new(),
-        ),
-        None => (
-            timeline::present_slots(
-                rows,
-                if session.remote {
-                    &[]
-                } else {
-                    state.prompt_index(&agent.id)
-                },
-                agent.turn_running(),
-                state.settings.auto_expand_reasoning,
-                state.settings.turn_display_mode,
-                &state.timeline_expanded,
-            ),
-            if session.remote {
-                Vec::new()
-            } else {
-                composer::pending_rows(state, &agent.id)
-            },
-        ),
+    let open = child.map_or_else(
+        || agent.turn_running(),
+        |child| child.status.eq_ignore_ascii_case("running"),
+    );
+    let replaced = if session.remote {
+        Default::default()
+    } else {
+        crate::timeline_transform::sync(state, session.agent_id, rows, open)
     };
+    let (prompts, pending): (&[_], _) = if child.is_some() || session.remote {
+        (&[], Vec::new())
+    } else {
+        (
+            state.prompt_index(&agent.id),
+            composer::pending_rows(state, &agent.id),
+        )
+    };
+    let mut slots = timeline::present_slots(
+        rows,
+        &replaced,
+        prompts,
+        open,
+        state.settings.auto_expand_reasoning,
+        state.settings.turn_display_mode,
+        &state.timeline_expanded,
+    );
     let mut entries = super::content_width(col().key(session.key("timeline-entries")))
         .px(8.0)
         .py(16.0);
@@ -1380,8 +1374,7 @@ fn user_message(
         })
         .chain(
             entry
-                .client_message_id
-                .as_ref()
+                .sent_id()
                 .and_then(|id| state.compose.recorded_attachments.get(id))
                 .into_iter()
                 .flatten()
@@ -2573,6 +2566,9 @@ pub(crate) fn sync_plugin_rows(state: &mut State) {
     }
 }
 
+/// The height of a row the plugin has not drawn yet.
+const PENDING_PLUGIN_ROW: f32 = 24.0;
+
 fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
     if session.remote {
         // Remote timelines never mount local plugin rows: their controls would dispatch
@@ -2587,14 +2583,20 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
     let Some((plugin, key, input)) = plugin_row_input(state, session, entry) else {
         return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
-    let content = match plugin
-        .timeline
-        .get(&key)
-        .filter(|row| row.input == input)
-        .and_then(|row| row.tree.as_ref())
-    {
-        Some(tree) => {
-            let path = session.key(&format!("timeline-entry-{}", entry.id));
+    let path = session.key(&format!("timeline-entry-{}", entry.id));
+    // A row whose data changed keeps its last tree until the plugin drew the new one.
+    let drawn = plugin.timeline.get(&key).filter(|row| {
+        let of = &row.input.item;
+        of.kind == input.item.kind && of.version == input.item.version
+    });
+    let has_renderer = || {
+        let mut renderers = plugin.timeline_renderers.iter();
+        renderers.any(|own| own.kind == input.item.kind && Some(own.version) == input.version())
+    };
+    let content = match drawn.map(|row| row.tree.as_ref()) {
+        // The rows near the viewport are drawn next.
+        None if has_renderer() => col().key(path).w_full().h(PENDING_PLUGIN_ROW),
+        Some(Some(tree)) => {
             col()
                 .key(path.clone())
                 .w_full()
@@ -2606,7 +2608,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
                     &format!("{path}-plugin"),
                 ))
         }
-        None => unavailable_plugin_row(state.settings.lang(), entry, t),
+        _ => unavailable_plugin_row(state.settings.lang(), entry, t),
     };
     match session.source.plugin_rect(&entry.id) {
         Some(rect) => content.drawn_rect_into(&rect),
@@ -4041,6 +4043,8 @@ mod tests {
             plugin_id: "local-example".into(),
             error: None,
             last_shutdown_cleanup_invoked: false,
+            timeline_transformers: Vec::new(),
+            timeline_renderers: Vec::new(),
             timeline: Default::default(),
             panels: Vec::new(),
             diagnostics: Vec::new(),

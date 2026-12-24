@@ -433,6 +433,8 @@ pub struct PluginContributions {
     pub settings_screens: Vec<SettingsScreenContribution>,
     #[serde(default)]
     pub timeline_renderers: Vec<TimelineRendererRegistration>,
+    #[serde(default)]
+    pub timeline_transformers: Vec<crate::TimelineTransformerContribution>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     #[serde(default)]
@@ -695,7 +697,7 @@ pub struct PanelLayout {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PluginUiEvent {
     ContributionsChanged {
-        contributions: PluginContributions,
+        contributions: Box<PluginContributions>,
     },
     /// Only composer pills changed: a pill's label may tick several times a second, so this
     /// does not ask for the other surfaces to render again.
@@ -1220,5 +1222,7 @@ pub(crate) fn replace_contributions(
     shared.contributions = contributions.clone();
     shared
         .events
-        .push_back(PluginUiEvent::ContributionsChanged { contributions });
+        .push_back(PluginUiEvent::ContributionsChanged {
+            contributions: Box::new(contributions),
+        });
 }
