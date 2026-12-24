@@ -2336,8 +2336,11 @@ fn other_tab(
         ),
         WorkspaceTab::File { path } => {
             help = Some(path.clone());
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let dirty = state.file_tab(path).is_some_and(|file| file.dirty());
+            let file = state.file_tab(path);
+            let name = file
+                .and_then(|file| file.panel.title())
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+            let dirty = file.is_some_and(|file| file.unsaved());
             let title = if dirty {
                 format!("● {name}")
             } else {

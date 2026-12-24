@@ -1391,6 +1391,7 @@ mod tests {
                 attachment_sources: vec![],
                 composer_pills: vec![],
                 composer: Default::default(),
+                file_panels: Default::default(),
                 timeline: Default::default(),
             });
         toggle_command_center(&mut state);

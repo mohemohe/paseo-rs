@@ -15,13 +15,15 @@ use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
     ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
-    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginEntities, PluginUiEvent,
-    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    PluginAgent, PluginAgentUpdate, PluginClientHost, PluginEntities, PluginFileRequest,
+    PluginFileTarget, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::file_panels::{FilePanelMount, FilePanelMounts, FilePanelsSnapshot, FileTabUpdate};
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
 use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
@@ -34,8 +36,8 @@ use crate::state::{
 };
 
 use crate::bridge::{
-    BridgeEvent, BridgeWaker, ControlCommand, PluginGalleryUpdate, PluginRpcControlRequest,
-    PluginTimelineCommand, emit,
+    BridgeEvent, BridgeWaker, ControlCommand, PluginFileCommand, PluginGalleryUpdate,
+    PluginRpcControlRequest, PluginTimelineCommand, emit,
 };
 
 /// Upstream app version implemented by the desktop plugin host.
@@ -201,6 +203,8 @@ pub(crate) enum PluginPanelCommand {
     },
     /// The visible composer, or the popover open over it, changed.
     ComposerChanged(ComposerMount),
+    /// The files plugins' file panels show, in every tab that was opened once.
+    FilePanelsChanged(FilePanelMounts),
     /// The daemon reported `plugin_settings_changed`: mounted `useSettings` hooks for
     /// that settings definition read it again (upstream invalidates `pluginSettingsKey`).
     SettingsChanged {
@@ -393,10 +397,17 @@ struct RuntimeEntry {
     row_badges: BTreeMap<(String, String), Option<Arc<paseo_plugin_ui::NeutralUiTree>>>,
     /// What this plugin draws above the visible composer.
     composer: BTreeMap<ComposerSurface, Result<Arc<NeutralUiTree>, String>>,
+    /// By panel and tab.
+    file_panels: BTreeMap<(String, String), DrawnFilePanel>,
     /// The visible agent's pills in the last snapshot.
     composer_pills: Vec<ComposerPillContribution>,
     /// Whether the last snapshot had any pill. The UI names the visible composer only then.
     has_pills: bool,
+}
+
+struct DrawnFilePanel {
+    mount: FilePanelMount,
+    tree: Result<Arc<NeutralUiTree>, String>,
 }
 
 impl RuntimeEntry {
@@ -424,6 +435,15 @@ impl RuntimeEntry {
             .composer
             .values_mut()
             .flatten()
+            .find(|old| old.instance_id == tree.instance_id)
+        {
+            *current = Arc::new(tree);
+            return true;
+        }
+        if let Some(current) = self
+            .file_panels
+            .values_mut()
+            .filter_map(|panel| panel.tree.as_mut().ok())
             .find(|old| old.instance_id == tree.instance_id)
         {
             *current = Arc::new(tree);
@@ -472,6 +492,7 @@ impl RuntimeEntry {
             active_panel_instances: BTreeMap::new(),
             row_badges: BTreeMap::new(),
             composer: BTreeMap::new(),
+            file_panels: BTreeMap::new(),
             composer_pills: Vec::new(),
             has_pills: false,
         }
@@ -519,6 +540,7 @@ struct SupervisorState {
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
     composer: ComposerMount,
+    file_panels: FilePanelMounts,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
     /// Where the host's terminals are reported, until a plugin first asks for them.
     own_commands: Option<Sender<PluginPanelCommand>>,
@@ -562,6 +584,7 @@ impl SupervisorState {
             workspace_input: None,
             open_panels: BTreeSet::new(),
             composer: ComposerMount::default(),
+            file_panels: FilePanelMounts::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
             own_commands: None,
         }
@@ -617,6 +640,7 @@ impl SupervisorState {
         self.render_all_panels(RenderScope::All);
         self.render_all_row_badges(true);
         self.render_all_composers(true);
+        self.render_all_file_panels(true);
         self.emit_snapshot();
     }
 
@@ -712,6 +736,7 @@ impl SupervisorState {
                     self.render_all_panels(RenderScope::Navigation);
                     self.render_all_row_badges(true);
                     self.render_all_composers(true);
+                    self.render_all_file_panels(true);
                     self.emit_snapshot();
                 }
             }
@@ -754,6 +779,7 @@ impl SupervisorState {
                     if restyled {
                         self.render_all_row_badges(true);
                         self.render_all_composers(true);
+                        self.render_all_file_panels(true);
                     }
                     self.emit_snapshot();
                 }
@@ -794,6 +820,13 @@ impl SupervisorState {
                         }
                     }
                     self.render_all_composers(false);
+                    self.emit_snapshot();
+                }
+            }
+            PluginPanelCommand::FilePanelsChanged(mounts) => {
+                if self.file_panels != mounts {
+                    self.file_panels = mounts;
+                    self.render_all_file_panels(false);
                     self.emit_snapshot();
                 }
             }
@@ -1039,6 +1072,7 @@ impl SupervisorState {
         entry.active_panel_instances.clear();
         entry.row_badges.clear();
         entry.composer.clear();
+        entry.file_panels.clear();
         entry.composer_pills.clear();
         entry.has_pills = false;
         if let Some(runtime) = entry.runtime.take() {
@@ -1137,6 +1171,7 @@ impl SupervisorState {
         self.render_entry_panels(plugin_id, RenderScope::All);
         self.render_row_badges(plugin_id, true);
         self.render_composer(plugin_id, true);
+        self.render_file_panels(plugin_id, true);
     }
 
     /// Rows whose input did not change are drawn again only with `refresh`.
@@ -1355,6 +1390,70 @@ impl SupervisorState {
             changed = true;
         }
         changed
+    }
+
+    fn render_all_file_panels(&mut self, refresh: bool) {
+        for plugin_id in self.entries.keys().cloned().collect::<Vec<_>>() {
+            self.render_file_panels(&plugin_id, refresh);
+        }
+    }
+
+    /// Mounts one plugin's file panels, one instance per tab. A tab keeps its instance while it
+    /// is hidden, and renders again when the file is opened at another line, or with `refresh`.
+    fn render_file_panels(&mut self, plugin_id: &str, refresh: bool) {
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return;
+        };
+        let Some(runtime) = entry.runtime.as_ref() else {
+            return;
+        };
+        let wanted = self
+            .file_panels
+            .panels
+            .iter()
+            .filter(|mount| mount.plugin_id == plugin_id)
+            .map(|mount| (mount.key(), mount))
+            .collect::<BTreeMap<_, _>>();
+        entry.file_panels.retain(|key, panel| {
+            let kept = wanted.contains_key(key);
+            if !kept && let Ok(tree) = &panel.tree {
+                let _ = if self.file_panels.tabs.contains(&key.1) {
+                    runtime.unmount_workspace_panel(tree.instance_id)
+                } else {
+                    runtime.close_file_panel(tree.instance_id)
+                };
+            }
+            kept
+        });
+        let base = self.workspace_input.as_ref();
+        for (key, mount) in wanted {
+            let drawn = entry.file_panels.get(&key);
+            if drawn.is_some_and(|drawn| drawn.mount == *mount) && !refresh {
+                continue;
+            }
+            let (id, name) = (&mount.workspace_id, &mount.workspace_name);
+            let mut input = PanelRenderInput::new(id.as_str(), name.as_str());
+            if let Some(base) = base {
+                input.host_label.clone_from(&base.host_label);
+                input.theme = base.theme.clone();
+            }
+            input.host_id.clone_from(&self.server_id);
+            input.layout.compact = self.compact;
+            input.file = Some(mount.input.clone());
+            let tree = runtime
+                .render_file_panel(&mount.panel_id, input)
+                .map(Arc::new)
+                .map_err(|error| error.to_string());
+            if tree.is_err()
+                && let Some(Ok(old)) = drawn.map(|drawn| &drawn.tree)
+            {
+                let _ = runtime.unmount_workspace_panel(old.instance_id);
+            }
+            let mount = mount.clone();
+            entry
+                .file_panels
+                .insert(key, DrawnFilePanel { mount, tree });
+        }
     }
 
     fn render_entry_panels(&mut self, plugin_id: &str, scope: RenderScope) {
@@ -1623,6 +1722,21 @@ impl SupervisorState {
             self.emit_snapshot();
             return;
         }
+        let file_panels = entry.file_panels.values_mut();
+        if let Some(tree) = file_panels
+            .filter_map(|panel| panel.tree.as_mut().ok())
+            .find(|tree| {
+                tree.panel_id == panel_id && shown(tree) && node_has_handler(&tree.root, handler_id)
+            })
+        {
+            let revision = tree.revision;
+            if let Ok(next) = runtime.dispatch_ui_event_with_payload(revision, handler_id, payload)
+            {
+                *tree = Arc::new(next);
+            }
+            self.emit_snapshot();
+            return;
+        }
         // Resolve the ID only once.
         let Some((key, panel)) = entry.panels.iter_mut().find(|(_, panel)| {
             panel.panel_id == panel_id
@@ -1722,6 +1836,20 @@ impl SupervisorState {
                             let request = PluginTimelineCommand::ObserveTerminals(commands);
                             let _ = self.timelines.send(request);
                         }
+                    }
+                    PluginUiEvent::FileTabChanged {
+                        tab_id,
+                        modified,
+                        title,
+                    } => {
+                        let update = FileTabUpdate {
+                            plugin_id: plugin_id.clone(),
+                            tab_id,
+                            modified,
+                            title,
+                        };
+                        let event = BridgeEvent::PluginFileTab(update);
+                        let _ = emit(&self.events, &self.waker, event);
                     }
                     PluginUiEvent::ComposerPillFailed { message } => {
                         self.emit_composer(PluginComposerEvent::Failed(message));
@@ -1882,6 +2010,7 @@ impl SupervisorState {
                 self.render_entry_panels(&plugin_id, RenderScope::All);
                 self.render_row_badges(&plugin_id, true);
                 self.render_composer(&plugin_id, true);
+                self.render_file_panels(&plugin_id, true);
                 changed = true;
             } else if render_composer {
                 changed |= self.render_composer(&plugin_id, false);
@@ -2022,6 +2151,14 @@ impl SupervisorState {
                     composer: ComposerSnapshot {
                         items: contributions.composer_pill_items,
                         surfaces: entry.composer.clone(),
+                    },
+                    file_panels: FilePanelsSnapshot {
+                        panels: contributions.file_panels,
+                        trees: entry
+                            .file_panels
+                            .iter()
+                            .map(|(key, panel)| (key.clone(), panel.tree.clone()))
+                            .collect(),
                     },
                 }
             })
@@ -2288,7 +2425,7 @@ impl PluginClientHost for DesktopPluginHost {
                     .clone()
                     .complete(result.and_then(|output| match output {
                         RpcOutput::Json(value) => Ok(value.unwrap_or(Value::Null)),
-                        RpcOutput::Binary(_) => Err(HostCallError::new("expected JSON RPC output")),
+                        _ => Err(HostCallError::new("expected JSON RPC output")),
                     }));
             }),
         );
@@ -2378,6 +2515,41 @@ impl PluginClientHost for DesktopPluginHost {
             events: events.clone(),
         };
         if self.timelines.send(request).is_err() {
+            events.send(RpcSubscriptionEvent::Closed(Some(
+                "the daemon is unavailable".into(),
+            )));
+        }
+    }
+
+    fn file_request(
+        &self,
+        request: PluginFileRequest,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        let command = PluginFileCommand::Request {
+            request,
+            completion: completion.clone(),
+        };
+        if self
+            .timelines
+            .send(PluginTimelineCommand::File(command))
+            .is_err()
+        {
+            completion.complete(Err(HostCallError::new("the daemon is unavailable")));
+        }
+    }
+
+    fn watch_file(&self, operation_id: u64, target: PluginFileTarget, events: RpcEventSink) {
+        let command = PluginFileCommand::Watch {
+            operation_id,
+            target,
+            events: events.clone(),
+        };
+        if self
+            .timelines
+            .send(PluginTimelineCommand::File(command))
+            .is_err()
+        {
             events.send(RpcSubscriptionEvent::Closed(Some(
                 "the daemon is unavailable".into(),
             )));
@@ -2859,6 +3031,128 @@ mod tests {
         assert_eq!(instance(&state), mounted);
         state.process_command(directory(&["two"]));
         assert_eq!(latest().unwrap(), [row("two", "two,server,true")]);
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn a_file_panel_is_mounted_per_tab_and_reads_through_the_bridge() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let (timelines, mut requests) = tokio_mpsc::unbounded_channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.timelines = timelines;
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("files");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {createElement} from "react";
+            export default function contribute(client) {
+                client.addFilePanel({id: "notes", title: "Notes", icon: "File", files: {extensions: ["md"]},
+                    Component: ({file, tab, params}) => createElement("Pressable", {
+                        label: `${file.path} ${file.size} ${params.lineStart ?? "-"}`,
+                        onPress: () => tab.setModified(true)})});
+                return () => {};
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        state.catalog_loaded(vec![catalog]);
+
+        let mount = |tab: &str, line| FilePanelMount {
+            plugin_id: ID.into(),
+            panel_id: "notes".into(),
+            workspace_id: "one".into(),
+            workspace_name: "One".into(),
+            input: paseo_plugin_ui::FilePanelInput {
+                tab_id: tab.into(),
+                path: "a.md".into(),
+                absolute_path: "/w/a.md".into(),
+                target: PluginFileTarget {
+                    cwd: "/w".into(),
+                    path: "a.md".into(),
+                },
+                line,
+                ..Default::default()
+            },
+        };
+        let (first, second) = (mount("first", None), mount("second", None));
+        let mounts = |panels: &[&FilePanelMount]| {
+            PluginPanelCommand::FilePanelsChanged(FilePanelMounts {
+                panels: panels.iter().map(|mount| (*mount).clone()).collect(),
+                tabs: Default::default(),
+            })
+        };
+        state.process_command(mounts(&[&first, &second]));
+        let label = |state: &SupervisorState, mount: &FilePanelMount| {
+            let panel = state.entries[ID].file_panels.get(&mount.key())?;
+            let NeutralNode::Element { props, .. } = &panel.tree.as_ref().unwrap().root else {
+                return None;
+            };
+            Some(props["label"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(label(&state, &first), None);
+        for _ in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let events = loop {
+                match requests.try_recv() {
+                    Ok(PluginTimelineCommand::File(PluginFileCommand::Watch {
+                        events, ..
+                    })) => break events,
+                    _ => assert!(Instant::now() < deadline),
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            events.send(RpcSubscriptionEvent::Ready);
+            events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(
+                serde_json::json!({"status": "ready", "size": 5, "modifiedAt": "now"}),
+            ))));
+        }
+        let settle = |state: &mut SupervisorState, mount: &FilePanelMount, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while label(state, mount).as_deref() != Some(expected) {
+                assert!(Instant::now() < deadline, "{:?}", label(state, mount));
+                thread::sleep(Duration::from_millis(5));
+                state.drain_runtime_events();
+            }
+        };
+        settle(&mut state, &first, "/w/a.md 5 -");
+        settle(&mut state, &second, "/w/a.md 5 -");
+
+        // Another line draws the same instance again; a closed tab unmounts its own.
+        let instance = |state: &SupervisorState, mount: &FilePanelMount| {
+            let panel = &state.entries[ID].file_panels[&mount.key()];
+            panel.tree.as_ref().unwrap().instance_id
+        };
+        let kept = instance(&state, &first);
+        let first = mount("first", Some((7, 7)));
+        state.process_command(mounts(&[&first]));
+        settle(&mut state, &first, "/w/a.md 5 7");
+        assert_eq!(instance(&state, &first), kept);
+        assert!(!state.entries[ID].file_panels.contains_key(&second.key()));
+
+        let tree = state.entries[ID].file_panels[&first.key()].tree.clone();
+        let tree = tree.unwrap();
+        let NeutralNode::Element { events, .. } = &tree.root else {
+            panic!()
+        };
+        let press = events["onPress"];
+        state.dispatch_ui_event(ID, &tree.panel_id, tree.revision, press, None);
+        state.drain_runtime_events();
+        let update = updates.try_iter().find_map(|event| match event {
+            BridgeEvent::PluginFileTab(update) => Some(update),
+            _ => None,
+        });
+        assert_eq!(
+            update,
+            Some(FileTabUpdate {
+                plugin_id: ID.into(),
+                tab_id: "first".into(),
+                modified: Some(true),
+                title: None,
+            })
+        );
         state.shutdown_all_runtimes();
     }
 

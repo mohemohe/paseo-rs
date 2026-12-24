@@ -58,7 +58,7 @@ pub(super) fn settings_page(
     let content = match state.settings_section {
         SettingsSection::General => general::general_page(state, t, kit, layer),
         SettingsSection::Sidebar => sidebar_page(state, t),
-        SettingsSection::Chat => chat::chat_page(state, t),
+        SettingsSection::Chat => chat::chat_page(state, t, kit, layer),
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(state, t),

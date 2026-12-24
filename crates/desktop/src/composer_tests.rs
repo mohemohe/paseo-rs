@@ -4075,6 +4075,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer: Default::default(),
+        file_panels: Default::default(),
         composer_pills: vec![ComposerPillContribution {
             key: "pill-1".to_owned(),
             id: "counter-pill".to_owned(),

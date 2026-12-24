@@ -120,6 +120,7 @@ pub(crate) enum RegistrationKind {
     AttachmentSource,
     ComposerPill,
     ComposerPillItem,
+    FilePanel,
     Generic,
 }
 
@@ -353,6 +354,10 @@ pub(crate) struct PluginClientHostState {
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
+    pub file_panels: BTreeMap<u64, ComponentRegistration<crate::PluginFilePanel>>,
+    /// The file panels unmounted with their tab, until their cleanup asked.
+    pub closed_file_tabs: BTreeSet<u64>,
+    pub file_panel_exports: Option<JsObject>,
     /// What each mounted pill item last passed to `openPopover`, by its instance.
     pub composer_popovers: BTreeMap<u64, JsFunction>,
     /// Effect cleanups of unmounted components, run by the worker outside any borrow.
@@ -413,6 +418,9 @@ impl PluginClientHostState {
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
+            file_panels: BTreeMap::new(),
+            closed_file_tabs: BTreeSet::new(),
+            file_panel_exports: None,
             composer_popovers: BTreeMap::new(),
             pending_cleanups: Vec::new(),
             pending_operations: BTreeMap::new(),
@@ -501,6 +509,11 @@ impl PluginClientHostState {
                 .composer_pill_items
                 .values()
                 .map(|item| item.metadata.clone())
+                .collect(),
+            file_panels: self
+                .file_panels
+                .values()
+                .map(|panel| panel.metadata.clone())
                 .collect(),
         }
     }
@@ -600,6 +613,7 @@ impl PluginClientHostState {
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
+        self.file_panels.clear();
         self.composer_popovers.clear();
         self.instances.clear();
         self.entity_readers.clear();
@@ -2069,9 +2083,6 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
         ("useComposers", client_stub_hooks),
-        ("useFileUrl", client_stub_hook),
-        ("useFileText", client_stub_hook),
-        ("useFileBytes", client_stub_hook),
         ("useActionScope", client_stub_hook),
         ("useActionHandler", client_stub_hook),
         ("useTabState", client_use_tab_state),
@@ -2115,23 +2126,25 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     }
     let find = extract_function(&entities, "find", context)?;
     HostStateHandle::get(context)?.0.borrow_mut().find_entity = Some(find);
-    for (name, message) in [
-        (
-            "PluginWorkspaceUnavailableError",
-            "The workspace is not available on this client.",
-        ),
-        ("PluginFileConflictError", "The file changed on disk."),
-        ("PluginFileDeletedError", "The file was deleted."),
+    let unavailable = context.eval(boa_engine::Source::from_bytes(
+        r#"(class PluginWorkspaceUnavailableError extends Error {
+            constructor(message = "The workspace is not available on this client.") {
+                super(message);
+                this.name = "PluginWorkspaceUnavailableError";
+            }
+        })"#,
+    ))?;
+    module.set_export(&js_string!("PluginWorkspaceUnavailableError"), unavailable)?;
+    let files = crate::file_panel::exports(context)?;
+    for name in [
+        "PluginFileConflictError",
+        "PluginFileDeletedError",
+        "useFileText",
+        "useFileBytes",
+        "useFileUrl",
     ] {
-        let class = context.eval(boa_engine::Source::from_bytes(&format!(
-            r#"(class {name} extends Error {{
-                constructor(message = "{message}") {{
-                    super(message);
-                    this.name = "{name}";
-                }}
-            }})"#,
-        )))?;
-        module.set_export(&JsString::from(name), class)?;
+        let value = files.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), value)?;
     }
     Ok(())
 }
@@ -4470,7 +4483,7 @@ fn jsx_automatic(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     )
 }
 
-fn jsx_create_element(
+pub(crate) fn jsx_create_element(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
@@ -5651,7 +5664,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addSidebarView", add_component_contribution),
         ("addComposerItem", add_component_contribution),
         ("addNewWorkspaceItem", add_component_contribution),
-        ("addFilePanel", add_component_contribution),
+        ("addFilePanel", crate::file_panel::add_file_panel),
         ("addSurface", add_surface),
         ("addSidebarItem", add_sidebar_item),
         ("addHeaderButton", add_header_button),
@@ -5795,19 +5808,23 @@ fn registration_object(id: u64, context: &mut Context) -> JsObject {
     registration.build()
 }
 
-fn registration_remover(id: u64, context: &mut Context) -> JsValue {
+pub(crate) fn registration_remover(id: u64, context: &mut Context) -> JsValue {
     NativeFunction::from_copy_closure_with_captures(registration_remove, (id,))
         .to_js_function(context.realm())
         .into()
 }
 
-fn valid_contribution_id(id: &str) -> bool {
+pub(crate) fn valid_contribution_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     matches!(bytes.next(), Some(b'a'..=b'z'))
         && bytes.all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
-fn required_string(object: &JsObject, name: &str, context: &mut Context) -> JsResult<String> {
+pub(crate) fn required_string(
+    object: &JsObject,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<String> {
     let value = object.get(JsString::from(name), context)?;
     let Some(value) = value.as_string() else {
         return Err(type_error(format!(
@@ -5904,6 +5921,10 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             RegistrationKind::ComposerPillItem => {
                 let item = state.composer_pill_items.get_mut(&id);
                 item.map(|item| &mut item.metadata.title)
+            }
+            RegistrationKind::FilePanel => {
+                let panel = state.file_panels.get_mut(&id);
+                panel.map(|panel| &mut panel.metadata.title)
             }
             RegistrationKind::SettingsScreen => {
                 let screen = state.settings_screens.get_mut(&id);
@@ -6005,7 +6026,11 @@ fn relabel_menu(
 }
 
 /// A required `PluginText` field (`string | PluginMessage`), resolved to its display text.
-fn required_plugin_text(object: &JsObject, name: &str, context: &mut Context) -> JsResult<String> {
+pub(crate) fn required_plugin_text(
+    object: &JsObject,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<String> {
     let value = object.get(JsString::from(name), context)?;
     plugin_text(&value, context)?.ok_or_else(|| {
         type_error(format!(
@@ -6697,7 +6722,7 @@ fn warn_skipped(what: &str, context: &mut Context) -> JsResult<()> {
     emit_console(&[message.into()], ConsoleStream::Stderr, context).map(|_| ())
 }
 
-fn ensure_unique_contribution(
+pub(crate) fn ensure_unique_contribution(
     state: &PluginClientHostState,
     kind: RegistrationKind,
     id: &str,
@@ -6725,6 +6750,7 @@ fn ensure_unique_contribution(
             .composer_pill_items
             .values()
             .any(|r| r.metadata.id == id),
+        RegistrationKind::FilePanel => state.file_panels.values().any(|r| r.metadata.id == id),
         RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
         }
@@ -7096,8 +7122,10 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
         | RegistrationKind::ComposerPillItem
+        | RegistrationKind::FilePanel
         | RegistrationKind::SettingsScreen => {
             state.screens.remove(&id);
+            state.file_panels.remove(&id);
             state.composer_pill_items.remove(&id);
             state.sidebar_header_items.remove(&id);
             state.sidebar_footer_items.remove(&id);
@@ -7259,7 +7287,8 @@ fn registration_update(
         | RegistrationKind::SidebarFooterIcon
         | RegistrationKind::LegacySidebarItem
         | RegistrationKind::WorkspaceRowBadgeItem
-        | RegistrationKind::ComposerPillItem => {
+        | RegistrationKind::ComposerPillItem
+        | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }
         RegistrationKind::SettingsScreen => {
@@ -7833,7 +7862,11 @@ fn set_hook_slot(
     Ok(())
 }
 
-fn use_state(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn use_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let (instance_id, scope, index) = next_hook(context)?;
     let state = HostStateHandle::get(context)?;
     if let Some(HookSlot::State { value, setter }) = state
@@ -7972,7 +8005,11 @@ fn dispatch_reducer(
     Ok(JsValue::undefined())
 }
 
-fn use_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn use_ref(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let (instance_id, scope, index) = next_hook(context)?;
     let state = HostStateHandle::get(context)?;
     if let Some(HookSlot::Ref { value }) = state
@@ -8000,7 +8037,11 @@ fn use_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     Ok(object.into())
 }
 
-fn use_effect(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn use_effect(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
     register_effect(args, false, context)?;
     Ok(JsValue::undefined())
 }
@@ -8903,7 +8944,7 @@ fn console_error(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     emit_console(args, ConsoleStream::Stderr, context)
 }
 
-fn emit_console(
+pub(crate) fn emit_console(
     args: &[JsValue],
     stream: ConsoleStream,
     context: &mut Context,
@@ -8961,7 +9002,7 @@ pub(crate) struct SubscriptionSlot {
     status: JsValue,
 }
 
-enum SubscriptionObserver {
+pub(crate) enum SubscriptionObserver {
     Hook(u64, String, usize),
     Client {
         callback: JsFunction,
@@ -9041,7 +9082,7 @@ fn start_subscription(
     )
 }
 
-fn open_subscription(
+pub(crate) fn open_subscription(
     operation_id: u64,
     schema: PluginSchemaShape,
     observer: SubscriptionObserver,
@@ -9246,7 +9287,7 @@ fn client_subscribe(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 }
 
 /// A callable that releases the subscription, with the SDK's `ready` and `release`.
-fn subscription_handle(
+pub(crate) fn subscription_handle(
     operation_id: u64,
     promise: JsPromise,
     context: &mut Context,

@@ -1092,6 +1092,8 @@ pub struct AppSettings {
     pub sidebar_row_items: SidebarRowItems,
     /// Plugin row badges by `<plugin>/<item>`. One that was never toggled shows.
     pub sidebar_plugin_row_badge_items: BTreeMap<String, bool>,
+    /// The panel that opens a kind of file, by `ext:<extension>` or `name:<filename>`.
+    pub(crate) file_panel_associations: BTreeMap<String, String>,
     pub sidebar_footer_items: Vec<SidebarFooterItem>,
     /// The order and visibility of the rows above the workspace list, as upstream stores them.
     pub sidebar_nav_items: Vec<SidebarFooterItem>,
@@ -1151,6 +1153,12 @@ impl AppSettings {
                 .flatten()
                 .filter_map(|(key, shown)| Some((key.clone(), shown.as_bool()?)))
                 .collect(),
+            file_panel_associations: v["filePanelAssociations"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, panel)| Some((key.clone(), panel.as_str()?.to_owned())))
+                .collect(),
             sidebar_footer_items: SidebarFooterItem::parse_list(&v["sidebarFooterItems"]),
             sidebar_nav_items: SidebarFooterItem::parse_list(&v["sidebarNavItems"]),
         };
@@ -1196,6 +1204,7 @@ impl AppSettings {
                 "heartbeats": self.sidebar_row_items.heartbeats,
             },
             "sidebarPluginRowBadgeItems": self.sidebar_plugin_row_badge_items,
+            "filePanelAssociations": self.file_panel_associations,
             "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
             "sidebarNavItems": self.sidebar_nav_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
         })
@@ -1766,6 +1775,22 @@ mod tests {
                 "diffFiles": false,
                 "subagents": false,
             })
+        );
+        assert_eq!(store.app_settings(), settings);
+    }
+
+    #[test]
+    fn file_panel_associations_round_trip() {
+        let mut store = PreferenceStore::in_memory();
+        let mut settings = store.app_settings();
+        assert!(settings.file_panel_associations.is_empty());
+        settings
+            .file_panel_associations
+            .insert("ext:md".into(), "plugin:notes/panel".into());
+        store.set_app_settings(&settings);
+        assert_eq!(
+            store.get(APP_SETTINGS_KEY).unwrap()["filePanelAssociations"],
+            json!({ "ext:md": "plugin:notes/panel" })
         );
         assert_eq!(store.app_settings(), settings);
     }

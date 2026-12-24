@@ -942,10 +942,10 @@ impl Binding {
                     && state.open_menu.is_none()
             }
             Find => state.timeline_active() && state.open_menu.is_none(),
-            SaveFile => matches!(
-                state.active_tab,
-                ActiveTab::Other(WorkspaceTab::File { .. })
-            ),
+            // A plugin's panel saves the file itself.
+            SaveFile => state
+                .shown_file()
+                .is_some_and(|(path, _)| state.plugin_file_view(path).is_none()),
             Pane(pane) => {
                 panes_available(state)
                     && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())

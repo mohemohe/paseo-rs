@@ -89,6 +89,7 @@ mod host_projects;
 mod host_remote_data;
 mod host_settings;
 mod plugin_entities;
+mod plugin_files;
 mod plugin_timelines;
 mod remote_agent_live;
 mod remote_heartbeat;
@@ -100,6 +101,7 @@ use host_settings::{
     host_client, host_dedicated_client, manager_client, remote_settings, restart_host,
     server_info_view, update_host,
 };
+pub(crate) use plugin_files::PluginFileCommand;
 pub(crate) use plugin_timelines::PluginTimelineCommand;
 mod queue;
 
@@ -1058,6 +1060,8 @@ pub enum BridgeCommand {
     },
     /// The composer plugins draw pills above.
     PluginComposer(crate::plugin_composer::ComposerMount),
+    /// The file tabs plugins' file panels show.
+    PluginFilePanels(crate::file_panels::FilePanelMounts),
     ListImportSessions {
         generation: u64,
         options: paseo_protocol::FetchRecentProviderSessionsOptions,
@@ -1401,6 +1405,10 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("SelectPluginCommand")
                 .field("plugin_id", plugin_id)
                 .field("item_id", item_id)
+                .finish(),
+            Self::PluginFilePanels(mounts) => formatter
+                .debug_tuple("PluginFilePanels")
+                .field(mounts)
                 .finish(),
             Self::PluginComposer(mount) => formatter
                 .debug_tuple("PluginComposer")
@@ -1798,7 +1806,7 @@ pub(crate) const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
 // v0.20.3 desktop uses the web plain-text source budget.
 pub(crate) const MAX_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
 const TOO_LARGE: &str = "このファイルは大きすぎて表示できません";
-const BINARY: &str = "バイナリプレビューが利用できません";
+pub(crate) const BINARY: &str = "バイナリプレビューが利用できません";
 
 /// The file stream is scoped to one connection, just like WatchSetup.
 #[derive(Clone, Debug, PartialEq)]
@@ -3201,6 +3209,8 @@ pub enum BridgeEvent {
     },
     OpenPluginUrl(String),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
+    /// A file panel changed how its tab is labelled.
+    PluginFileTab(crate::file_panels::FileTabUpdate),
     OpenPluginPanel {
         plugin_id: String,
         panel_id: String,
@@ -6552,6 +6562,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::PluginComposer(_))
+            | Ok(BridgeCommand::PluginFilePanels(_))
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
             | Ok(BridgeCommand::FetchPeer { .. })
@@ -9407,6 +9418,11 @@ async fn run_connected(
                                             pill_key,
                                             path,
                                         });
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginFilePanels(mounts)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(PluginPanelCommand::FilePanelsChanged(mounts));
                                     }
                                 }
                                 Ok(BridgeCommand::PluginComposer(mount)) => {

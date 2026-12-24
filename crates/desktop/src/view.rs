@@ -237,6 +237,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
     state.sync_plugin_layout(cx.window_size().0);
     state.sync_plugin_composer();
+    state.sync_file_panels();
     state.sync_plugin_navigation(state.sidebar_visible());
     let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
     if state.plugin_theme.replace(plugin_theme) != plugin_theme {

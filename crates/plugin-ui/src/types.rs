@@ -27,6 +27,54 @@ pub struct WorkspacePanelContribution {
     pub locations: Vec<String>,
 }
 
+/// A panel that opens files with one of its extensions or exact names.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginFilePanel {
+    pub id: String,
+    pub title: String,
+    /// None when the plugin draws its icon with a component.
+    pub icon: Option<PluginIcon>,
+    /// Without the dot, as registered; matching ignores case.
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+}
+
+/// How the daemon addresses a file: `path` as seen from `cwd`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PluginFileTarget {
+    pub cwd: String,
+    pub path: String,
+}
+
+/// The file a file panel shows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilePanelInput {
+    /// One component instance per tab.
+    pub tab_id: String,
+    /// The path as the tab was opened with it.
+    pub path: String,
+    pub absolute_path: String,
+    pub target: PluginFileTarget,
+    pub line: Option<(u64, u64)>,
+    /// Counts the times the tab was opened with this file.
+    pub revision: u64,
+}
+
+/// One request of a file panel's `PluginFile`. A failure is answered with `{error}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginFileRequest {
+    /// Answered with [`RpcOutput::File`], whose stat has `size`, `modifiedAt` and `revision`.
+    Read { target: PluginFileTarget },
+    /// Answered with the daemon's write result.
+    Write {
+        target: PluginFileTarget,
+        content: String,
+        base64: bool,
+        expected_modified_at: String,
+        expected_revision: Option<String>,
+    },
+}
+
 /// Settings screens in the plugin detail view, in registration order.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SettingsScreenContribution {
@@ -217,6 +265,8 @@ pub struct PluginContributions {
     pub composer_pills: Vec<ComposerPillContribution>,
     #[serde(default)]
     pub composer_pill_items: Vec<PluginComposerPillItem>,
+    #[serde(default)]
+    pub file_panels: Vec<PluginFilePanel>,
 }
 
 /// Structured non-fatal or fatal diagnostic emitted by the compatibility runtime.
@@ -346,6 +396,9 @@ pub struct PanelRenderInput {
     #[serde(default)]
     pub current_screen: Option<(String, BTreeMap<String, String>)>,
     pub browser_available: bool,
+    /// Set for a file panel only.
+    #[serde(default)]
+    pub file: Option<FilePanelInput>,
 }
 
 impl PanelRenderInput {
@@ -362,6 +415,7 @@ impl PanelRenderInput {
             layout: PanelLayout::default(),
             current_screen: None,
             browser_available: true,
+            file: None,
         }
     }
 }
@@ -437,6 +491,12 @@ pub enum PluginUiEvent {
     },
     PanelRendered {
         tree: NeutralUiTree,
+    },
+    /// A file panel called its tab's `setModified` or `setTitle`. An empty title resets it.
+    FileTabChanged {
+        tab_id: String,
+        modified: Option<bool>,
+        title: Option<String>,
     },
     OpenScreenRequested {
         screen_id: String,
@@ -628,6 +688,11 @@ impl AgentEventSink {
 pub enum RpcOutput {
     Json(Option<Value>),
     Binary(Vec<u8>),
+    /// A file's contents: the object `stat` with the bytes as `bytes`.
+    File {
+        bytes: Vec<u8>,
+        stat: Value,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -829,6 +894,22 @@ pub trait PluginClientHost: Send + Sync + 'static {
     fn subscribe_agent_timeline(&self, _operation_id: u64, _agent_id: &str, events: RpcEventSink) {
         events.send(RpcSubscriptionEvent::Closed(Some(
             "Agent timelines are unavailable".into(),
+        )));
+    }
+
+    fn file_request(
+        &self,
+        _request: PluginFileRequest,
+        completion: HostCompletion<Result<RpcOutput, HostCallError>>,
+    ) {
+        completion.complete(Err(HostCallError::new("Files are unavailable")));
+    }
+
+    /// Stream the daemon's versions of one file, the current one first, until
+    /// [`Self::cancel_rpc`].
+    fn watch_file(&self, _operation_id: u64, _target: PluginFileTarget, events: RpcEventSink) {
+        events.send(RpcSubscriptionEvent::Closed(Some(
+            "Files are unavailable".into(),
         )));
     }
 

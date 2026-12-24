@@ -57,7 +57,7 @@ pub(super) fn segments<T: Copy + Eq + 'static, const N: usize>(
         }))
 }
 
-pub(super) fn chat_page(state: &State, t: &Theme) -> El {
+pub(super) fn chat_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let s = &state.settings;
     let lang = s.lang();
     let shortcut = segments(
@@ -237,7 +237,8 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         |state, value| update_settings(state, |s| s.service_url_behavior = value),
         t,
     );
-    page("settings-chat", tr(lang, "チャットとペイン"), None, t)
+    let files = crate::file_panels::settings(state, t, kit, layer);
+    let content = page("settings-chat", tr(lang, "チャットとペイン"), None, t)
         .child(section("settings-sending", tr(lang, "送信"), t).child(card(
             "settings-sending-card",
             vec![
@@ -285,7 +286,17 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
                 ])
                 .collect(),
             t,
-        )))
+        )));
+    if files.is_empty() {
+        return content;
+    }
+    content.child(
+        section("settings-files", tr(lang, "ファイル"), t).child(card(
+            "settings-files-card",
+            files,
+            t,
+        )),
+    )
 }
 
 #[cfg(test)]

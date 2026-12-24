@@ -11,6 +11,7 @@ name = "paseo_plugin_ui"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = "0.23"
 boa_engine = { workspace = true }
 boa_gc = "=0.22.0"
 paseo-plugin-compiler = { path = "../plugin-compiler" }

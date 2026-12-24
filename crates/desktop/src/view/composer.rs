@@ -2458,6 +2458,7 @@ mod tests {
                 attachment_sources: vec![source.clone()],
                 composer_pills: vec![],
                 composer: Default::default(),
+                file_panels: Default::default(),
             });
         let lookup =
             |state: &State, id| super::attachment_icon(state, "tracker", id, "Tasks").cloned();

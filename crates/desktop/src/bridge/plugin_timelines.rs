@@ -10,7 +10,7 @@ use paseo_plugin_ui::{HostCompletion, RpcEventSink};
 use paseo_protocol::FetchAgentTimelineRequestPayload;
 use serde_json::json;
 
-const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+pub(super) const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
 pub(crate) enum PluginTimelineCommand {
     Subscribe {
@@ -29,6 +29,8 @@ pub(crate) enum PluginTimelineCommand {
     },
     /// Reports the host's terminals from now on.
     ObserveTerminals(Sender<PluginPanelCommand>),
+    /// Files have a connection of their own: a large one would hold up the streams.
+    File(PluginFileCommand),
 }
 
 struct Stream {
@@ -55,6 +57,8 @@ struct Timelines {
     terminals: Option<Sender<PluginPanelCommand>>,
     /// This connection's terminal subscription, with its host-assigned id on an owned one.
     terminals_subscription: Option<Option<String>>,
+    /// Started when a plugin first opens a file.
+    files: Option<tokio_mpsc::UnboundedSender<PluginFileCommand>>,
 }
 
 pub(super) fn spawn(
@@ -70,6 +74,7 @@ pub(super) fn spawn(
             restoring: false,
             terminals: None,
             terminals_subscription: None,
+            files: None,
         }
         .run(commands),
     );
@@ -128,7 +133,16 @@ impl Timelines {
                     self.subscribe_missing().await;
                 }
             }
+            PluginTimelineCommand::File(command) => {
+                let files = self
+                    .files
+                    .get_or_insert_with(|| plugin_files::spawn(self.connector.clone()));
+                let _ = files.send(command);
+            }
             PluginTimelineCommand::Cancel { operation_id } => {
+                if let Some(files) = &self.files {
+                    let _ = files.send(PluginFileCommand::Cancel { operation_id });
+                }
                 let Some(stream) = self.streams.remove(&operation_id) else {
                     return;
                 };
@@ -367,7 +381,7 @@ fn terminal_entities(host: &str, terminals: Vec<paseo_protocol::TerminalListItem
         .collect()
 }
 
-async fn next_message(
+pub(super) async fn next_message(
     client: &mut Option<DaemonClient>,
 ) -> Result<SessionOutboundMessage, ClientError> {
     match client {

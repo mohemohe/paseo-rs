@@ -699,18 +699,21 @@ pub(crate) fn sync_plugin_text_inputs(
 ) {
     let mut seen = BTreeSet::new();
     for runtime in snapshots {
-        for panel in &runtime.panels {
-            if let Some(tree) = &panel.tree {
-                sync_plugin_text_inputs_node(
-                    &tree.root,
-                    &runtime.plugin_id,
-                    &panel.panel_id,
-                    tree.revision,
-                    "",
-                    &mut seen,
-                    inputs,
-                );
-            }
+        let panels = runtime.panels.iter().filter_map(|panel| {
+            let tree = panel.tree.as_ref()?;
+            Some((&panel.panel_id, tree))
+        });
+        let files = runtime.file_panels.trees.values().flatten();
+        for (panel_id, tree) in panels.chain(files.map(|tree| (&tree.panel_id, &**tree))) {
+            sync_plugin_text_inputs_node(
+                &tree.root,
+                &runtime.plugin_id,
+                panel_id,
+                tree.revision,
+                "",
+                &mut seen,
+                inputs,
+            );
         }
     }
     inputs.retain(|key, _| seen.contains(key));

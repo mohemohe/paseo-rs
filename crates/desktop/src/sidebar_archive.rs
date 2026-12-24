@@ -58,7 +58,7 @@ impl Target {
             unsaved: state
                 .files
                 .iter()
-                .filter(|((workspace, _), file)| workspace == &row.id && file.dirty())
+                .filter(|((workspace, _), file)| workspace == &row.id && file.unsaved())
                 .map(|((_, path), _)| path.clone())
                 .collect(),
             id: row.id.clone(),

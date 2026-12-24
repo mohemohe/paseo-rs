@@ -33,6 +33,7 @@ mod editors;
 mod explorer;
 mod external_links;
 mod file_links;
+mod file_panels;
 mod find;
 mod forge_url;
 mod host_appearance;

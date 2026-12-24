@@ -2618,6 +2618,7 @@ fn finish_timeline_file(state: &mut State, link: TimelineLink) {
         && link.action.opens()
         && let Some(resolved) = link.resolved.as_deref()
         && file_links::unreadable_for_file_tab(resolved, crate::bridge::MAX_DISPLAY_BYTES)
+        && !state.plugin_opens_file(&link.path)
     {
         open_file_external(state, link.path.clone(), link.cwd.as_deref());
         return;

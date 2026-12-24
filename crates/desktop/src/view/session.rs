@@ -3849,6 +3849,7 @@ mod tests {
             attachment_sources: Vec::new(),
             composer_pills: Vec::new(),
             composer: Default::default(),
+            file_panels: Default::default(),
         }];
         let entry = TimelineEntry {
             id: "p1".into(),

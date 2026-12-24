@@ -912,6 +912,7 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         timeline: Default::default(),
         composer_pills: vec![],
         composer: Default::default(),
+        file_panels: Default::default(),
         attachment_sources: vec![],
     }];
     (s, rx)

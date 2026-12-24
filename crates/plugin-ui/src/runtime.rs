@@ -57,6 +57,7 @@ pub(crate) enum RenderTarget {
     WorkspaceRowBadgeItem(String),
     SettingsScreen(String),
     Composer(ComposerSurface),
+    FilePanel(String),
 }
 
 /// Keeps one agent's icon, item and popovers in separate component instances.
@@ -102,6 +103,7 @@ pub(crate) enum WorkerCommand {
         respond: Sender<Result<(), PluginError>>,
     },
     UnmountPanel(u64),
+    CloseFilePanel(u64),
     SettingsChanged(String),
     Entities(Arc<crate::PluginEntities>),
     SetLocale {
@@ -315,6 +317,22 @@ impl PluginUiRuntime {
     ) -> Result<NeutralUiTree, PluginError> {
         input.location = composer_location(surface);
         self.render_component(RenderTarget::Composer(surface.clone()), input)
+    }
+
+    /// One instance per tab: `input.file` names the tab and its file.
+    pub fn render_file_panel(
+        &self,
+        panel_id: &str,
+        mut input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        input.location = "file".into();
+        self.render_component(RenderTarget::FilePanel(panel_id.to_owned()), input)
+    }
+
+    /// Unmounts a file panel whose tab was closed: unlike one that another panel replaces with
+    /// [`Self::unmount_workspace_panel`], it writes nothing any more.
+    pub fn close_file_panel(&self, instance_id: u64) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::CloseFilePanel(instance_id))
     }
 
     pub fn unmount_screen(&self, instance_id: u64) -> Result<(), PluginError> {
@@ -662,6 +680,11 @@ fn worker_main(
             WorkerCommand::UnmountPanel(id) => {
                 worker.state.0.borrow_mut().unmount_instance(id);
             }
+            WorkerCommand::CloseFilePanel(id) => {
+                let mut state = worker.state.0.borrow_mut();
+                state.closed_file_tabs.insert(id);
+                state.unmount_instance(id);
+            }
             WorkerCommand::SettingsChanged(id) => {
                 worker.state.0.borrow_mut().settings_changed(&id);
                 worker.render_dirty_instances(false);
@@ -994,6 +1017,22 @@ impl ClientWorker {
                         None,
                     )
                 }
+                RenderTarget::FilePanel(id) => {
+                    let mut panels = state.file_panels.values();
+                    let panel = panels
+                        .find(|panel| panel.metadata.id == *id && input.file.is_some())
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown file panel {id:?}"),
+                        })?;
+                    // Input text and events are addressed by this ID, so tabs do not share one.
+                    let tab = file_tab(&input).unwrap_or_default();
+                    (
+                        format!("file:{id}:{tab}"),
+                        panel.registration_id,
+                        panel.component.clone(),
+                        None,
+                    )
+                }
                 RenderTarget::SettingsScreen(id) => {
                     let screen = state
                         .settings_screens
@@ -1018,7 +1057,8 @@ impl ClientWorker {
                         && (surface
                             || (instance.input.workspace_id == input.workspace_id
                                 && instance.input.agent_id == input.agent_id
-                                && instance.input.location == input.location))
+                                && instance.input.location == input.location
+                                && file_tab(&instance.input) == file_tab(&input)))
                         && timeline.as_ref().is_none_or(|(item, _)| {
                             instance.timeline.as_ref().is_some_and(|(old, _)| {
                                 old.item_id == item.item_id && old.agent_id == item.agent_id
@@ -1074,14 +1114,17 @@ impl ClientWorker {
         let mut result = self.render_instance(instance_id, false);
         // An async device migration can settle during the render's job pump.
         // Publish its result without waiting for an unrelated UI event.
-        if result.is_ok()
-            && self
-                .state
-                .0
-                .borrow_mut()
-                .dirty_instances
-                .remove(&instance_id)
-        {
+        for _ in 0..NESTED_UPDATE_LIMIT {
+            if result.is_err()
+                || !self
+                    .state
+                    .0
+                    .borrow_mut()
+                    .dirty_instances
+                    .remove(&instance_id)
+            {
+                break;
+            }
             result = self.render_instance(instance_id, false);
         }
         // Failed first renders and timeline fallbacks leave the host without a tree.
@@ -1146,7 +1189,14 @@ impl ClientWorker {
                 .map(|r| r.kind)
         };
         let composer = composer.map(|surface| (instance_id, surface));
-        let props = create_panel_props(&input, timeline, kind, composer, &mut self.context);
+        let context = &mut self.context;
+        let props = create_panel_props(&input, timeline, kind, composer, context);
+        let props = props.and_then(|props| {
+            if let Some(file) = &input.file {
+                crate::file_panel::extend_props(&props, file, instance_id, context)?;
+            }
+            Ok(props)
+        });
         let call_result = props.and_then(|props| {
             component.call(&JsValue::undefined(), &[props.into()], &mut self.context)
         });
@@ -1386,28 +1436,48 @@ impl ClientWorker {
         &mut self,
         subscription: bool,
     ) -> (BTreeMap<u64, NeutralUiTree>, BTreeMap<u64, PluginError>) {
-        let dirty = {
-            let mut state = self.state.0.borrow_mut();
-            std::mem::take(&mut state.dirty_instances)
-        };
         let mut rendered = BTreeMap::new();
         let mut failures = BTreeMap::new();
-        for instance_id in dirty {
-            match self.render_instance(instance_id, subscription) {
-                Ok(tree) => {
-                    rendered.insert(instance_id, tree);
-                }
-                Err(error) => {
-                    record_error(
-                        &self.state,
-                        PluginUiDiagnosticKind::Render,
-                        "reactive workspace panel render",
-                        &error,
-                    );
-                    self.clear_failed_item(instance_id);
-                    failures.insert(instance_id, error);
+        // An effect may set state, which asks for another render of its own.
+        for _ in 0..NESTED_UPDATE_LIMIT {
+            let dirty = {
+                let mut state = self.state.0.borrow_mut();
+                std::mem::take(&mut state.dirty_instances)
+            };
+            if dirty.is_empty() {
+                return (rendered, failures);
+            }
+            for instance_id in dirty {
+                match self.render_instance(instance_id, subscription) {
+                    Ok(tree) => {
+                        failures.remove(&instance_id);
+                        rendered.insert(instance_id, tree);
+                    }
+                    Err(error) => {
+                        record_error(
+                            &self.state,
+                            PluginUiDiagnosticKind::Render,
+                            "reactive workspace panel render",
+                            &error,
+                        );
+                        self.clear_failed_item(instance_id);
+                        rendered.remove(&instance_id);
+                        failures.insert(instance_id, error);
+                    }
                 }
             }
+        }
+        let endless = !std::mem::take(&mut self.state.0.borrow_mut().dirty_instances).is_empty();
+        if endless {
+            record_error(
+                &self.state,
+                PluginUiDiagnosticKind::Render,
+                "reactive workspace panel render",
+                &PluginError::job(
+                    "reactive workspace panel render",
+                    "Maximum update depth exceeded",
+                ),
+            );
         }
         (rendered, failures)
     }
@@ -2042,6 +2112,14 @@ pub(crate) fn rpc_js_value(
         RpcOutput::Binary(_) => Err(JsNativeError::typ()
             .with_message("unexpected binary RPC output")
             .into()),
+        RpcOutput::File { bytes, stat } => {
+            let bytes = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, context)?;
+            let file = JsValue::from_json(&stat, context)?;
+            if let Some(file) = file.as_object() {
+                file.create_data_property_or_throw(js_string!("bytes"), bytes, context)?;
+            }
+            Ok(file)
+        }
         RpcOutput::Json(value) => match schema
             .validate_input(value.as_ref())
             .map_err(|message| JsNativeError::typ().with_message(message))?
@@ -2110,6 +2188,10 @@ fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
             }
         }
     }
+}
+
+fn file_tab(input: &PanelRenderInput) -> Option<&str> {
+    input.file.as_ref().map(|file| file.tab_id.as_str())
 }
 
 fn create_panel_props(
@@ -2459,6 +2541,8 @@ fn composer_callback(callback: ComposerCallback, instance_id: u64) -> NativeFunc
 
 /// Upstream `PILL_ICON_SIZE`.
 const COMPOSER_PILL_ICON_SIZE: u32 = 14;
+/// How often effects may ask for another render in a row, as React allows.
+const NESTED_UPDATE_LIMIT: usize = 50;
 
 /// Tells the host to show or hide the popover that belongs to a mounted composer surface.
 fn request_composer_popover(

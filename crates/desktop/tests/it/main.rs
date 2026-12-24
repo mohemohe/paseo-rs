@@ -28,6 +28,7 @@ mod live_e2e_tests;
 mod owned_subscriptions;
 mod permission_detail;
 mod plugin_e2e_tests;
+mod plugin_file_panel_e2e;
 #[cfg(debug_assertions)]
 mod plugin_greeting;
 mod plugin_panel;

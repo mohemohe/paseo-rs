@@ -210,6 +210,7 @@ fn composer_tracks_scene(state: &mut State) {
         attachment_sources: Vec::new(),
         timeline: Default::default(),
         composer: Default::default(),
+        file_panels: Default::default(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -707,6 +708,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         timeline: Default::default(),
         composer_pills: Vec::new(),
         composer: Default::default(),
+        file_panels: Default::default(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
 }
@@ -884,6 +886,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         timeline: Default::default(),
         composer_pills: vec![],
         composer: Default::default(),
+        file_panels: Default::default(),
     }];
 }
 
@@ -1177,6 +1180,7 @@ fn command_center_plugins(state: &mut State) {
         attachment_sources: vec![],
         composer_pills: vec![],
         composer: Default::default(),
+        file_panels: Default::default(),
         timeline: Default::default(),
     }];
 }
@@ -1508,6 +1512,7 @@ fn sidebar_badges(state: &mut State) {
         timeline: Default::default(),
         composer_pills: Vec::new(),
         composer: Default::default(),
+        file_panels: Default::default(),
     }];
 }
 
@@ -2179,6 +2184,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-tracks", composer_tracks_scene),
     ("composer-plugin-popover", composer_plugin_popover_scene),
     ("composer-plugin-tooltip", composer_plugin_tooltip_scene),
+    ("file-panel-picker", crate::file_panels::scene),
     ("composer-subagents", composer_subagents_scene),
     ("composer-queue", composer_queue_scene),
     ("composer-provider-switch", |state| {

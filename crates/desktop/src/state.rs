@@ -1690,6 +1690,7 @@ pub struct PluginRuntimeSnapshot {
     pub attachment_sources: Vec<paseo_plugin_ui::AttachmentSourceContribution>,
     pub composer_pills: Vec<ComposerPillContribution>,
     pub composer: crate::plugin_composer::ComposerSnapshot,
+    pub file_panels: crate::file_panels::FilePanelsSnapshot,
 }
 
 /// State backing the local-plugin counter workspace panel.
@@ -2323,6 +2324,7 @@ pub struct State {
     )>,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
+    pub(crate) file_panels: crate::file_panels::FilePanels,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
@@ -2832,6 +2834,7 @@ impl Default for State {
             plugin_navigation: std::cell::RefCell::new((true, None, BTreeSet::new())),
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
+            file_panels: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
@@ -3361,6 +3364,7 @@ impl State {
         self.plugin_compact.set(false);
         self.close_plugin_pill();
         self.plugin_pills.reset();
+        self.reset_file_panels();
         self.plugin_runtime_snapshots.clear();
         self.plugin_surfaces.clear();
         self.plugin_back_stack.clear();
@@ -4111,6 +4115,7 @@ impl State {
             }
             self.plugin_runtime_snapshots = snapshots;
             self.reconcile_plugin_pill();
+            self.reconcile_file_panels();
             crate::plugin_view::sync_plugin_text_inputs(
                 &self.plugin_runtime_snapshots,
                 &mut self.plugin_text_inputs,
@@ -8083,7 +8088,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
     if target == state.active_host {
         return;
     }
-    if state.files.values().any(file_tab::Model::dirty) {
+    if state.files.values().any(file_tab::Model::unsaved) {
         let lang = state.settings.lang();
         state.visible_error = Some(VisibleError {
             title: tr(lang, "未保存の変更").to_owned(),
@@ -8933,7 +8938,7 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// tab it was opened from, or to its neighbor.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     if let WorkspaceTab::File { path } = tab
-        && state.file_tab(path).is_some_and(file_tab::Model::dirty)
+        && state.file_tab(path).is_some_and(file_tab::Model::unsaved)
     {
         state.request_file_discard(path);
         return;

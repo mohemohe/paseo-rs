@@ -1438,6 +1438,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
             BridgeEvent::OpenPluginScreen(route) => state.open_plugin_screen(route),
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
+            BridgeEvent::PluginFileTab(update) => state.apply_file_tab_update(update),
             BridgeEvent::OpenPluginSettings {
                 plugin_id,
                 screen_id,

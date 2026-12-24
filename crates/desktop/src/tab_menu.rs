@@ -118,7 +118,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
     let dirty_files: Vec<_> = tabs
         .iter()
         .filter_map(|tab| match tab {
-            Slot::Other(WorkspaceTab::File { path }) if s.file_tab(path)?.dirty() => {
+            Slot::Other(WorkspaceTab::File { path }) if s.file_tab(path)?.unsaved() => {
                 Some(path.as_str())
             }
             _ => None,
@@ -444,8 +444,13 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
     s.sync_composer_owner();
 }
 
+pub(crate) fn dismiss(s: &mut State) {
+    s.tab_actions.menu = None;
+}
+
 pub(crate) fn open(s: &mut State, slot: Slot, point: PointerPress) {
     s.open_menu = None;
+    s.file_panels.open_with = false;
     s.tab_actions.menu = Some((s.selected_workspace.clone(), slot, point));
 }
 
@@ -502,7 +507,7 @@ impl QuitGuard {
     }
 
     pub(crate) fn publish(&mut self, files: &crate::state::file_tab::Files) -> usize {
-        let count = files.values().filter(|file| file.dirty()).count();
+        let count = files.values().filter(|file| file.unsaved()).count();
         if count > self.local {
             self.total.fetch_add(count - self.local, Ordering::Relaxed);
         } else if count < self.local {
@@ -652,6 +657,7 @@ fn confirmation_dialog(
 
 pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = s.settings.lang();
+    crate::file_panels::picker(s, t, kit, layer);
     if let Some((ws, _, warning)) = &s.tab_actions.confirm
         && ws == &s.selected_workspace
     {
@@ -785,6 +791,12 @@ pub(crate) fn wrap(
                         }),
                 )
                 .separator();
+        }
+        if let Slot::Other(WorkspaceTab::File { path }) = slot
+            && let key = pane_key(pane, "tab-menu-open-with")
+            && let Some(item) = crate::file_panels::open_with(s, path, &key, t)
+        {
+            menu = menu.item(item).separator();
         }
         if let Some(id) = pane
             && s.can_maximize_pane()

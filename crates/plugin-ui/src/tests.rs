@@ -515,7 +515,7 @@ fn stale_revisions_are_rejected_and_shutdown_is_idempotent() {
     assert!(runtime.contributions().command_center_items.is_empty());
 }
 
-fn synthetic_bundle(source: &str) -> ClientPluginBundle {
+pub(crate) fn synthetic_bundle(source: &str) -> ClientPluginBundle {
     ClientPluginBundle {
         plugin_id: "synthetic".to_owned(),
         client: RuntimeModuleGraph {

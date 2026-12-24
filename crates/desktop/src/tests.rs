@@ -1338,6 +1338,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-tracks",
             "composer-plugin-popover",
             "composer-plugin-tooltip",
+            "file-panel-picker",
             "composer-subagents",
             "composer-queue",
             "composer-provider-switch",
@@ -1470,7 +1471,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         let setup_tab = matches!(name, "setup-completed" | "setup-failed");
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
-        let file_tab = matches!(name, "file-tab" | "quit-unsaved");
+        let file_tab = matches!(name, "file-tab" | "quit-unsaved" | "file-panel-picker");
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
             !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "browser"),
@@ -1529,6 +1530,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-plugin-tooltip" => {
                 assert!(rt.find("composer-plugin-pill-checks-tps-tooltip").is_some());
             }
+            "file-panel-picker" => assert!(rt.find("file-panel-use").is_some()),
             "composer-subagents" => {
                 assert!(rt.find("provider-row-research").is_some());
                 assert!(rt.find("subagents-archive-finished").is_some());
@@ -6557,6 +6559,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),
+        file_panels: Default::default(),
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);

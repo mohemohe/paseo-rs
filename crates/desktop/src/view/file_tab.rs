@@ -2,6 +2,7 @@
 use crate::i18n::{Lang, tr};
 use crate::{
     State, icons,
+    plugin_view::{PluginPalette, panel_error, render_panel_tree},
     state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
     theme::{Theme, type_scale},
     view::{ScrollBarExt, action_button, pane_key},
@@ -20,6 +21,26 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     let Some(file) = state.file_tab(path) else {
         return body;
     };
+    if let Some((plugin_id, tree)) = state.plugin_file_view(path) {
+        return body.child(match tree {
+            Some(Ok(tree)) => render_panel_tree(
+                state,
+                tree,
+                plugin_id,
+                &PluginPalette::new(t),
+                &pane_key(id, "file-panel-plugin"),
+            ),
+            Some(Err(error)) => text(panel_error(lang, error))
+                .padding(16.)
+                .font(type_scale::base())
+                .color(t.status_danger)
+                .wrap(),
+            None => text(tr(lang, "読み込み中..."))
+                .padding(16.)
+                .font(type_scale::base())
+                .color(t.foreground_muted),
+        });
+    }
     let mut toolbar = row()
         .w_full()
         .px(12.)

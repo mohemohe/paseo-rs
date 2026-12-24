@@ -14,6 +14,9 @@
 mod bundle;
 #[cfg(test)]
 mod composer_tests;
+mod file_panel;
+#[cfg(test)]
+mod file_panel_tests;
 mod host;
 mod loader;
 mod render;
@@ -31,14 +34,15 @@ pub use schema::PluginSchemaShape;
 pub use types::{
     AgentEventSink, AgentListInvocation, AttachmentSourceContribution,
     CommandCenterItemContribution, ComposerPillBehavior, ComposerPillContribution,
-    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, HostCallError, HostCompletion,
-    HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
+    ComposerPillMenuEntry, ComposerSurface, ConsoleStream, FilePanelInput, HostCallError,
+    HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
     PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
-    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginIcon,
-    PluginLegacySidebarItem, PluginScreen, PluginSidebarFooterItem, PluginSidebarHeaderItem,
-    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
-    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
+    PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginFilePanel,
+    PluginFileRequest, PluginFileTarget, PluginIcon, PluginLegacySidebarItem, PluginScreen,
+    PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginUiDiagnostic, PluginUiDiagnosticKind,
+    PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, TimelineRenderInput,
+    TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

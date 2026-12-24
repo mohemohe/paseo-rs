@@ -1,6 +1,9 @@
 //! Workspace-relative file buffers. Only the tab identity goes into the layout.
 use super::{ActiveTab, Page, State, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab};
-use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
+use crate::bridge::{
+    BINARY, BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES,
+};
+use crate::file_panels::{FileKind, unread_kind};
 use crate::i18n::{LangHandle, tr};
 use crate::preferences::OpenSource;
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
@@ -207,7 +210,7 @@ pub(crate) struct Model {
     /// A line range from a link, selected once the content arrives.
     pending_line: Option<(u64, u64)>,
     /// The lines of the link that opened the tab last, for the editor button.
-    opened_lines: Option<(u64, u64)>,
+    pub(crate) opened_lines: Option<(u64, u64)>,
     /// Opened from a timeline link: a file the tab cannot display opens in the preferred editor.
     from_timeline_link: bool,
     unreadable: bool,
@@ -215,6 +218,8 @@ pub(crate) struct Model {
     pub(crate) viewport: Rc<Cell<Option<FileViewport>>>,
     /// A line link's scroll target waiting for the source panel to lay out.
     scroll_target: Option<ScrollTarget>,
+    /// Which panel shows the file.
+    pub(crate) panel: crate::file_panels::TabPanel,
 }
 
 impl Model {
@@ -237,6 +242,19 @@ impl Model {
                 .base
                 .as_ref()
                 .is_some_and(|(_, text)| *text != self.edit.text)
+    }
+
+    /// Edits closing the tab would lose, of this editor or of a plugin's panel.
+    pub(crate) fn unsaved(&self) -> bool {
+        self.dirty() || self.panel.modified()
+    }
+
+    /// How the daemon addresses the file.
+    pub(crate) fn target(&self) -> paseo_plugin_ui::PluginFileTarget {
+        paseo_plugin_ui::PluginFileTarget {
+            cwd: self.cwd.clone(),
+            path: self.path.clone(),
+        }
     }
 
     pub(crate) fn saving(&self) -> bool {
@@ -395,6 +413,7 @@ impl Model {
         match result {
             Ok(FileReply::Content(file)) => {
                 self.unreadable = false;
+                self.panel.kind = Some(FileKind::Text);
                 self.image = None;
                 self.load(
                     Stamp {
@@ -406,6 +425,7 @@ impl Model {
             }
             Ok(FileReply::Image(file)) => {
                 self.unreadable = false;
+                self.panel.kind = Some(FileKind::Image);
                 if self.dirty() && !self.reloading {
                     self.conflict = Some(Conflict::Changed(None));
                     self.reloading = false;
@@ -434,6 +454,8 @@ impl Model {
             }
             Ok(FileReply::ReadOnly(message)) => {
                 self.unreadable = true;
+                let binary = message == tr(self.lang.get(), BINARY);
+                self.panel.kind = Some(unread_kind(&self.path, binary));
                 if self.dirty() && !self.reloading {
                     self.conflict = Some(Conflict::Changed(None));
                 } else {
@@ -538,7 +560,7 @@ impl State {
             })
             .filter(|shown| {
                 self.file_tab(shown)
-                    .is_none_or(|file| !file.dirty() && !file.saving())
+                    .is_none_or(|file| !file.unsaved() && !file.saving())
             });
         self.open_file_tab(path);
         if let Some(shown) = preview {
@@ -606,7 +628,7 @@ impl State {
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
         // The external editor opens files on this machine; a remote host's path must stay in the tab.
-        let local = self.row_actions.local;
+        let local = self.row_actions.local && !self.plugin_opens_file(path);
         let mut external = false;
         if let Some(file) = self
             .files
@@ -614,6 +636,7 @@ impl State {
         {
             file.from_timeline_link = timeline_link;
             file.opened_lines = line;
+            file.panel.opened(line.is_some());
             if !was_active {
                 // Rune discards a hidden tab's scroll state, so the last measurement is stale.
                 file.viewport.set(None);
@@ -884,7 +907,7 @@ impl State {
                 external = Some(file.path.clone());
             }
         }
-        if let Some(path) = external {
+        if let Some(path) = external.filter(|path| !self.plugin_opens_file(path)) {
             crate::sidebar_actions::open_file_external(self, path, None);
         }
         self.quit_guard.publish(&self.files);

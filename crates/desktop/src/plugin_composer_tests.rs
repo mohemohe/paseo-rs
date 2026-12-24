@@ -81,6 +81,7 @@ fn snapshot(pills: Vec<ComposerPillContribution>) -> PluginRuntimeSnapshot {
         attachment_sources: Vec::new(),
         composer_pills: pills,
         composer: ComposerSnapshot::default(),
+        file_panels: Default::default(),
     }
 }
 

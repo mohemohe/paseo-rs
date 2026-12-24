@@ -288,6 +288,11 @@ pub fn open_timeline_link_at(
     crate::sidebar_actions::open_timeline_link_at(state, server_id, target, cwd);
 }
 
+/// Opens a file of the selected workspace, as a click on it does.
+pub fn open_file_tab(state: &mut State, path: &str) {
+    state.open_file_tab(path);
+}
+
 /// The loaded text of the selected workspace's open file tab, when it has loaded.
 pub fn file_tab_text(state: &State, path: &str) -> Option<String> {
     state

@@ -322,6 +322,7 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         attachment_sources: Vec::new(),
         composer_pills: Vec::new(),
         composer: Default::default(),
+        file_panels: Default::default(),
     }];
     let mut rt = runtime(state);
     let key = "workspace-ws-paseo-plugin-status-state-0";
