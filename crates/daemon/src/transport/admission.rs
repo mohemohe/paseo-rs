@@ -116,6 +116,38 @@ pub(super) fn headers(request: &HandshakeRequest) -> BTreeMap<String, String> {
     headers
 }
 
+/// Whether the client surely runs on this computer. Behind a proxy it can be anywhere.
+pub(super) fn from_this_computer(peer: Peer, headers: &BTreeMap<String, String>) -> bool {
+    const FORWARDED: [&str; 5] = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+    ];
+    let loopback = |ip: IpAddr| ip.to_canonical().is_loopback();
+    match peer {
+        Peer::LocalIpc => true,
+        Peer::Relay => false,
+        Peer::Ip(ip) => {
+            let forwarded = |name: &&str| {
+                headers
+                    .get(*name)
+                    .is_some_and(|value| !value.trim().is_empty())
+            };
+            let host = headers.get("host").is_none_or(|host| {
+                let name = match host.trim().strip_prefix('[') {
+                    Some(rest) => rest.split(']').next(),
+                    None => host.trim().split(':').next(),
+                };
+                let name = name.unwrap_or_default();
+                name.eq_ignore_ascii_case("localhost") || name.parse().is_ok_and(loopback)
+            });
+            loopback(ip) && host && !FORWARDED.iter().any(forwarded)
+        }
+    }
+}
+
 /// What the plugins read about a connection.
 fn describe(peer: Peer, headers: &BTreeMap<String, String>) -> Value {
     let mut connection = json!({

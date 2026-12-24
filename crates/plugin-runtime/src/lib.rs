@@ -37,10 +37,10 @@ pub use error::PluginError;
 pub use jobs::PluginJobExecutor;
 pub use logging::{PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream};
 pub use protocol::{
-    LifecycleCapabilities, LifecycleReply, PLUGIN_HOST_PROTOCOL, PluginHostCommand,
-    PluginHostEvent, PluginOutput, PluginProviderInstallationMetadata, PluginProviderMetadata,
-    PluginTunnelProviderMetadata, PluginUsageSourceMetadata, WorktreeManagerCapabilities,
-    WorktreeManagerMethod,
+    LifecycleCapabilities, LifecycleReply, PLUGIN_HOST_PROTOCOL,
+    PluginAuthenticationSourceMetadata, PluginHostCommand, PluginHostEvent, PluginOutput,
+    PluginProviderInstallationMetadata, PluginProviderMetadata, PluginTunnelProviderMetadata,
+    PluginUsageSourceMetadata, WorktreeManagerCapabilities, WorktreeManagerMethod,
 };
 pub use runtime::{
     LifecycleTarget, PLUGIN_JSON_DEPTH_LIMIT, PLUGIN_JSON_SERIALIZED_SIZE_LIMIT,

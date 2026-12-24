@@ -87,6 +87,7 @@ mod paseo_tools_workspaces;
 mod paseo_worktree;
 mod plugin_access;
 mod plugin_agent_launch;
+mod plugin_authentication;
 mod plugin_catalog;
 mod plugin_lifecycle_hooks;
 mod plugin_management;

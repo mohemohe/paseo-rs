@@ -37,9 +37,16 @@ impl RuntimePluginBundle {
         };
         let requires_node = bundled
             || server.modules.values().any(|module| {
-                // Only the Node host answers usage and provider calls.
-                module.source.contains("registerUsageSource")
-                    || module.source.contains("registerProvider")
+                // Only the Node host answers usage, provider and authentication calls. The
+                // last may be reached through a variable, so its name alone decides.
+                [
+                    "registerUsageSource",
+                    "registerProvider",
+                    "registerAuthenticationSource",
+                    "authentication",
+                ]
+                .iter()
+                .any(|call| module.source.contains(call))
                     || module.resolved_imports.values().any(|target| match target {
                         RuntimeModuleSpecifier::Host(specifier) => {
                             is_node_host_specifier(specifier)
@@ -244,6 +251,7 @@ fn is_node_host_specifier(specifier: &str) -> bool {
             "@getpaseo/plugin/server"
                 | "@getpaseo/plugin/server/provider"
                 | "@getpaseo/plugin/server/usage"
+                | "@getpaseo/plugin/server/authentication"
                 | "@getpaseo/plugin/server/acp"
         )
         || matches!(

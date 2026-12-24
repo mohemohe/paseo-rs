@@ -26,6 +26,7 @@ use super::subscriptions::Events;
 use super::supervisor::{Host, InstallationCall, Process, needed};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 use crate::router::SessionContext;
+use crate::services::authentication::AuthenticationService;
 use crate::services::usage::plugin_sources::PluginUsageSource;
 
 mod agent_tools;
@@ -231,6 +232,7 @@ pub(crate) struct PluginRuntimeController {
     /// Receives the ID and reason of each running plugin that exits on its own.
     exits: mpsc::UnboundedSender<(String, String)>,
     pub(super) required: required::RequiredPlugins,
+    pub(super) authentication: AuthenticationService,
 }
 
 impl Default for PluginRuntimeController {
@@ -271,6 +273,7 @@ impl PluginRuntimeController {
             inflight_starts: InFlightStartTracker::default(),
             exits,
             required: Default::default(),
+            authentication: Default::default(),
         }
     }
 
@@ -381,10 +384,13 @@ impl PluginRuntimeController {
         .and_then(|result| result);
 
         let started = match compiled {
-            Ok((Some(bundle), catalog)) => self
-                .start_worker(bundle)
-                .await
-                .map(|worker| (Some(worker), catalog)),
+            Ok((Some(bundle), catalog)) => match self.start_worker(bundle).await {
+                Ok(worker) => self
+                    .register_authentication(plugin_id, &worker, source_path)
+                    .await
+                    .map(|()| (Some(worker), catalog)),
+                Err(error) => Err(error),
+            },
             Ok((None, catalog)) => Ok((None, catalog)),
             Err(error) => Err(error),
         };
@@ -429,6 +435,46 @@ impl PluginRuntimeController {
         }
     }
 
+    /// Offers the accounts that the plugin signs in to. If it may not, it stops.
+    async fn register_authentication(
+        &self,
+        plugin_id: &str,
+        worker: &Worker,
+        directory: &Path,
+    ) -> Result<(), String> {
+        let Worker::Process(process) = worker else {
+            return Ok(());
+        };
+        let Some((run, sources)) = process.authentication_sources(plugin_id) else {
+            return Ok(());
+        };
+        let register = async {
+            for own in sources {
+                let (mut source, binding) = (own.source, own.credential_binding_key);
+                if let Some(path) = source.icon.take() {
+                    let directory = directory.to_path_buf();
+                    let icon =
+                        tokio::task::spawn_blocking(move || super::icon::read(&directory, &path));
+                    source.icon = Some(icon.await.map_err(|error| error.to_string())??);
+                }
+                let port = process.authentication_port(&source.id);
+                self.authentication.register(&run, source, binding, port)?;
+            }
+            Ok(())
+        };
+        let result = register.await;
+        if result.is_err() || process.failure().is_some() || process.finished() {
+            self.authentication.unregister(&run);
+        }
+        if result.is_err() {
+            let deadline = Instant::now() + self.shutdown_timeout;
+            let _ = self
+                .shutdown_worker(plugin_id, worker.clone(), deadline)
+                .await;
+        }
+        result
+    }
+
     async fn start_worker(&self, bundle: RuntimePluginBundle) -> Result<Worker, String> {
         if *self.shutting_down.borrow() {
             return Err(format!(
@@ -452,6 +498,7 @@ impl PluginRuntimeController {
                 Arc::clone(&self.services),
                 settings_directory,
                 Arc::clone(&self.events),
+                self.authentication.clone(),
             )
             .await?;
             let changes = process.phase_changes();

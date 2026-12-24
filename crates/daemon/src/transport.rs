@@ -1586,6 +1586,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("agentMessageProvenance".to_owned(), Value::Bool(true)),
                 ("agentMessageBatching".to_owned(), Value::Bool(true)),
                 ("providerUsageList".to_owned(), Value::Bool(true)),
+                ("pluginAuthentication".to_owned(), Value::Bool(true)),
                 ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
                 (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
                 (
@@ -1878,6 +1879,9 @@ pub(crate) async fn run_session(
     ctx.plugin_id = admission.plugin_id.take();
     ctx.local_endpoint = signals.endpoint;
     ctx.peer = admission.peer;
+    ctx.local_client = ctx.plugin_id.is_none()
+        && admission.via_session_id.is_none()
+        && admission::from_this_computer(admission.peer, &admission.headers);
     ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {

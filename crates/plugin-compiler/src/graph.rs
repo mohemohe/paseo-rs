@@ -38,6 +38,7 @@ const SERVER_ONLY_HOSTS: &[&str] = &[
     "@getpaseo/plugin/server",
     "@getpaseo/plugin/server/provider",
     "@getpaseo/plugin/server/usage",
+    "@getpaseo/plugin/server/authentication",
     "@getpaseo/plugin/server/acp",
 ];
 const NODE_BARE_BUILTINS: &[&str] = &[

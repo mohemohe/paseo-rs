@@ -1003,6 +1003,8 @@ const activeSubscriptions = new Map();
 const providers = new Map();
 const usageSources = new Map();
 const tunnelProviders = new Map();
+const authenticationSources = new Map();
+const authenticationListeners = new Map();
 const providerConnections = new Map();
 const pendingHostRequests = new Map();
 const pendingPaseoSubscriptions = new Map();
@@ -1883,6 +1885,181 @@ function registerUsageSource(source) {
   usageSources.set(id, { ...source, id });
 }
 
+class AuthenticationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AuthenticationError";
+  }
+}
+
+function registerAuthenticationSource(source) {
+  const text = (value) => typeof value === "string" && value.length > 0;
+  const id = source?.id;
+  if (!text(id) || !text(source.label) || source.label.length > 256)
+    throw new Error(`Invalid authentication source: ${id}`);
+  if ((source.credential === undefined) !== (source.acquire === undefined))
+    throw new Error("Authentication source must define both credential and acquire, or neither");
+  if (
+    source.credential !== undefined &&
+    (!text(source.credential?.id) ||
+      typeof source.credential.schema?.parseAsync !== "function" ||
+      typeof source.acquire !== "function")
+  )
+    throw new Error("Invalid authentication source credential or acquire handler");
+  if (
+    ![source.status, source.authenticate, source.disconnect].every((fn) => typeof fn === "function") ||
+    (source.revoke !== undefined && typeof source.revoke !== "function") ||
+    (source.icon !== undefined && typeof source.icon !== "string") ||
+    !Array.isArray(source.methods) ||
+    source.methods.length === 0 ||
+    !source.methods.every((method) => text(method?.id) && text(method.label))
+  )
+    throw new Error(`Invalid authentication source: ${id}`);
+  if (new Set(source.methods.map((method) => method.id)).size !== source.methods.length)
+    throw new Error("Duplicate authentication method");
+  if (source.credentialBindingKey !== undefined && !text(source.credentialBindingKey))
+    throw new Error("Authentication source credentialBindingKey must not be empty");
+  if (authenticationSources.has(id)) throw new Error(`Duplicate authentication source: ${id}`);
+  authenticationSources.set(id, {
+    source,
+    metadata: {
+      id,
+      label: source.label,
+      ...(source.icon !== undefined ? { icon: source.icon } : {}),
+      ...(source.credential ? { credentialType: source.credential.id } : {}),
+      methods: source.methods.map(({ id, label }) => ({ id, label })),
+      supportsRevoke: source.revoke !== undefined,
+      ...(source.credentialBindingKey !== undefined
+        ? { credentialBindingKey: source.credentialBindingKey }
+        : {}),
+    },
+  });
+  return {
+    changed() {
+      authenticationRequest("changed", { sourceId: id }).catch(() => {});
+    },
+  };
+}
+
+async function authenticationRequest(operation, input, signal) {
+  if (stopping) throw new Error("Authentication worker stopped");
+  signal?.throwIfAborted();
+  const requestId = nextHostRequest++;
+  let abort;
+  try {
+    return await new Promise((resolve, reject) => {
+      pendingHostRequests.set(requestId, { resolve, reject });
+      writeEvent({ type: "authRequest", request_id: requestId, operation, input });
+      abort = () => {
+        pendingHostRequests.delete(requestId);
+        writeEvent({ type: "authAbort", request_id: requestId });
+        reject(new Error("Authentication request aborted"));
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+const authentication = {
+  async acquire({ sourceId, credential, forceRefresh = false, signal }) {
+    const input = { sourceId, credentialType: credential.id, forceRefresh };
+    const result = await authenticationRequest("acquire", input, signal);
+    if (result.status !== "available") return result;
+    try {
+      return { ...result, value: await credential.schema.parseAsync(result.value) };
+    } catch {
+      throw new Error("Credential schema mismatch");
+    }
+  },
+  onChanged(sourceId, listener) {
+    let listeners = authenticationListeners.get(sourceId);
+    if (!listeners) authenticationListeners.set(sourceId, (listeners = new Set()));
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+};
+
+// The running calls of the daemon by request id, and those that sign in by attempt id.
+const authenticationCalls = new Map();
+const authenticationAttempts = new Map();
+const authenticationWrites = new Set();
+
+async function runAuthenticationSource(source, operation, input, controller) {
+  const { signal } = controller;
+  if (operation === "status") return source.status({ signal });
+  if (operation === "acquire") {
+    const result = await source.acquire({ signal, forceRefresh: input.forceRefresh });
+    if (result.status !== "available") return result;
+    try {
+      const value = await source.credential.schema.parseAsync(result.value);
+      if (value === undefined || validateJsonTransport(value) !== value) throw new Error("Not JSON");
+      return { ...result, value };
+    } catch {
+      throw new Error("Credential schema mismatch");
+    }
+  }
+  if (operation === "disconnect" || operation === "revoke") {
+    if (operation === "revoke" && !source.revoke) throw new Error("Revocation unavailable");
+    await source[operation]({ signal });
+    return null;
+  }
+  const { attemptId, methodId, isLocalClient } = input;
+  let committed = false;
+  const flow = {
+    signal,
+    isLocalClient,
+    publish(step) {
+      signal.throwIfAborted();
+      authenticationRequest("publish", { attemptId, step }, signal).catch(() => controller.abort());
+    },
+    async requestInput(step) {
+      return authenticationRequest("input", { attemptId, step }, signal);
+    },
+    async commit(save) {
+      await authenticationRequest("commit", { attemptId }, signal);
+      // The daemon admitted the save; an abort does not stop it anymore.
+      await save();
+      await authenticationRequest("saved", { attemptId });
+      committed = true;
+    },
+  };
+  try {
+    await source.authenticate(methodId, flow);
+    if (!committed) throw new Error("Authentication did not save");
+    return null;
+  } catch (error) {
+    // Only what the plugin wrote for the person leaves it.
+    if (error instanceof AuthenticationError) return { failure: error.message };
+    throw error;
+  }
+}
+
+async function handleAuthenticationCall({ request_id: requestId, source_id: sourceId, operation, input }) {
+  const controller = new AbortController();
+  authenticationCalls.set(requestId, controller);
+  if (operation === "authenticate") authenticationAttempts.set(input.attemptId, controller);
+  try {
+    const registered = authenticationSources.get(sourceId);
+    if (stopping || !registered) throw new Error("Authentication source unavailable");
+    sendResult(requestId, await runAuthenticationSource(registered.source, operation, input, controller));
+  } catch {
+    const message = "Authentication source operation failed";
+    sendRpcError(requestId, hostError("rpcHandler", { method: "auth.call", message }));
+  } finally {
+    authenticationCalls.delete(requestId);
+    if (operation === "authenticate") authenticationAttempts.delete(input.attemptId);
+  }
+}
+
+/** Lets the plugin finish what it writes. */
+async function stopAuthentication() {
+  for (const controller of authenticationCalls.values()) controller.abort();
+  authenticationListeners.clear();
+  await Promise.allSettled(authenticationWrites);
+}
+
 function registerTunnelProvider(provider) {
   const id = typeof provider?.id === "string" ? provider.id.trim() : "";
   if (!PROVIDER_ID.test(id)) throw new Error(`Invalid tunnel provider ID: ${provider?.id}`);
@@ -1992,6 +2169,8 @@ function createServerContext() {
     registerProvider,
     registerUsageSource,
     registerTunnelProvider,
+    registerAuthenticationSource,
+    authentication,
     registerWorktreeManager,
     registerAccessAuthenticator,
     registerSettings(definition) {
@@ -2439,6 +2618,7 @@ function makeHostModules() {
     execCommand,
     terminateProcess,
     defineAgentTool,
+    AuthenticationError,
   };
   const providerModule = {
     PROVIDER_PROTOCOL_VERSION,
@@ -2476,6 +2656,7 @@ function makeHostModules() {
     "@getpaseo/plugin/server": serverModule,
     "@getpaseo/plugin/server/provider": providerModule,
     "@getpaseo/plugin/server/usage": usageModule,
+    "@getpaseo/plugin/server/authentication": { AuthenticationError },
     zod: { ...z, default: z, z },
   };
 }
@@ -2642,6 +2823,7 @@ async function handleInitialize(command) {
     lifecycle,
     providers: [...providers.values()].sort((a, b) => a.id.localeCompare(b.id)).map(providerMetadata),
     usage_sources: [...usageSources.values()].sort((a, b) => a.id.localeCompare(b.id)).map(usageSourceMetadata),
+    authentication_sources: [...authenticationSources.values()].map(({ metadata }) => metadata),
   });
   initialized = true;
 }
@@ -3001,7 +3183,8 @@ async function handleProviderMessage(command) {
 }
 
 function handleCommand(command) {
-  if (!initialized && command.type !== "initialize") {
+  // A plugin can use the sources of others while it starts.
+  if (!initialized && command.type !== "initialize" && !command.type.startsWith("auth.")) {
     writeEvent({
       type: "error",
       request_id: command.request_id ?? null,
@@ -3064,6 +3247,7 @@ function handleCommand(command) {
     case "timelineRefetchResult":
     case "agentSendResult":
     case "respondPermissionResult":
+    case "auth.response":
     case "paseoCallResult": {
       const pending = pendingHostRequests.get(command.request_id);
       pendingHostRequests.delete(command.request_id);
@@ -3137,6 +3321,29 @@ function handleCommand(command) {
     case "usage.discover":
       void handleProviderMessage(command);
       return;
+    case "auth.call": {
+      const call = handleAuthenticationCall(command);
+      if (["authenticate", "disconnect", "revoke"].includes(command.operation)) {
+        authenticationWrites.add(call);
+        void call.finally(() => authenticationWrites.delete(call));
+      }
+      return;
+    }
+    case "auth.cancel":
+      authenticationCalls.get(command.request_id)?.abort();
+      return;
+    case "auth.cancel_attempt":
+      authenticationAttempts.get(command.attempt_id)?.abort();
+      return;
+    case "auth.changed":
+      for (const listener of authenticationListeners.get(command.source_id) ?? []) {
+        try {
+          listener();
+        } catch (error) {
+          console.error("Authentication change handler failed", error);
+        }
+      }
+      return;
     case "shutdown":
       void shutdown().then(
         () => {
@@ -3172,6 +3379,7 @@ async function shutdown() {
   if (stopping) return;
   stopping = true;
   try {
+    await stopAuthentication();
     for (const active of [...activeSubscriptions.values()]) active.controller.abort(new Error("Plugin is stopping"));
     for (const entry of pendingLifecycle.values()) entry.controller.abort(new Error("Plugin is stopping"));
     for (const state of providerConnections.values()) {

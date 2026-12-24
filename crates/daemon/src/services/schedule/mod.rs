@@ -4,6 +4,8 @@ pub(crate) mod service;
 mod store;
 mod tz;
 
+pub(super) use service::{iso, millis};
+
 use crate::{router::SessionContext, services::DaemonServices};
 use paseo_protocol::{RequiredNullable, SessionOutboundMessage};
 

@@ -59,6 +59,7 @@ use managed_source::{
     PluginUpdatePreview as ManagedUpdatePreview, PluginUpdateProposal as ManagedUpdateProposal,
     PluginUpdateSelection, RegistryOptions,
 };
+mod icon;
 mod notifications;
 mod paseo;
 pub(crate) use paseo::legacy_provider_usage;
@@ -180,6 +181,10 @@ impl PluginService {
 
     pub(crate) fn attach_services(&self, services: std::sync::Weak<super::DaemonServices>) {
         self.runtime.attach_services(services);
+    }
+
+    pub(crate) fn authentication(&self) -> &super::authentication::AuthenticationService {
+        &self.runtime.authentication
     }
 
     pub(crate) fn provider_registrations(&self) -> Vec<(String, u64, PluginProviderMetadata)> {

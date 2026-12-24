@@ -5454,6 +5454,17 @@ impl ComposerConnector {
         .await
     }
 
+    /// Whether the displayed host is reached without leaving this computer.
+    fn local(&self) -> bool {
+        let routed = self
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.is_empty() && *host != self.manager_id);
+        !routed
+            && paseo_client::parse_daemon_endpoint(&self.endpoint)
+                .is_ok_and(|endpoint| endpoint.local)
+    }
+
     /// A connection to the host whose session is displayed.
     async fn connect_displayed(&self) -> Result<DaemonClient, paseo_client::ClientError> {
         self.connect_host(self.host.as_deref()).await

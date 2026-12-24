@@ -65,6 +65,16 @@ pub struct PluginTunnelProviderMetadata {
     pub docs_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAuthenticationSourceMetadata {
+    #[serde(flatten)]
+    pub source: paseo_protocol::AuthSourceMetadata,
+    /// Sources with the same one share a login.
+    #[serde(default)]
+    pub credential_binding_key: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeManagerMethod {
     Create,
@@ -282,6 +292,32 @@ pub enum PluginHostCommand {
         source_id: String,
         scope: Value,
     },
+    #[serde(rename = "auth.call")]
+    AuthCall {
+        request_id: u64,
+        source_id: String,
+        operation: String,
+        input: Value,
+    },
+    /// Nobody waits for the answer of an `auth.call` anymore.
+    #[serde(rename = "auth.cancel")]
+    AuthCancel {
+        request_id: u64,
+    },
+    #[serde(rename = "auth.cancel_attempt")]
+    AuthCancelAttempt {
+        attempt_id: String,
+    },
+    #[serde(rename = "auth.response")]
+    AuthResponse {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
+    /// A source of any plugin changed.
+    #[serde(rename = "auth.changed")]
+    AuthChanged {
+        source_id: String,
+    },
     Release {
         subscription_id: u64,
     },
@@ -383,6 +419,8 @@ pub enum PluginHostEvent {
         usage_sources: Vec<PluginUsageSourceMetadata>,
         #[serde(default)]
         tunnel_providers: Vec<PluginTunnelProviderMetadata>,
+        #[serde(default)]
+        authentication_sources: Vec<PluginAuthenticationSourceMetadata>,
     },
     LifecycleChanged {
         lifecycle: LifecycleCapabilities,
@@ -495,6 +533,15 @@ pub enum PluginHostEvent {
     ProviderClosed {
         connection_id: String,
         error: Option<String>,
+    },
+    /// What an authentication source or its user wants from the daemon.
+    AuthRequest {
+        request_id: u64,
+        operation: String,
+        input: Value,
+    },
+    AuthAbort {
+        request_id: u64,
     },
     TunnelProvidersChanged {
         tunnel_providers: Vec<PluginTunnelProviderMetadata>,

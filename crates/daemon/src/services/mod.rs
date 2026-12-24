@@ -15,6 +15,7 @@ use crate::integrations::DaemonIntegrations;
 pub(crate) mod access;
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
+pub(crate) mod authentication;
 pub(crate) mod browser;
 // Used by the agent transport once browser tool registration is wired up.
 #[allow(dead_code)]

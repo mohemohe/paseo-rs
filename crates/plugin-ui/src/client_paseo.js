@@ -41,7 +41,7 @@
     }
     const send = (message) => native.send(JSON.stringify(message));
 
-    /// Refuses what the host does not offer yet, else returns its id and features.
+    /// Refuses what the host does not offer yet, else returns its id, features and whether it is local.
     const UNSUPPORTED = "unsupported_capability";
     async function requires(feature, message, code) {
         const { info, error } = await native.info();
@@ -798,6 +798,33 @@
         subscribe: (handler) => subscribeEvent("providers_snapshot_update", handler),
     };
 
+    const requiresAuthentication = () =>
+        requires("pluginAuthentication", "Update the host to use plugin authentication.");
+    const authenticate = async (operation, fields) => {
+        await requiresAuthentication();
+        return request(`authentication.${operation}.request`, fields);
+    };
+    const authentication = {
+        listSources: () => authenticate("list_sources", {}),
+        start: async (sourceId, methodId, { isLocalClient } = {}) => {
+            // Over a tunnel only we know that this is another computer.
+            if ((await requiresAuthentication()).local === false) isLocalClient = false;
+            return request("authentication.start.request", { sourceId, methodId, isLocalClient });
+        },
+        input: (attemptId, promptId, value) => authenticate("input", { attemptId, promptId, value }),
+        cancel: (attemptId) => authenticate("cancel", { attemptId }),
+        disconnect: (sourceId) => authenticate("disconnect", { sourceId }),
+        revoke: (sourceId) => authenticate("revoke", { sourceId }),
+        observeSources: ({ signal } = {}) => observe(
+            { type: "authentication.list_sources.request", subscribe: true },
+            { signal, support: requiresAuthentication },
+        ),
+        observeAttempt: (attemptId, { signal } = {}) => observe(
+            { type: "authentication.observe_attempt.request", attemptId },
+            { signal, support: requiresAuthentication },
+        ),
+    };
+
     const revoked = async (type, fields) => {
         await requiresAccounts();
         const { revoked } = await request(type, fields);
@@ -994,6 +1021,7 @@
             patch: (config, requestId) => request("set_daemon_config_request", { config }, { requestId }),
         },
         access,
+        authentication,
         hosts,
         observeEvents,
         dispose() {

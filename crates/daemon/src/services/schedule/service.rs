@@ -115,7 +115,7 @@ impl RunProgress {
     }
 }
 
-fn iso(ms: i64) -> Result<String, String> {
+pub(in crate::services) fn iso(ms: i64) -> Result<String, String> {
     let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .map_err(|e| e.to_string())?;
     Ok(format!(
@@ -127,7 +127,7 @@ fn iso(ms: i64) -> Result<String, String> {
         t.millisecond()
     ))
 }
-fn millis(value: &str) -> Result<i64, String> {
+pub(in crate::services) fn millis(value: &str) -> Result<i64, String> {
     OffsetDateTime::parse(value, &Rfc3339)
         .map(|t| t.unix_timestamp_nanos().div_euclid(1_000_000) as i64)
         .map_err(|e| e.to_string())

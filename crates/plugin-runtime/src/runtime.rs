@@ -686,6 +686,7 @@ fn worker_main(
                     // This runtime cannot answer usage calls, so it must not offer the sources.
                     usage_sources: Vec::new(),
                     tunnel_providers,
+                    authentication_sources: Vec::new(),
                 });
             }
             ControlMessage::TimelineSink(sink) => {

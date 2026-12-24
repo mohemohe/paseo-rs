@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::future::{BoxFuture, FutureExt, Shared};
+use futures_util::future::{BoxFuture, Either, FutureExt, Shared, ready};
 use paseo_agent::providers::{PLUGIN_PROTOCOL_VERSION, PluginConnection, PluginInput};
 use paseo_plugin_runtime::{
-    LifecycleCapabilities, LifecycleReply, PluginError, PluginHostCommand, PluginHostEvent,
-    PluginLogSink, PluginLogStream, PluginOutput, PluginProviderMetadata,
-    PluginTunnelProviderMetadata, PluginUsageSourceMetadata, RpcMethodDescriptor,
-    RuntimePluginBundle, default_permissions,
+    LifecycleCapabilities, LifecycleReply, PluginAuthenticationSourceMetadata, PluginError,
+    PluginHostCommand, PluginHostEvent, PluginLogSink, PluginLogStream, PluginOutput,
+    PluginProviderMetadata, PluginTunnelProviderMetadata, PluginUsageSourceMetadata,
+    RpcMethodDescriptor, RuntimePluginBundle, default_permissions,
 };
 use paseo_protocol::DaemonPermission;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
 use crate::router::{DeliveryCapabilities, OutboundFrame, SessionContext, outbound_channel};
 use crate::services::agent::{AgentRequest, AgentService};
+use crate::services::authentication::{AuthenticationService, Operation, PluginRun, SourcePort};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -178,6 +179,7 @@ enum Phase {
         providers: Vec<PluginProviderMetadata>,
         usage_sources: Vec<PluginUsageSourceMetadata>,
         tunnel_providers: Vec<PluginTunnelProviderMetadata>,
+        authentication_sources: Vec<PluginAuthenticationSourceMetadata>,
         #[cfg(test)]
         pid: u32,
     },
@@ -196,6 +198,63 @@ enum Call {
     ProviderConnect(ProviderConnect),
     ProviderInput(String, PluginInput),
     ProviderClose(String),
+    Authentication(AuthenticationCall),
+    /// Ends an earlier authentication call.
+    AuthenticationCancel(PluginHostCommand),
+}
+
+/// No deadline ends it: a person can be part of it, and what is written cannot be taken back.
+struct AuthenticationCall {
+    request_id: u64,
+    source_id: String,
+    operation: Operation,
+    input: Value,
+    /// Gets the answer, or nothing when the call failed.
+    reply: oneshot::Sender<Option<Value>>,
+}
+
+struct AuthenticationPort {
+    source_id: String,
+    next_id: Arc<AtomicU64>,
+    /// Weak, since a registered source must not keep the process alive.
+    calls: mpsc::WeakUnboundedSender<Call>,
+}
+
+impl SourcePort for AuthenticationPort {
+    fn call(&self, operation: Operation, input: Value) -> BoxFuture<'static, Option<Value>> {
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = oneshot::channel();
+        let call = Call::Authentication(AuthenticationCall {
+            request_id,
+            source_id: self.source_id.clone(),
+            operation,
+            input,
+            reply,
+        });
+        if let Some(calls) = self.calls.upgrade() {
+            let _ = calls.send(call);
+        }
+        let calls = self.calls.clone();
+        let cancel = SubscriptionRelease::new(move || {
+            if let Some(calls) = calls.upgrade() {
+                let cancel = PluginHostCommand::AuthCancel { request_id };
+                let _ = calls.send(Call::AuthenticationCancel(cancel));
+            }
+        });
+        async move {
+            let _cancel = cancel;
+            answer.await.ok().flatten()
+        }
+        .boxed()
+    }
+
+    fn cancel(&self, attempt_id: &str) {
+        if let Some(calls) = self.calls.upgrade() {
+            let attempt_id = attempt_id.to_owned();
+            let cancel = PluginHostCommand::AuthCancelAttempt { attempt_id };
+            let _ = calls.send(Call::AuthenticationCancel(cancel));
+        }
+    }
 }
 
 struct ProviderConnect {
@@ -240,6 +299,8 @@ pub(crate) enum InstallationCall {
 
 /// What a plugin hears that uses the API of a call after the call.
 const API_DISPOSED: &str = "Paseo API is disposed";
+
+const AUTHENTICATION_FAILED: &str = "Authentication request failed";
 
 enum Cancellation {
     Hook,
@@ -288,6 +349,7 @@ impl Process {
         services: super::paseo::ServicesCell,
         settings_directory: Option<PathBuf>,
         events: Arc<super::EventSources>,
+        authentication: AuthenticationService,
     ) -> Result<Self, String> {
         let (phase_tx, phase) = watch::channel(Phase::Starting);
         let (calls, requests) = mpsc::unbounded_channel();
@@ -298,6 +360,7 @@ impl Process {
             services,
             settings_directory,
             events,
+            authentication,
             notifications: Default::default(),
             path,
             bundle,
@@ -407,6 +470,35 @@ impl Process {
             } => tunnel_providers.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// The run of the plugin and the accounts it signs in to.
+    pub(super) fn authentication_sources(
+        &self,
+        id: &str,
+    ) -> Option<(PluginRun, Vec<PluginAuthenticationSourceMetadata>)> {
+        let phase = self.phase.borrow();
+        let Phase::Ready {
+            generation,
+            authentication_sources,
+            ..
+        } = &*phase
+        else {
+            return None;
+        };
+        let run = PluginRun {
+            id: id.to_owned(),
+            instance: *generation,
+        };
+        Some((run, authentication_sources.clone()))
+    }
+
+    pub(super) fn authentication_port(&self, source_id: &str) -> Arc<dyn SourcePort> {
+        Arc::new(AuthenticationPort {
+            source_id: source_id.to_owned(),
+            next_id: Arc::clone(&self.next_id),
+            calls: self.calls.downgrade(),
+        })
     }
 
     async fn provider_command(
@@ -963,6 +1055,7 @@ struct Supervisor {
     /// `<paseo_home>/plugin-settings/<pluginId>`, sent with `initialize`.
     settings_directory: Option<PathBuf>,
     events: Arc<super::EventSources>,
+    authentication: AuthenticationService,
     path: PathBuf,
     bundle: RuntimePluginBundle,
     log: PluginLogSink,
@@ -1217,6 +1310,7 @@ impl Supervisor {
             format!("[paseo] {error} ({detail})"),
         );
         self.phase.send_replace(Phase::Failed(error.to_string()));
+        self.authentication.unregister(&self.plugin_run());
         self.reject(pending, Some(error));
         Ok(())
     }
@@ -1235,6 +1329,51 @@ impl Supervisor {
             if let Call::Request(request) = call {
                 reject(request.reply);
             }
+        }
+    }
+
+    fn plugin_run(&self) -> PluginRun {
+        PluginRun {
+            id: self.bundle.plugin_id.clone(),
+            instance: self.generation,
+        }
+    }
+
+    /// What the plugin wants for its sources or from those of others. It learns that a request
+    /// failed, but not why.
+    fn authentication_request(
+        &self,
+        operation: &str,
+        input: Value,
+    ) -> impl Future<Output = Result<Value, String>> + Send + 'static + use<> {
+        let service = &self.authentication;
+        let run = self.plugin_run();
+        let attempt = input["attemptId"].as_str().unwrap_or_default();
+        let step = || input["step"].clone();
+        let done = |result: Result<(), String>| Either::Left(ready(result.map(|()| Value::Null)));
+        match operation {
+            "acquire" => {
+                let service = service.clone();
+                Either::Right(Either::Left(async move {
+                    let request = serde_json::from_value(input).map_err(|e| e.to_string())?;
+                    service.acquire(&run.id, request).await
+                }))
+            }
+            "input" => {
+                let answer = service.request_input(&run, attempt, step());
+                Either::Right(Either::Right(async move {
+                    let answer = answer?.await;
+                    answer.map(Value::String).map_err(|e| e.to_string())
+                }))
+            }
+            "changed" => {
+                let source = input["sourceId"].as_str().unwrap_or_default();
+                done(service.changed_by(&run, source))
+            }
+            "publish" => done(service.publish(&run, attempt, step())),
+            "commit" => done(service.admit_commit(&run, attempt)),
+            "saved" => done(service.saved(&run, attempt)),
+            _ => done(Err("Unknown authentication operation".into())),
         }
     }
 
@@ -1310,6 +1449,9 @@ impl Supervisor {
         let mut scopes = BTreeMap::<u64, Arc<super::paseo::PaseoHost>>::new();
         let mut links = BTreeMap::<String, ProviderLink>::new();
         let mut next_acceptance = 0_u64;
+        let mut auth_calls = BTreeMap::<u64, oneshot::Sender<Option<Value>>>::new();
+        let mut auth_requests = BTreeMap::<u64, tokio::task::AbortHandle>::new();
+        let mut auth_changes = self.authentication.changes();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
@@ -1326,6 +1468,12 @@ impl Supervisor {
                 changed = self.stop.changed() => {
                     if changed.is_err() { break; }
                     if stopping.is_none() {
+                        self.authentication.unregister(&self.plugin_run());
+                        for (request_id, request) in std::mem::take(&mut auth_requests) {
+                            request.abort();
+                            let result = Err(AUTHENTICATION_FAILED.to_owned());
+                            let _ = commands.send(PluginHostCommand::AuthResponse { request_id, result });
+                        }
                         let _ = commands.send(PluginHostCommand::Shutdown { request_id: 0 });
                         self.reject(std::mem::take(pending), None);
                     }
@@ -1361,12 +1509,21 @@ impl Supervisor {
                 }
                 Some(reply) = host_calls.join_next(), if !host_calls.is_empty() => {
                     match reply {
-                        Ok(command) => { let _ = commands.send(command); }
+                        Ok(command) => {
+                            if let PluginHostCommand::AuthResponse { request_id, .. } = &command {
+                                auth_requests.remove(request_id);
+                            }
+                            let _ = commands.send(command);
+                        }
+                        Err(error) if error.is_cancelled() => {}
                         Err(error) => {
                             reason = Some(format!("plugin host call failed: {error}"));
                             break;
                         }
                     }
+                }
+                Some(source_id) = auth_changes.recv(), if initialized && stopping.is_none() => {
+                    let _ = commands.send(PluginHostCommand::AuthChanged { source_id });
                 }
                 result = &mut writer => {
                     reason = Some(format!("plugin host stdin closed: {result:?}"));
@@ -1395,13 +1552,14 @@ impl Supervisor {
                             providers,
                             usage_sources,
                             tunnel_providers,
+                            authentication_sources,
                         })
                             if !initialized && plugin_id == self.bundle.plugin_id => {
                             if !self.desired() { break; }
                             initialized = true;
                             self.phase.send_replace(Phase::Ready {
                                 generation: self.generation, methods, lifecycle,
-                                providers, usage_sources, tunnel_providers,
+                                providers, usage_sources, tunnel_providers, authentication_sources,
                                 #[cfg(test)]
                                 pid,
                             });
@@ -1514,8 +1672,26 @@ impl Supervisor {
                             }
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),
+                        Some(PluginHostEvent::AuthRequest { request_id, operation, input }) => {
+                            let request = self.authentication_request(&operation, input);
+                            let task = host_calls.spawn(async move {
+                                let result = request.await.map_err(|error| {
+                                    tracing::debug!(%error, operation, "Plugin authentication request failed");
+                                    AUTHENTICATION_FAILED.to_owned()
+                                });
+                                PluginHostCommand::AuthResponse { request_id, result }
+                            });
+                            auth_requests.insert(request_id, task);
+                        }
+                        Some(PluginHostEvent::AuthAbort { request_id }) => {
+                            if let Some(request) = auth_requests.remove(&request_id) {
+                                request.abort();
+                            }
+                        }
                         Some(PluginHostEvent::Result { request_id, output }) => {
-                            if let Some(call) = pending.remove(&request_id) {
+                            if let Some(reply) = auth_calls.remove(&request_id) {
+                                let _ = reply.send(Some(output.unwrap_or_default()));
+                            } else if let Some(call) = pending.remove(&request_id) {
                                 let _ = call.reply.send(Reply::Rpc(Ok(PluginOutput::Json(output))));
                             }
                         }
@@ -1539,7 +1715,9 @@ impl Supervisor {
                         }
                         Some(PluginHostEvent::Error { request_id: Some(id), error }) if id != 0 => {
                             subscriptions.remove(&id);
-                            if let Some(call) = pending.remove(&id) {
+                            if let Some(reply) = auth_calls.remove(&id) {
+                                let _ = reply.send(None);
+                            } else if let Some(call) = pending.remove(&id) {
                                 let _ = call.reply.send(Reply::Rpc(Err(error)));
                             }
                         }
@@ -1667,6 +1845,23 @@ impl Supervisor {
                                 links.remove(&connection_id);
                                 let _ = commands.send(PluginHostCommand::ProviderClose { connection_id });
                             }
+                            continue;
+                        }
+                        Some(Call::Authentication(call)) => {
+                            let AuthenticationCall { request_id, source_id, operation, input, reply } = call;
+                            auth_calls.insert(request_id, reply);
+                            let _ = commands.send(PluginHostCommand::AuthCall {
+                                request_id, source_id, operation: operation.name().to_owned(), input,
+                            });
+                            continue;
+                        }
+                        Some(Call::AuthenticationCancel(cancel)) => {
+                            if let PluginHostCommand::AuthCancel { request_id } = &cancel
+                                && auth_calls.remove(request_id).is_none()
+                            {
+                                continue;
+                            }
+                            let _ = commands.send(cancel);
                             continue;
                         }
                         None => break,

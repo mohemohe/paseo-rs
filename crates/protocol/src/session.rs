@@ -3,6 +3,7 @@
 use crate::access::*;
 use crate::agent::*;
 use crate::agent_queue::*;
+use crate::authentication::*;
 use crate::branch_queries::*;
 use crate::browser::*;
 use crate::checkout::*;
@@ -2030,6 +2031,20 @@ pub enum SessionInboundMessage {
     McpServerApprovalsDecide(Box<McpServerApprovalsDecideRequestPayload>),
     #[serde(rename = "mcp_server.approval_codes.create.request")]
     McpServerApprovalCodesCreate(Box<McpServerApprovalCodesCreateRequestPayload>),
+    #[serde(rename = "authentication.list_sources.request")]
+    AuthenticationListSources(Box<AuthenticationListSourcesRequestPayload>),
+    #[serde(rename = "authentication.start.request")]
+    AuthenticationStart(Box<AuthenticationStartRequestPayload>),
+    #[serde(rename = "authentication.observe_attempt.request")]
+    AuthenticationObserveAttempt(Box<AuthenticationAttemptRequestPayload>),
+    #[serde(rename = "authentication.input.request")]
+    AuthenticationInput(Box<AuthenticationInputRequestPayload>),
+    #[serde(rename = "authentication.cancel.request")]
+    AuthenticationCancel(Box<AuthenticationAttemptRequestPayload>),
+    #[serde(rename = "authentication.disconnect.request")]
+    AuthenticationDisconnect(Box<AuthenticationSourceRequestPayload>),
+    #[serde(rename = "authentication.revoke.request")]
+    AuthenticationRevoke(Box<AuthenticationSourceRequestPayload>),
     #[serde(rename = "tunnel.providers.list.request")]
     TunnelProvidersList(Box<TunnelProvidersListRequestPayload>),
     #[serde(rename = "tunnel.exposures.list.request")]
@@ -2954,6 +2969,42 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "mcp_server.access.changed")]
     McpServerAccessChanged {
         payload: Box<McpServerAccessChangedPayload>,
+    },
+    #[serde(rename = "authentication.list_sources.response")]
+    AuthenticationListSourcesResponse {
+        payload: Box<AuthenticationListSourcesResponsePayload>,
+    },
+    #[serde(rename = "authentication.start.response")]
+    AuthenticationStartResponse {
+        payload: Box<AuthenticationAttemptResponsePayload>,
+    },
+    #[serde(rename = "authentication.observe_attempt.response")]
+    AuthenticationObserveAttemptResponse {
+        payload: Box<AuthenticationObserveAttemptResponsePayload>,
+    },
+    #[serde(rename = "authentication.input.response")]
+    AuthenticationInputResponse {
+        payload: Box<AuthenticationAttemptResponsePayload>,
+    },
+    #[serde(rename = "authentication.cancel.response")]
+    AuthenticationCancelResponse {
+        payload: Box<AuthenticationCancelResponsePayload>,
+    },
+    #[serde(rename = "authentication.disconnect.response")]
+    AuthenticationDisconnectResponse {
+        payload: Box<AuthenticationDoneResponsePayload>,
+    },
+    #[serde(rename = "authentication.revoke.response")]
+    AuthenticationRevokeResponse {
+        payload: Box<AuthenticationDoneResponsePayload>,
+    },
+    #[serde(rename = "authentication.sources.update")]
+    AuthenticationSourcesUpdate {
+        payload: Box<AuthenticationSourcesUpdatePayload>,
+    },
+    #[serde(rename = "authentication.attempt.update")]
+    AuthenticationAttemptUpdate {
+        payload: Box<AuthenticationAttemptUpdatePayload>,
     },
     #[serde(rename = "tunnel.providers.list.response")]
     TunnelProvidersListResponse {
@@ -3949,6 +4000,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "workspaceFileEditing"
             | "fileByteWrites"
             | "providerUsageList"
+            | "pluginAuthentication"
             | "agentDetach"
             | "agentThinkingUpdate"
             | "daemonAccounts"
@@ -5776,6 +5828,13 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "mcp_server.credentials.revoke.request"
                         | "mcp_server.approvals.decide.request"
                         | "mcp_server.approval_codes.create.request"
+                        | "authentication.list_sources.request"
+                        | "authentication.start.request"
+                        | "authentication.observe_attempt.request"
+                        | "authentication.input.request"
+                        | "authentication.cancel.request"
+                        | "authentication.disconnect.request"
+                        | "authentication.revoke.request"
                         | "tunnel.providers.list.request"
                         | "tunnel.exposures.list.request"
                         | "tunnel.exposure.open.request"
@@ -6074,6 +6133,15 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "mcp_server.approval_codes.create.response"
                     | "mcp_server.status.changed"
                     | "mcp_server.access.changed"
+                    | "authentication.list_sources.response"
+                    | "authentication.start.response"
+                    | "authentication.observe_attempt.response"
+                    | "authentication.input.response"
+                    | "authentication.cancel.response"
+                    | "authentication.disconnect.response"
+                    | "authentication.revoke.response"
+                    | "authentication.sources.update"
+                    | "authentication.attempt.update"
                     | "tunnel.providers.list.response"
                     | "tunnel.exposures.list.response"
                     | "tunnel.exposure.open.response"
@@ -6537,6 +6605,13 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::McpServerCredentialsRevoke(payload) => Some(&payload.request_id),
         SessionInboundMessage::McpServerApprovalsDecide(payload) => Some(&payload.request_id),
         SessionInboundMessage::McpServerApprovalCodesCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationListSources(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationStart(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationObserveAttempt(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationInput(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationCancel(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationDisconnect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AuthenticationRevoke(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelProvidersList(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelExposuresList(payload) => Some(&payload.request_id),
         SessionInboundMessage::TunnelExposureOpen(payload) => Some(&payload.request_id),

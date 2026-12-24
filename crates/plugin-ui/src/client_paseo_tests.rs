@@ -91,6 +91,7 @@ impl PluginClientHost for SessionHost {
             "entityMetadata",
             "nonAgentMessageQueue",
             "ownedSubscriptions",
+            "pluginAuthentication",
             "projectlessWorkspaces",
             "toolPolicyEvaluation",
         ];
@@ -101,7 +102,8 @@ impl PluginClientHost for SessionHost {
         } else {
             "host"
         };
-        let info = json!({ "info": { "serverId": host, "features": features } });
+        let local = connection.is_none();
+        let info = json!({ "info": { "serverId": host, "features": features, "local": local } });
         completion.complete(Ok(RpcOutput::Json(Some(info))));
     }
 
@@ -496,6 +498,69 @@ fn access_reads_and_changes_the_accounts() {
 }
 
 #[test]
+fn a_sign_in_is_started_answered_and_followed() {
+    let mut plugin = Plugin::run(
+        r#"const auth = paseo.authentication;
+        const sources = auth.observeSources();
+        log(await sources.ready);
+        const started = await auth.start("acme/account", "key");
+        log(started);
+        const attempt = auth.observeAttempt(started.attempt.id);
+        attempt.subscribe({ update: ({ type, payload }) => log([type, payload.attempt.state]) });
+        log((await attempt.ready).attempt);
+        await auth.input("t1", "p1", "secret");
+        await auth.cancel("t1");
+        await auth.disconnect("acme/account");
+        await sources.release();
+        const other = await paseo.hosts.client("other");
+        await other.authentication.start("acme/account", "key", { isLocalClient: true });"#,
+        &[
+            (
+                "authentication.list_sources.request",
+                json!({ "requestId": "r", "subscriptionId": "s1", "sources": ["acme"] }),
+            ),
+            (
+                "authentication.start.request",
+                json!({ "requestId": "r", "attempt": { "id": "t1" } }),
+            ),
+            (
+                "authentication.observe_attempt.request",
+                json!({ "requestId": "r", "subscriptionId": "s2", "attempt": "waiting" }),
+            ),
+            ("authentication.input.request", json!({ "requestId": "r" })),
+            ("authentication.cancel.request", json!({ "requestId": "r" })),
+            (
+                "authentication.disconnect.request",
+                json!({ "requestId": "r" }),
+            ),
+            (
+                "authentication.start.request",
+                json!({ "requestId": "r", "attempt": { "id": "t2" } }),
+            ),
+        ],
+    );
+    let logged = plugin.until(json!("done"));
+    assert_eq!(logged[2], json!("waiting"), "{logged:?}");
+    assert_eq!(
+        plugin.host.sent(),
+        [
+            json!({ "type": "authentication.list_sources.request", "subscribe": true }),
+            json!({ "type": "authentication.start.request", "sourceId": "acme/account", "methodId": "key" }),
+            json!({ "type": "authentication.observe_attempt.request", "attemptId": "t1" }),
+            json!({ "type": "authentication.input.request", "attemptId": "t1", "promptId": "p1", "value": "secret" }),
+            json!({ "type": "authentication.cancel.request", "attemptId": "t1" }),
+            json!({ "type": "authentication.disconnect.request", "sourceId": "acme/account" }),
+            json!({ "type": "authentication.start.request", "sourceId": "acme/account", "methodId": "key", "isLocalClient": false, "over": "other" }),
+        ]
+    );
+    plugin.host.update(json!({ "update": {
+        "type": "authentication.attempt.update",
+        "payload": { "subscriptionId": "s2", "attempt": { "state": "succeeded" } },
+    } }));
+    plugin.until(json!(["authentication.attempt.update", "succeeded"]));
+}
+
+#[test]
 fn an_older_host_is_refused_with_what_to_update() {
     let mut plugin = Plugin::on_host_without(
         &[
@@ -503,6 +568,7 @@ fn an_older_host_is_refused_with_what_to_update() {
             "backgroundWorkspaces",
             "connectedHosts",
             "entityMetadata",
+            "pluginAuthentication",
         ],
         r#"const agent = paseo.agents.ref("a1");
         const failed = (error) => log([error.message, error.code]);
@@ -515,7 +581,9 @@ fn an_older_host_is_refused_with_what_to_update() {
         await paseo.agents.list({ filter: { includeBackground: true }, subscribe: {} }).catch(failed);
         await paseo.agents.create({
             config: { provider: "claude/opus" }, cwd: "/w", metadata: { a: 1 },
-        }).catch(failed);"#,
+        }).catch(failed);
+        await paseo.authentication.listSources().catch(failed);
+        await paseo.authentication.observeAttempt("t1").ready.catch(failed);"#,
         &[],
     );
     let queue = json!([
@@ -523,6 +591,7 @@ fn an_older_host_is_refused_with_what_to_update() {
         null
     ]);
     let metadata = json!(["Update the host to use metadata.", null]);
+    let authentication = json!(["Update the host to use plugin authentication.", null]);
     assert_eq!(
         plugin.until(json!("done")),
         [
@@ -535,6 +604,8 @@ fn an_older_host_is_refused_with_what_to_update() {
             ]),
             json!(["Update the host to use background workspaces.", null]),
             metadata,
+            authentication.clone(),
+            authentication,
             json!("done"),
         ]
     );

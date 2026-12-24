@@ -699,6 +699,8 @@ pub(crate) struct SessionContext {
     receipt: u64,
     pub(crate) local_endpoint: Option<std::net::SocketAddr>,
     pub(crate) peer: crate::services::clients::Peer,
+    /// The client runs on this computer.
+    pub(crate) local_client: bool,
     connection_id: u64,
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
@@ -731,6 +733,7 @@ impl SessionContext {
             receipt: 0,
             local_endpoint: None,
             peer: Default::default(),
+            local_client: false,
             connection_id,
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
@@ -1659,8 +1662,17 @@ fn required_permission_for_inbound(
         }
         SessionInboundMessage::Diagnostics { .. }
         | SessionInboundMessage::ProviderUsageList { .. }
-        | SessionInboundMessage::UsageListReports(_) => {
+        | SessionInboundMessage::UsageListReports(_)
+        | SessionInboundMessage::AuthenticationListSources(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
+        SessionInboundMessage::AuthenticationStart(_)
+        | SessionInboundMessage::AuthenticationObserveAttempt(_)
+        | SessionInboundMessage::AuthenticationInput(_)
+        | SessionInboundMessage::AuthenticationCancel(_)
+        | SessionInboundMessage::AuthenticationDisconnect(_)
+        | SessionInboundMessage::AuthenticationRevoke(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::DaemonManage])
         }
         SessionInboundMessage::ValidateBranch(_)
         | SessionInboundMessage::BranchSuggestions(_)
@@ -2036,6 +2048,17 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::McpServerApprovalCodesCreate(_) => {
             "mcp_server.approval_codes.create.request"
         }
+        SessionInboundMessage::AuthenticationListSources(_) => {
+            "authentication.list_sources.request"
+        }
+        SessionInboundMessage::AuthenticationStart(_) => "authentication.start.request",
+        SessionInboundMessage::AuthenticationObserveAttempt(_) => {
+            "authentication.observe_attempt.request"
+        }
+        SessionInboundMessage::AuthenticationInput(_) => "authentication.input.request",
+        SessionInboundMessage::AuthenticationCancel(_) => "authentication.cancel.request",
+        SessionInboundMessage::AuthenticationDisconnect(_) => "authentication.disconnect.request",
+        SessionInboundMessage::AuthenticationRevoke(_) => "authentication.revoke.request",
         SessionInboundMessage::TunnelProvidersList(_) => "tunnel.providers.list.request",
         SessionInboundMessage::TunnelExposuresList(_) => "tunnel.exposures.list.request",
         SessionInboundMessage::TunnelExposureOpen(_) => "tunnel.exposure.open.request",
@@ -3455,6 +3478,15 @@ fn request_handler(
         | SessionInboundMessage::McpServerApprovalsDecide(_)
         | SessionInboundMessage::McpServerApprovalCodesCreate(_)) => {
             Box::pin(services.mcp_server.handle(&ctx, request)).await;
+        }
+        request @ (SessionInboundMessage::AuthenticationListSources(_)
+        | SessionInboundMessage::AuthenticationStart(_)
+        | SessionInboundMessage::AuthenticationObserveAttempt(_)
+        | SessionInboundMessage::AuthenticationInput(_)
+        | SessionInboundMessage::AuthenticationCancel(_)
+        | SessionInboundMessage::AuthenticationDisconnect(_)
+        | SessionInboundMessage::AuthenticationRevoke(_)) => {
+            Box::pin(services.plugin.authentication().handle(&ctx, request)).await;
         }
         // tunnels
         SessionInboundMessage::TunnelProvidersList(payload) => {

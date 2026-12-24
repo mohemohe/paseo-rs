@@ -82,6 +82,7 @@ async fn update_is_unsupported_and_restart_ack_precedes_owner_shutdown() {
             assert_eq!(features["usageSources"], true);
             assert!(features.get("daemonSelfUpdate").is_none());
             assert_eq!(features["providerUsageList"], true);
+            assert_eq!(features["pluginAuthentication"], true);
 
             let mut send = async |message: Value| {
                 tx.send(Message::text(

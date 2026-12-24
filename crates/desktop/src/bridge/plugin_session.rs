@@ -38,7 +38,7 @@ pub(crate) enum PluginSessionCommand {
     Connect {
         events: RpcEventSink,
     },
-    /// The id and features of the host.
+    /// The id and features of the host, and whether it runs on this computer.
     Info {
         completion: Completion,
     },
@@ -228,6 +228,7 @@ impl Session {
                         json!({ "info": {
                             "serverId": host.server_id.as_str(),
                             "features": host.features,
+                            "local": self.connector.local(),
                         } })
                     }
                     (Ok(()), None) => json!({ "error": lost() }),
