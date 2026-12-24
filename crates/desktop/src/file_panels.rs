@@ -34,9 +34,9 @@ pub struct FilePanelMount {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilePanelMounts {
     pub panels: Vec<FilePanelMount>,
-    /// Every tab that was on screen. A panel that leaves an open one may still save its edits;
-    /// closing the tab drops them.
-    pub tabs: BTreeSet<String>,
+    /// Every tab that was on screen, with the path it shows now. A panel that leaves an open one may
+    /// still save its edits; closing the tab drops them.
+    pub tabs: BTreeMap<String, String>,
 }
 
 impl FilePanelMount {
@@ -414,7 +414,9 @@ impl State {
 
     fn file_panel_mounts(&self) -> FilePanelMounts {
         let shown = self.files.iter().filter(|(_, file)| file.panel.shown.get());
-        let tabs = shown.clone().map(|(_, file)| file.panel.tab_id()).collect();
+        let tabs = shown.clone();
+        let tabs = tabs.map(|((_, path), file)| (file.panel.tab_id(), path.clone()));
+        let tabs = tabs.collect();
         let panels = shown
             .filter_map(|((workspace_id, path), file)| {
                 let workspace = self.workspaces.iter().find(|ws| ws.id == *workspace_id)?;

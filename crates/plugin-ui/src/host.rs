@@ -342,7 +342,6 @@ pub(crate) struct PluginClientHostState {
     pub registrations: BTreeMap<u64, Registration>,
     pub timeline_renderers: BTreeMap<String, TimelineRenderer>,
     pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
-    pub warned_popover: bool,
     pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
     pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
     pub sidebar_footer_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarFooterItem>>,
@@ -358,8 +357,8 @@ pub(crate) struct PluginClientHostState {
     /// The file panels unmounted with their tab, until their cleanup asked.
     pub closed_file_tabs: BTreeSet<u64>,
     pub file_panel_exports: Option<JsObject>,
-    /// What each mounted pill item last passed to `openPopover`, by its instance.
-    pub composer_popovers: BTreeMap<u64, JsFunction>,
+    /// What each mounted pill or sidebar item last passed to `openPopover`, by its instance.
+    pub item_popovers: BTreeMap<u64, JsFunction>,
     /// Effect cleanups of unmounted components, run by the worker outside any borrow.
     pub pending_cleanups: Vec<JsFunction>,
     pub pending_operations: BTreeMap<u64, PendingOperation>,
@@ -407,7 +406,6 @@ impl PluginClientHostState {
             registrations: BTreeMap::new(),
             timeline_renderers: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
-            warned_popover: false,
             screens: BTreeMap::new(),
             sidebar_header_items: BTreeMap::new(),
             sidebar_footer_items: BTreeMap::new(),
@@ -421,7 +419,7 @@ impl PluginClientHostState {
             file_panels: BTreeMap::new(),
             closed_file_tabs: BTreeSet::new(),
             file_panel_exports: None,
-            composer_popovers: BTreeMap::new(),
+            item_popovers: BTreeMap::new(),
             pending_cleanups: Vec::new(),
             pending_operations: BTreeMap::new(),
             aborted_signals: BTreeSet::new(),
@@ -585,7 +583,7 @@ impl PluginClientHostState {
         self.entity_readers.remove(&id);
         self.dirty_instances.remove(&id);
         let _ = self.instances.remove(&id);
-        self.composer_popovers.remove(&id);
+        self.item_popovers.remove(&id);
         let scopes: Vec<_> = self
             .hooks
             .keys()
@@ -614,7 +612,7 @@ impl PluginClientHostState {
         self.composer_pills.clear();
         self.composer_pill_items.clear();
         self.file_panels.clear();
-        self.composer_popovers.clear();
+        self.item_popovers.clear();
         self.instances.clear();
         self.entity_readers.clear();
         self.hooks.clear();
@@ -2085,7 +2083,6 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useComposers", client_stub_hooks),
         ("useActionScope", client_stub_hook),
         ("useActionHandler", client_stub_hook),
-        ("useTabState", client_use_tab_state),
         ("useTranslation", use_translation),
         ("defineTranslations", define_translations),
         ("getPaseoClient", client_get_paseo_client),
@@ -2137,6 +2134,7 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
     module.set_export(&js_string!("PluginWorkspaceUnavailableError"), unavailable)?;
     let files = crate::file_panel::exports(context)?;
     for name in [
+        "useTabState",
         "PluginFileConflictError",
         "PluginFileDeletedError",
         "useFileText",
@@ -5490,28 +5488,6 @@ fn client_stub_hooks(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
     Ok(JsArray::new(context)?.into())
 }
 
-fn client_use_tab_state(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let schema = args.first().cloned().unwrap_or_else(JsValue::undefined);
-    let input = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
-    if schema.is_undefined() || schema.is_null() {
-        return Ok(JsValue::null());
-    }
-    let safe = schema
-        .as_object()
-        .and_then(|object| object.get(js_string!("safeParse"), context).ok())
-        .and_then(|value| value.as_object().and_then(JsFunction::from_object));
-    if let Some(safe) = safe {
-        let result = safe.call(&JsValue::undefined(), &[input], context)?;
-        if let Some(result) = result.as_object() {
-            let success = result.get(js_string!("success"), context)?.to_boolean();
-            if success {
-                return result.get(js_string!("data"), context);
-            }
-        }
-    }
-    Ok(JsValue::null())
-}
-
 /// `paseo.agents.ref(id)`: the SDK's timeline handle over the host's fetch and stream.
 const AGENT_REF: &str = r#"((fetchTimeline, openTimeline) => (agent) => {
     const id = typeof agent === "string" ? agent : agent.id;
@@ -6506,7 +6482,9 @@ fn validate_panel(
     if locations.is_empty() {
         return Err(type_error("workspace panel requires at least one location"));
     }
+    let min_width = panel_min_width(source, &format!("Workspace panel {id}"), context)?;
     let component = extract_function(source, "Component", context)?;
+    let component = crate::file_panel::wrap("workspacePanel", component.into(), context)?;
     Ok((
         WorkspacePanelContribution {
             id,
@@ -6514,9 +6492,26 @@ fn validate_panel(
             icon,
             context: panel_context,
             locations,
+            min_width,
         },
         component,
     ))
+}
+
+pub(crate) fn panel_min_width(
+    source: &JsObject,
+    label: &str,
+    context: &mut Context,
+) -> JsResult<Option<u32>> {
+    let value = source.get(js_string!("minWidth"), context)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .as_number()
+        .filter(|width| width.is_finite() && *width > 0.)
+        .map(|width| Some(width.ceil() as u32))
+        .ok_or_else(|| type_error(format!("{label} minWidth must be a positive finite number")))
 }
 
 fn validate_command_center_item(

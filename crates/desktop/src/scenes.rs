@@ -691,6 +691,8 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            modified: false,
+            min_width: None,
             agent_id: None,
             locations: vec!["workspace".into()],
             location: "workspace".into(),
@@ -713,6 +715,22 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     open_plugin_panel_tab(state, "local-example", "counter");
 }
 
+/// The popover of a plugin's footer row.
+pub(crate) fn plugin_sidebar_popover_scene(state: &mut State) {
+    plugin_footer_scene(state);
+    let mut popover = state.plugin_surfaces[0].clone();
+    let location = std::mem::replace(
+        &mut popover.location,
+        crate::plugin_panel::SIDEBAR_POPOVER.into(),
+    );
+    popover.panel_id = crate::plugin_panel::popover_id(&location, &popover.panel_id);
+    popover.tree = Some(NeutralUiTree {
+        panel_id: popover.panel_id.clone(),
+        ..live_counter_tree(9, 3, 9)
+    });
+    state.plugin_surfaces.push(popover);
+}
+
 /// A plugin's row and icons in the sidebar footer.
 pub(crate) fn plugin_footer_scene(state: &mut State) {
     default_scene(state);
@@ -727,6 +745,8 @@ pub(crate) fn plugin_footer_scene(state: &mut State) {
             "sidebarFooterIcon"
         };
         PluginWorkspacePanelSnapshot {
+            modified: false,
+            min_width: None,
             agent_id: None,
             locations: vec![location.into()],
             location: location.into(),
@@ -856,6 +876,8 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         ],
     };
     let panel = |location: &str, instance_id, root| PluginWorkspacePanelSnapshot {
+        modified: false,
+        min_width: None,
         agent_id: None,
         locations: vec![location.into()],
         location: location.into(),
@@ -2126,6 +2148,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("plugin-provider-icons", plugin_provider_icons_scene),
     ("plugin-greeting-screen", plugin_greeting_screen_scene),
     ("plugin-footer", plugin_footer_scene),
+    ("plugin-sidebar-popover", plugin_sidebar_popover_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));

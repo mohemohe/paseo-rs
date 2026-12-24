@@ -38,11 +38,11 @@ pub use types::{
     HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PanelLayout,
     PanelRenderInput, PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
     PluginClientHost, PluginComposerPillItem, PluginContributions, PluginEntities, PluginFilePanel,
-    PluginFileRequest, PluginFileTarget, PluginIcon, PluginLegacySidebarItem, PluginScreen,
-    PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginUiDiagnostic, PluginUiDiagnosticKind,
-    PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution,
+    PluginFileRequest, PluginFileTarget, PluginIcon, PluginLegacySidebarItem, PluginPanelTab,
+    PluginScreen, PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange,
+    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
+    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

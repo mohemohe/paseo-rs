@@ -574,6 +574,13 @@ impl State {
         } else {
             self.notify_plugin_workspace();
         }
+        if let Some(commands) = &self.bridge_commands {
+            let (plugin_id, target) = tab;
+            let _ = commands.send(BridgeCommand::PluginPanelTabClosed {
+                plugin_id: plugin_id.clone(),
+                tab: crate::plugin_panel::panel_tab(target, "explorer", &self.selected_workspace),
+            });
+        }
     }
 
     /// Whether a pane beside the explorer has the pull request; it is never in both.

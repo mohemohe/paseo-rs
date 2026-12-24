@@ -8,7 +8,7 @@ use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent};
 use crate::{
     AgentEventSink, AgentListInvocation, FilePanelInput, HostCallError, HostCompletion,
     NeutralUiTree, PanelRenderInput, PluginClientHost, PluginFileRequest, PluginFileTarget,
-    PluginUiEvent, PluginUiRuntime, RpcInvocation,
+    PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcInvocation,
 };
 
 /// One file on disk, with a version that counts its writes.
@@ -227,20 +227,21 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
     let changes: Vec<_> = events
         .into_iter()
         .filter_map(|event| match event {
-            PluginUiEvent::FileTabChanged {
-                tab_id,
-                modified,
-                title,
-            } => Some((tab_id, modified, title)),
+            PluginUiEvent::TabChanged { tab, change } => {
+                assert_eq!(tab.file, Some(("t".to_owned(), "a.notes".to_owned())));
+                assert_eq!(tab.panel_id, "notes");
+                Some(change)
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         changes,
         [
-            ("t".to_owned(), Some(true), None),
-            ("t".to_owned(), None, Some("Draft".to_owned())),
-            ("t".to_owned(), Some(false), None),
+            PluginTabChange::Modified(true),
+            PluginTabChange::Title("Draft".to_owned()),
+            PluginTabChange::Modified(false),
+            PluginTabChange::State(Some("kept".into())),
         ]
     );
 
@@ -404,5 +405,60 @@ fn a_panel_saves_on_its_way_out_and_follows_a_rename_unless_its_tab_closes() {
         .render_file_panel("notes", file_input("t", None))
         .unwrap();
     assert_eq!(host.text(), "theirs");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_workspace_panel_labels_its_tab_and_finds_its_state_again() {
+    let start = |min_width: &str| {
+        let source = format!(
+            r#"import {{useEffect}} from "react";
+            import {{useTabState}} from "@getpaseo/plugin/client";
+            import {{z}} from "zod";
+            export default client => {{
+                client.addWorkspacePanel({{id: "p", title: "P", icon: "File", minWidth: {min_width},
+                    Component: ({{tab, context}}) => {{
+                        const [page, setPage] = useTabState(tab, z.number(), 0);
+                        const {{setModified, setTitle}} = tab;
+                        useEffect(() => {{ setModified(true); setTitle("Draft"); setPage(page + 1); }},
+                            [setModified, setTitle]);
+                        return `${{context}} ${{page}}`;
+                    }}}});
+                return () => {{}};
+            }};"#
+        );
+        PluginUiRuntime::start_bundle_with_host(
+            synthetic_bundle(&source),
+            Arc::new(FileHost::default()),
+        )
+    };
+    assert!(start("0").is_err());
+    let runtime = start("420.5").unwrap();
+    assert_eq!(
+        runtime.contributions().workspace_panels[0].min_width,
+        Some(421)
+    );
+    let mut input = PanelRenderInput::new("w", "W");
+    input.tab_state = Some(json!(4));
+    runtime.render_workspace_panel("p", input).unwrap();
+    let events = wait_for(&runtime, "workspace 5");
+    let changes: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::TabChanged { tab, change } => {
+                assert_eq!((tab.panel_id.as_str(), tab.file), ("p", None));
+                Some(change)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            PluginTabChange::Modified(true),
+            PluginTabChange::Title("Draft".to_owned()),
+            PluginTabChange::State(Some(json!(5))),
+        ]
+    );
     runtime.shutdown().unwrap();
 }

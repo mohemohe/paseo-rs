@@ -16,8 +16,8 @@ use paseo_plugin_ui::{
     AgentEventSink, AgentListInvocation, ClientPluginBundle, ComposerPillContribution,
     ComposerSurface, HostCallError, HostCompletion, NeutralNode, NeutralUiTree, PanelRenderInput,
     PluginAgent, PluginAgentUpdate, PluginClientHost, PluginEntities, PluginFileRequest,
-    PluginFileTarget, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent,
+    PluginFileTarget, PluginPanelTab, PluginTabChange, PluginUiEvent, PluginUiRuntime,
+    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -203,6 +203,15 @@ pub(crate) enum PluginPanelCommand {
     },
     /// The visible composer, or the popover open over it, changed.
     ComposerChanged(ComposerMount),
+    /// A panel's tab was closed in the Explorer, which hides the others without closing them.
+    PanelTabClosed {
+        plugin_id: String,
+        tab: PluginPanelTab,
+    },
+    /// The user dismissed the popover of a plugin's sidebar item.
+    CloseSidebarPopover {
+        plugin_id: String,
+    },
     /// The files plugins' file panels show, in every tab that was opened once.
     FilePanelsChanged(FilePanelMounts),
     /// The daemon reported `plugin_settings_changed`: mounted `useSettings` hooks for
@@ -317,9 +326,29 @@ impl PluginRowInput {
     }
 }
 
+#[derive(Default)]
 struct ActivePanelInstance {
     instance_id: u64,
     workspace_id: String,
+    /// What the instance calls its tab, and whether it has unsaved changes.
+    title: Option<String>,
+    modified: bool,
+}
+
+/// Where the plugin settings file keeps the `tab.state` of a plugin's panel.
+fn tab_state_key(server: &str, plugin: &str, tab: &PluginPanelTab) -> String {
+    let file = tab.file.as_ref().map(|(_, path)| path);
+    serde_json::json!([
+        "tab",
+        server,
+        plugin,
+        tab.panel_id,
+        tab.location,
+        tab.workspace_id,
+        tab.agent_id,
+        file
+    ])
+    .to_string()
 }
 
 impl PluginRuntimeDetails {
@@ -393,6 +422,8 @@ struct RuntimeEntry {
     timeline: BTreeMap<PluginRowKey, PluginRowSnapshot>,
     panels: BTreeMap<(PluginPanelTarget, String), PluginWorkspacePanelSnapshot>,
     active_panel_instances: BTreeMap<(PluginPanelTarget, String), ActivePanelInstance>,
+    /// The instance of the sidebar item whose popover is open.
+    sidebar_popover: Option<u64>,
     /// By item and workspace; `None` when the item failed to draw there.
     row_badges: BTreeMap<(String, String), Option<Arc<paseo_plugin_ui::NeutralUiTree>>>,
     /// What this plugin draws above the visible composer.
@@ -490,6 +521,7 @@ impl RuntimeEntry {
             timeline: BTreeMap::new(),
             panels: BTreeMap::new(),
             active_panel_instances: BTreeMap::new(),
+            sidebar_popover: None,
             row_badges: BTreeMap::new(),
             composer: BTreeMap::new(),
             file_panels: BTreeMap::new(),
@@ -541,6 +573,8 @@ struct SupervisorState {
     open_panels: OpenPluginPanels,
     composer: ComposerMount,
     file_panels: FilePanelMounts,
+    /// The plugins' panels each open file tab showed, whose states go when the tab closes.
+    file_tabs: BTreeMap<String, Vec<(String, PluginPanelTab)>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
     /// Where the host's terminals are reported, until a plugin first asks for them.
     own_commands: Option<Sender<PluginPanelCommand>>,
@@ -585,6 +619,7 @@ impl SupervisorState {
             open_panels: BTreeSet::new(),
             composer: ComposerMount::default(),
             file_panels: FilePanelMounts::default(),
+            file_tabs: BTreeMap::new(),
             timelines: tokio_mpsc::unbounded_channel().0,
             own_commands: None,
         }
@@ -773,7 +808,20 @@ impl SupervisorState {
                     let restyled = self.workspace_input.as_ref().is_none_or(|old| {
                         old.theme != input.theme || old.host_label != input.host_label
                     });
-                    self.open_panels = open_panels;
+                    let previous = std::mem::replace(&mut self.open_panels, open_panels);
+                    if let Some(old) = &self.workspace_input
+                        && old.workspace_id == input.workspace_id
+                    {
+                        let closed = previous.difference(&self.open_panels);
+                        for (plugin, target, location) in closed {
+                            // The Explorer hides panels it keeps, and says when it closes one.
+                            if location == "workspace" {
+                                let tab = panel_tab(target, location, &old.workspace_id);
+                                let key = tab_state_key(&self.server_id, plugin, &tab);
+                                lock(&self.settings).forget(&key);
+                            }
+                        }
+                    }
                     self.workspace_input = Some(input);
                     self.render_all_panels(RenderScope::All);
                     if restyled {
@@ -781,6 +829,15 @@ impl SupervisorState {
                         self.render_all_composers(true);
                         self.render_all_file_panels(true);
                     }
+                    self.emit_snapshot();
+                }
+            }
+            PluginPanelCommand::PanelTabClosed { plugin_id, tab } => {
+                let key = tab_state_key(&self.server_id, &plugin_id, &tab);
+                lock(&self.settings).forget(&key);
+            }
+            PluginPanelCommand::CloseSidebarPopover { plugin_id } => {
+                if self.set_sidebar_popover(&plugin_id, None) {
                     self.emit_snapshot();
                 }
             }
@@ -826,6 +883,7 @@ impl SupervisorState {
             PluginPanelCommand::FilePanelsChanged(mounts) => {
                 if self.file_panels != mounts {
                     self.file_panels = mounts;
+                    self.follow_file_tabs();
                     self.render_all_file_panels(false);
                     self.emit_snapshot();
                 }
@@ -1070,6 +1128,7 @@ impl SupervisorState {
         entry.timeline.clear();
         entry.panels.clear();
         entry.active_panel_instances.clear();
+        entry.sidebar_popover = None;
         entry.row_badges.clear();
         entry.composer.clear();
         entry.file_panels.clear();
@@ -1392,6 +1451,37 @@ impl SupervisorState {
         changed
     }
 
+    /// The state of a panel goes with its tab: it moves when the file is renamed, also while
+    /// another panel shows it, and is dropped when the tab closes.
+    fn follow_file_tabs(&mut self) {
+        let (mounts, server) = (&self.file_panels, &self.server_id);
+        let mut settings = lock(&self.settings);
+        self.file_tabs.retain(|id, panels| {
+            let Some(path) = mounts.tabs.get(id) else {
+                for (plugin, tab) in panels {
+                    settings.forget(&tab_state_key(server, plugin, tab));
+                }
+                return false;
+            };
+            for (plugin, tab) in panels {
+                let old = tab_state_key(server, plugin, tab);
+                match &mut tab.file {
+                    Some((_, shown)) if shown != path => shown.clone_from(path),
+                    _ => continue,
+                }
+                let Some(value) = settings.get(&old).cloned() else {
+                    continue;
+                };
+                settings.forget(&old);
+                let new = tab_state_key(server, plugin, tab);
+                if let Err(error) = settings.save_device_setting(new, value) {
+                    eprintln!("paseo-desktop: cannot save the state of a plugin's tab: {error}");
+                }
+            }
+            true
+        });
+    }
+
     fn render_all_file_panels(&mut self, refresh: bool) {
         for plugin_id in self.entries.keys().cloned().collect::<Vec<_>>() {
             self.render_file_panels(&plugin_id, refresh);
@@ -1416,11 +1506,12 @@ impl SupervisorState {
             .collect::<BTreeMap<_, _>>();
         entry.file_panels.retain(|key, panel| {
             let kept = wanted.contains_key(key);
+            let closed = !self.file_panels.tabs.contains_key(&key.1);
             if !kept && let Ok(tree) = &panel.tree {
-                let _ = if self.file_panels.tabs.contains(&key.1) {
-                    runtime.unmount_workspace_panel(tree.instance_id)
-                } else {
+                let _ = if closed {
                     runtime.close_file_panel(tree.instance_id)
+                } else {
+                    runtime.unmount_workspace_panel(tree.instance_id)
                 };
             }
             kept
@@ -1440,6 +1531,17 @@ impl SupervisorState {
             input.host_id.clone_from(&self.server_id);
             input.layout.compact = self.compact;
             input.file = Some(mount.input.clone());
+            let tab = file_panel_tab(mount);
+            let state_key = tab_state_key(&self.server_id, plugin_id, &tab);
+            input.tab_state = lock(&self.settings).get(&state_key).cloned();
+            let shown = self.file_tabs.entry(mount.input.tab_id.clone());
+            let shown = shown.or_default();
+            if !shown
+                .iter()
+                .any(|(plugin, old)| plugin == plugin_id && *old == tab)
+            {
+                shown.push((plugin_id.to_owned(), tab));
+            }
             let tree = runtime
                 .render_file_panel(&mount.panel_id, input)
                 .map(Arc::new)
@@ -1512,6 +1614,7 @@ impl SupervisorState {
                 icon: screen.icon,
                 locations: vec!["settings".into()],
                 context: "settings".into(),
+                min_width: None,
             }
         }));
         // Workspace registrations also supply the parameterless launchers. Agent
@@ -1537,7 +1640,32 @@ impl SupervisorState {
                 }
             }
         }
+        let popover = entry.sidebar_popover.and_then(|owner| {
+            let mut mounted = entry.active_panel_instances.iter();
+            let ((item, location), _) = mounted.find(|(_, active)| active.instance_id == owner)?;
+            let key = (item.clone(), location.clone());
+            let title = targets.get(&key)?.title.clone();
+            Some((
+                key,
+                surface(
+                    &popover_id(location, &item.panel_id),
+                    title,
+                    SIDEBAR_POPOVER,
+                ),
+            ))
+        });
+        if popover.is_none() {
+            entry.sidebar_popover = None;
+        }
+        if let Some((_, contribution)) = &popover {
+            let key = (contribution.id.as_str().into(), SIDEBAR_POPOVER.into());
+            targets.insert(key, contribution);
+        }
         let requested = |(target, location): &(PluginPanelTarget, String)| match location.as_str() {
+            SIDEBAR_POPOVER => popover.as_ref().is_some_and(|((item, location), _)| {
+                let key = format!("plugin:{plugin_id}:{}", item.panel_id);
+                self.sidebar_visible && !self.hidden_items.contains(&(location != "sidebar", key))
+            }),
             location if is_sidebar(location) => {
                 let key = format!("plugin:{plugin_id}:{}", target.panel_id);
                 self.sidebar_visible && !self.hidden_items.contains(&(location != "sidebar", key))
@@ -1601,12 +1729,18 @@ impl SupervisorState {
                         agent_id: target.agent_id.clone(),
                         workspace_id: input.workspace_id.clone(),
                         title: contribution.title.clone(),
+                        modified: false,
+                        min_width: contribution.min_width,
                         icon: contribution.icon.clone(),
                         tree: None,
                         error: None,
                     });
             panel.locations.clone_from(&contribution.locations);
-            panel.title.clone_from(&contribution.title);
+            let active = entry.active_panel_instances.get(&key);
+            let title = active.and_then(|active| active.title.as_ref());
+            panel.title.clone_from(title.unwrap_or(&contribution.title));
+            panel.modified = active.is_some_and(|active| active.modified);
+            panel.min_width = contribution.min_width;
             panel.icon.clone_from(&contribution.icon);
             panel.workspace_id.clone_from(&input.workspace_id);
             if !entry.active_panel_instances.contains_key(&key) {
@@ -1619,8 +1753,11 @@ impl SupervisorState {
                 }
                 continue;
             }
-            let result = match location.as_str() {
-                location if is_sidebar(location) => {
+            let result = match (location.as_str(), entry.sidebar_popover) {
+                (SIDEBAR_POPOVER, Some(owner)) => {
+                    runtime.render_sidebar_popover(owner, input.clone())
+                }
+                (location, _) if is_sidebar(location) => {
                     input.current_screen = route.map(|r| (r.screen_id.clone(), r.params.clone()));
                     if location == "sidebar" {
                         runtime.render_sidebar_header_item(&target.panel_id, input.clone())
@@ -1628,25 +1765,31 @@ impl SupervisorState {
                         runtime.render_sidebar_footer_item(&target.panel_id, input.clone())
                     }
                 }
-                "screen" => {
+                ("screen", _) => {
                     let Some(route) = route else { continue };
                     runtime.render_screen(&target.panel_id, route.params.clone(), input.clone())
                 }
-                "settings" => runtime.render_settings_screen(&target.panel_id, input.clone()),
-                _ => runtime.render_workspace_panel(&target.panel_id, input.clone()),
+                ("settings", _) => runtime.render_settings_screen(&target.panel_id, input.clone()),
+                _ => {
+                    let tab = panel_tab(target, location, &input.workspace_id);
+                    let key = tab_state_key(&self.server_id, plugin_id, &tab);
+                    input.tab_state = lock(&self.settings).get(&key).cloned();
+                    runtime.render_workspace_panel(&target.panel_id, input.clone())
+                }
             };
             match result {
                 Ok(tree) => {
                     let instance_id = tree.instance_id;
                     panel.tree = Some(tree);
                     panel.error = None;
-                    entry.active_panel_instances.insert(
-                        key,
-                        ActivePanelInstance {
+                    let active = entry.active_panel_instances.entry(key).or_default();
+                    if active.instance_id != instance_id {
+                        *active = ActivePanelInstance {
                             instance_id,
-                            workspace_id: input.workspace_id,
-                        },
-                    );
+                            ..Default::default()
+                        };
+                    }
+                    active.workspace_id = input.workspace_id;
                 }
                 Err(error) => {
                     if location == "screen" || is_sidebar(location) {
@@ -1795,6 +1938,88 @@ impl SupervisorState {
         );
     }
 
+    /// Shows the popover that the sidebar item mounted as `owner` opened, or closes the plugin's.
+    fn set_sidebar_popover(&mut self, plugin_id: &str, owner: Option<u64>) -> bool {
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        if owner.is_none() && entry.sidebar_popover.is_none() {
+            return false;
+        }
+        entry.sidebar_popover = owner;
+        self.render_entry_panels(plugin_id, RenderScope::Navigation);
+        true
+    }
+
+    /// Returns whether the change is part of the panels' snapshot.
+    fn apply_tab_change(
+        &mut self,
+        plugin_id: &str,
+        tab: PluginPanelTab,
+        change: PluginTabChange,
+    ) -> bool {
+        if let PluginTabChange::State(value) = change {
+            let key = tab_state_key(&self.server_id, plugin_id, &tab);
+            let mut settings = lock(&self.settings);
+            let Some(value) = value else {
+                settings.forget(&key);
+                return false;
+            };
+            if let Err(error) = settings.save_device_setting(key, value) {
+                eprintln!("paseo-desktop: cannot save the state of a plugin's tab: {error}");
+            }
+            return false;
+        }
+        let (modified, title) = match change {
+            PluginTabChange::Modified(modified) => (Some(modified), None),
+            PluginTabChange::Title(title) => (None, Some(title)),
+            PluginTabChange::State(_) => return false,
+        };
+        if let Some((tab_id, _)) = tab.file {
+            let event = BridgeEvent::PluginFileTab(FileTabUpdate {
+                plugin_id: plugin_id.to_owned(),
+                tab_id,
+                modified,
+                title,
+            });
+            let _ = emit(&self.events, &self.waker, event);
+            return false;
+        }
+        let target = PluginPanelTarget {
+            panel_id: tab.panel_id,
+            agent_id: tab.agent_id,
+        };
+        let key = (target, tab.location);
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        let (Some(active), Some(panel)) = (
+            entry.active_panel_instances.get_mut(&key),
+            entry.panels.get_mut(&key),
+        ) else {
+            return false;
+        };
+        if active.workspace_id != tab.workspace_id {
+            return false;
+        }
+        if let Some(modified) = modified {
+            active.modified = modified;
+            panel.modified = modified;
+        }
+        if let Some(title) = title {
+            active.title = Some(title).filter(|title| !title.is_empty());
+            let registered = || {
+                let panels = entry.runtime.as_ref()?.contributions().workspace_panels;
+                let mut panels = panels.into_iter();
+                Some(panels.find(|panel| panel.id == key.0.panel_id)?.title)
+            };
+            if let Some(title) = active.title.clone().or_else(registered) {
+                panel.title = title;
+            }
+        }
+        true
+    }
+
     fn drain_runtime_events(&mut self) {
         let plugin_ids = self.entries.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
@@ -1837,19 +2062,12 @@ impl SupervisorState {
                             let _ = self.timelines.send(request);
                         }
                     }
-                    PluginUiEvent::FileTabChanged {
-                        tab_id,
-                        modified,
-                        title,
-                    } => {
-                        let update = FileTabUpdate {
-                            plugin_id: plugin_id.clone(),
-                            tab_id,
-                            modified,
-                            title,
-                        };
-                        let event = BridgeEvent::PluginFileTab(update);
-                        let _ = emit(&self.events, &self.waker, event);
+                    PluginUiEvent::SidebarPopover { instance_id, open } => {
+                        let owner = open.then_some(instance_id);
+                        changed |= self.set_sidebar_popover(&plugin_id, owner);
+                    }
+                    PluginUiEvent::TabChanged { tab, change } => {
+                        changed |= self.apply_tab_change(&plugin_id, tab, change);
                     }
                     PluginUiEvent::ComposerPillFailed { message } => {
                         self.emit_composer(PluginComposerEvent::Failed(message));
@@ -2119,6 +2337,10 @@ impl SupervisorState {
                                         .get(&(item.id.as_str().into(), location.into()))
                                 }),
                         )
+                        .chain({
+                            let panels = entry.panels.values();
+                            panels.filter(|panel| panel.location == SIDEBAR_POPOVER)
+                        })
                         .chain(contributions.settings_screens.iter().filter_map(|screen| {
                             entry
                                 .panels
@@ -2190,7 +2412,18 @@ impl SupervisorState {
 /// Where a plugin's sidebar items are drawn: rows above the workspace list, rows above the footer's
 /// icon line, and icons on that line.
 pub(crate) fn is_sidebar(location: &str) -> bool {
-    matches!(location, "sidebar" | "sidebarFooter" | "sidebarFooterIcon")
+    matches!(
+        location,
+        "sidebar" | "sidebarFooter" | "sidebarFooterIcon" | SIDEBAR_POPOVER
+    )
+}
+
+/// Where the open popover of a plugin's sidebar item is mounted.
+pub(crate) const SIDEBAR_POPOVER: &str = "sidebarPopover";
+
+/// The panel id of a sidebar item's popover, as the runtime names it.
+pub(crate) fn popover_id(location: &str, item_id: &str) -> String {
+    format!("popover:{location}:{item_id}")
 }
 
 fn surface(id: &str, title: String, location: &str) -> paseo_plugin_ui::WorkspacePanelContribution {
@@ -2200,6 +2433,28 @@ fn surface(id: &str, title: String, location: &str) -> paseo_plugin_ui::Workspac
         icon: None,
         locations: vec![location.into()],
         context: location.into(),
+        min_width: None,
+    }
+}
+
+pub(crate) fn panel_tab(
+    target: &PluginPanelTarget,
+    location: &str,
+    workspace_id: &str,
+) -> PluginPanelTab {
+    PluginPanelTab {
+        panel_id: target.panel_id.clone(),
+        location: location.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        agent_id: target.agent_id.clone(),
+        file: None,
+    }
+}
+
+fn file_panel_tab(mount: &FilePanelMount) -> PluginPanelTab {
+    PluginPanelTab {
+        file: Some((mount.input.tab_id.clone(), mount.input.path.clone())),
+        ..panel_tab(&mount.panel_id.as_str().into(), "file", &mount.workspace_id)
     }
 }
 
@@ -3052,7 +3307,7 @@ mod tests {
                 client.addFilePanel({id: "notes", title: "Notes", icon: "File", files: {extensions: ["md"]},
                     Component: ({file, tab, params}) => createElement("Pressable", {
                         label: `${file.path} ${file.size} ${params.lineStart ?? "-"}`,
-                        onPress: () => tab.setModified(true)})});
+                        onPress: () => { tab.setModified(true); tab.setState(null); }})});
                 return () => {};
             }"#,
         );
@@ -3081,7 +3336,10 @@ mod tests {
         let mounts = |panels: &[&FilePanelMount]| {
             PluginPanelCommand::FilePanelsChanged(FilePanelMounts {
                 panels: panels.iter().map(|mount| (*mount).clone()).collect(),
-                tabs: Default::default(),
+                tabs: panels
+                    .iter()
+                    .map(|mount| (mount.input.tab_id.clone(), mount.input.path.clone()))
+                    .collect(),
             })
         };
         state.process_command(mounts(&[&first, &second]));
@@ -3153,6 +3411,32 @@ mod tests {
                 title: None,
             })
         );
+
+        // What the panel kept waits while another panel shows the file, and goes with the tab.
+        let kept = |state: &SupervisorState, mount: &FilePanelMount| {
+            let key = tab_state_key(&state.server_id, ID, &file_panel_tab(mount));
+            lock(&state.settings).get(&key).cloned()
+        };
+        let hidden = |path: &str| {
+            PluginPanelCommand::FilePanelsChanged(FilePanelMounts {
+                panels: Vec::new(),
+                tabs: [("first".to_owned(), path.to_owned())].into(),
+            })
+        };
+        assert_eq!(kept(&state, &first), Some(Value::Null));
+        state.process_command(hidden("a.md"));
+        assert_eq!(kept(&state, &first), Some(Value::Null));
+        // The file is renamed meanwhile.
+        let mut renamed = first.clone();
+        renamed.input.path = "b.md".into();
+        state.process_command(hidden("b.md"));
+        assert_eq!(kept(&state, &first), None);
+        assert_eq!(kept(&state, &renamed), Some(Value::Null));
+        state.process_command(mounts(&[&renamed]));
+        assert_eq!(kept(&state, &renamed), Some(Value::Null));
+        state.process_command(hidden("b.md"));
+        state.process_command(mounts(&[]));
+        assert_eq!(kept(&state, &renamed), None);
         state.shutdown_all_runtimes();
     }
 
@@ -3491,6 +3775,112 @@ mod tests {
             !std::iter::from_fn(|| requests.try_recv().ok())
                 .any(|command| matches!(command, ControlCommand::InvokePluginRpc(_)))
         );
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn panels_label_their_tabs_and_sidebar_items_open_popovers() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("tabs");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {createElement, useState} from "react";
+            export default function contribute(client) {
+                client.addWorkspacePanel({id: "notes", title: "Notes", icon: "File", minWidth: 480,
+                    Component({tab}) {
+                        return createElement("Pressable", {label: String(tab.state), onPress() {
+                            tab.setModified(true); tab.setTitle("Draft"); tab.setState("kept");
+                        }});
+                    }
+                });
+                const Details = ({close}) => {
+                    const [count, setCount] = useState(0);
+                    return createElement("Pressable", {label: String(count),
+                        onPress: () => count ? close() : setCount(1)});
+                };
+                client.addSidebarHeaderItem({id: "item", title: "Item", Component({openPopover}) {
+                    return createElement("SidebarRow", {label: "Item", onPress: () => openPopover(Details)});
+                }});
+                return () => {};
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        state.catalog_loaded(vec![catalog]);
+        assert_eq!(state.entries[ID].error, None);
+        type Key = (PluginPanelTarget, String);
+        let notes: Key = ("notes".into(), "workspace".into());
+        let label = |state: &SupervisorState, key: &Key| {
+            let tree = state.entries[ID].panels.get(key)?.tree.as_ref()?;
+            let NeutralNode::Element { props, .. } = &tree.root else {
+                return None;
+            };
+            Some(props["label"].as_str()?.to_owned())
+        };
+        let press = |state: &mut SupervisorState, key: &Key| {
+            let tree = state.entries[ID].panels[key].tree.clone().unwrap();
+            let NeutralNode::Element { events, .. } = &tree.root else {
+                panic!()
+            };
+            state.dispatch_ui_event(ID, &tree.panel_id, tree.revision, events["onPress"], None);
+            state.drain_runtime_events();
+        };
+        let show = |workspace: &str, open: bool| PluginPanelCommand::WorkspaceChanged {
+            theme: Default::default(),
+            host_label: "Local".into(),
+            workspace_id: workspace.into(),
+            workspace_name: "Workspace".into(),
+            open_panels: open
+                .then(|| (ID.into(), "notes".into(), "workspace".into()))
+                .into_iter()
+                .collect(),
+        };
+        let tab = |state: &SupervisorState| {
+            let panel = &state.entries[ID].panels[&notes];
+            (panel.title.clone(), panel.modified, panel.min_width)
+        };
+        state.process_command(show("ws", true));
+        assert_eq!(label(&state, &notes).as_deref(), Some("undefined"));
+        assert_eq!(tab(&state), ("Notes".into(), false, Some(480)));
+        press(&mut state, &notes);
+        assert_eq!(tab(&state), ("Draft".into(), true, Some(480)));
+
+        // The tab stays open while another workspace shows: its state outlives the component.
+        state.process_command(show("other", false));
+        state.process_command(show("ws", true));
+        assert_eq!(label(&state, &notes).as_deref(), Some("kept"));
+        assert_eq!(tab(&state), ("Notes".into(), false, Some(480)));
+        state.process_command(show("ws", false));
+        state.process_command(show("ws", true));
+        assert_eq!(label(&state, &notes).as_deref(), Some("undefined"));
+
+        state.process_command(PluginPanelCommand::NavigationChanged {
+            current_screen: None,
+            sidebar_visible: true,
+            hidden_items: Default::default(),
+        });
+        let item: Key = ("item".into(), "sidebar".into());
+        let popover: Key = (
+            popover_id("sidebar", "item").as_str().into(),
+            SIDEBAR_POPOVER.into(),
+        );
+        press(&mut state, &item);
+        assert_eq!(label(&state, &popover).as_deref(), Some("0"));
+        press(&mut state, &popover);
+        assert_eq!(label(&state, &popover).as_deref(), Some("1"));
+        press(&mut state, &popover);
+        assert_eq!(label(&state, &popover), None);
+        press(&mut state, &item);
+        assert_eq!(label(&state, &popover).as_deref(), Some("0"));
+        state.process_command(PluginPanelCommand::CloseSidebarPopover {
+            plugin_id: ID.into(),
+        });
+        assert!(!state.entries[ID].panels.contains_key(&popover));
         state.shutdown_all_runtimes();
     }
 

@@ -896,6 +896,8 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![crate::state::PluginWorkspacePanelSnapshot {
+            modified: false,
+            min_width: None,
             agent_id: None,
             locations: vec!["explorer".into()],
             location: "explorer".into(),

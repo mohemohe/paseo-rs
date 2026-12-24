@@ -635,6 +635,30 @@ fn footer_rows_and_icons_move_among_their_own_kind() {
 }
 
 #[test]
+fn a_sidebar_items_popover_closes_without_its_plugin() {
+    let mut state = State::default();
+    crate::scenes::plugin_sidebar_popover_scene(&mut state);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let body = "sidebar-popover-footer-example-sidebarFooter-limits-body-canvas";
+    assert!(rt.find(body).is_some());
+    // A header item may share the footer item's id; the popover belongs to one of them.
+    rt.update(|state, _| {
+        let mut header = state.plugin_surfaces[0].clone();
+        header.location = "sidebar".into();
+        state.plugin_surfaces.push(header);
+    });
+    rt.frame(0.016);
+    assert!(rt.find(body).is_some());
+    assert!(rt.find(&body.replace("sidebarFooter", "sidebar")).is_none());
+    rt.update(|state, _| state.close_sidebar_popover("footer-example"));
+    rt.frame(1.);
+    rt.frame(1.);
+    assert!(rt.find(body).is_none());
+    assert!(rt.state.plugin_surfaces.len() > 1);
+}
+
+#[test]
 fn footer_icons_without_room_move_behind_the_caret() {
     let mut state = State::default();
     crate::scenes::plugin_footer_scene(&mut state);

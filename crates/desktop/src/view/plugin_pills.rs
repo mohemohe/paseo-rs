@@ -22,7 +22,7 @@ use crate::theme::{self, Theme, type_scale};
 /// Upstream `PANEL_OFFSET`: a panel is parked over the composer, not hung off its pill.
 pub(super) const PANEL_GUTTER: f32 = 12.0;
 pub(super) const PANEL_MAX_HEIGHT: f32 = 440.0;
-const POPOVER_WIDTH: (f32, f32) = (280.0, 420.0);
+pub(super) const POPOVER_WIDTH: (f32, f32) = (280.0, 420.0);
 /// Upstream `PILL_ICON_SIZE`.
 const ICON: f32 = 14.0;
 
@@ -360,6 +360,33 @@ fn menu_icon(state: &State, source: &PluginIcon, t: &Theme) -> El {
     crate::plugin_icons::glyph(state, Some(source), 16.0, t.foreground_muted)
 }
 
+/// What a plugin's popover shows: its component, why that failed, or that it is on its way.
+pub(super) fn canvas(
+    state: &State,
+    drawn: Option<Result<&NeutralUiTree, &str>>,
+    plugin_id: &str,
+    key: &str,
+    t: &Theme,
+) -> El {
+    let body = match drawn {
+        Some(Ok(tree)) => component(state, tree, plugin_id, key, t),
+        Some(Err(error)) => text(error.to_owned())
+            .role("alert")
+            .font(type_scale::sm())
+            .color(t.status_danger)
+            .w_full()
+            .padding(12.0)
+            .wrap(),
+        None => el().w_full().h(48.0).center().child(spinner(key, state, t)),
+    };
+    col()
+        .key(format!("{key}-canvas"))
+        .w_full()
+        .max_h(PANEL_MAX_HEIGHT)
+        .clip_rounded(0.0)
+        .child(body)
+}
+
 /// Upstream `PluginPopoverSurface`: a bounded canvas with no padding of its own.
 #[allow(clippy::too_many_arguments)]
 fn popover(
@@ -384,29 +411,9 @@ fn popover(
         .on_close(|state: &mut State| state.close_plugin_pill());
     if let Some(open) = open {
         let body_key = format!("{key}-body");
-        let body = match plugin.composer.surfaces.get(&open.surface) {
-            Some(Ok(tree)) => component(state, tree, &plugin.plugin_id, &body_key, t),
-            Some(Err(error)) => text(error.clone())
-                .role("alert")
-                .font(type_scale::sm())
-                .color(t.status_danger)
-                .w_full()
-                .padding(12.0)
-                .wrap(),
-            None => el()
-                .w_full()
-                .h(48.0)
-                .center()
-                .child(spinner(&body_key, state, t)),
-        };
-        panel = panel.child(
-            col()
-                .key(format!("{body_key}-canvas"))
-                .w_full()
-                .max_h(PANEL_MAX_HEIGHT)
-                .clip_rounded(0.0)
-                .child(body),
-        );
+        let drawn = plugin.composer.surfaces.get(&open.surface);
+        let drawn = drawn.map(|drawn| drawn.as_deref().map_err(String::as_str));
+        panel = panel.child(canvas(state, drawn, &plugin.plugin_id, &body_key, t));
     }
     panel.build(&theme::kit(t.dark), layer)
 }

@@ -187,7 +187,7 @@ fn an_open_file_asks_once_and_mounts_the_plugins_panel() {
     assert!(rt.find("file-panel-use").is_none());
     // The panel left a tab that stays open.
     let left = sent(&rx).unwrap();
-    assert!(left.panels.is_empty() && left.tabs.contains(&tab));
+    assert!(left.panels.is_empty() && left.tabs.contains_key(&tab));
     let saved = rt.state.prefs.app_settings().file_panel_associations;
     assert_eq!(
         saved,
@@ -231,7 +231,7 @@ fn a_renamed_file_keeps_its_panel_and_a_closed_tab_is_told_apart() {
     });
     settle(&mut rt);
     let left = sent(&rx).unwrap();
-    assert!(left.panels.len() == 1 && !left.tabs.contains(&before.tab_id));
+    assert!(left.panels.len() == 1 && !left.tabs.contains_key(&before.tab_id));
 }
 
 #[test]

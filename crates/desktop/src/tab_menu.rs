@@ -121,6 +121,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
             Slot::Other(WorkspaceTab::File { path }) if s.file_tab(path)?.unsaved() => {
                 Some(path.as_str())
             }
+            Slot::Other(tab) => Some(s.modified_plugin_panel(tab)?.title.as_str()),
             _ => None,
         })
         .collect();

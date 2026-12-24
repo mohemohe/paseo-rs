@@ -50,7 +50,7 @@ pub(super) fn sidebar(
 ) -> El {
     project_menu::dialog(state, t, kit, layer);
     let width = state.visible_sidebar_width();
-    let nav = nav_rows(state, t);
+    let nav = nav_rows(state, t, kit, layer);
     // Without navigation rows the list starts under the titlebar row (upstream
     // `desktopListTopGap`).
     let list_top = if nav.is_some() { 2.0 } else { 10.0 };
@@ -358,7 +358,7 @@ fn arrange<'a>(
 }
 
 /// The plugins' sidebar items (upstream `SidebarNavRows`), or `None` when there are none.
-fn nav_rows(state: &State, t: &Theme) -> Option<El> {
+fn nav_rows(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let rows: Vec<_> = nav_items(state)
         .into_iter()
         .filter(|item| item.visible)
@@ -369,7 +369,10 @@ fn nav_rows(state: &State, t: &Theme) -> Option<El> {
                 source,
                 t,
             )),
-            NavSource::Panel(panel) => crate::plugin_view::sidebar_item(state, panel, t),
+            NavSource::Panel(panel) => {
+                let row = crate::plugin_view::sidebar_item(state, panel, t)?;
+                Some(plugin_popover(state, panel, row, t, kit, layer))
+            }
             NavSource::Usage => None,
         })
         .collect();
@@ -382,6 +385,60 @@ fn nav_rows(state: &State, t: &Theme) -> Option<El> {
             .gap(2.0)
             .children(rows)
     })
+}
+
+/// The sidebar item with the popover it opened (upstream `SidebarPopoverSurface`).
+fn plugin_popover(
+    state: &State,
+    item: &crate::state::PluginWorkspacePanelSnapshot,
+    trigger: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    use super::plugin_pills::{POPOVER_WIDTH, canvas};
+    use crate::plugin_panel::{SIDEBAR_POPOVER, popover_id};
+    let mut open = state.plugin_surfaces.iter().filter(|panel| {
+        panel.location == SIDEBAR_POPOVER
+            && panel.plugin_id == item.plugin_id
+            && panel.panel_id == popover_id(&item.location, &item.panel_id)
+    });
+    let Some(open) = open.next() else {
+        return trigger;
+    };
+    let drawn = match (&open.error, &open.tree) {
+        (Some(error), _) => Some(Err(error.as_str())),
+        (None, tree) => tree.as_ref().map(Ok),
+    };
+    let key = format!(
+        "sidebar-popover-{}-{}-{}",
+        item.plugin_id, item.location, item.panel_id
+    );
+    let plugin_id = item.plugin_id.clone();
+    let row = item.location != "sidebarFooterIcon";
+    let anchored = Popover::new(key.as_str())
+        .trigger(trigger)
+        .label(item.title.clone())
+        .open(true)
+        .placement(if item.location == "sidebar" {
+            Placement::RightStart
+        } else {
+            Placement::TopStart
+        })
+        .gutter(8.0)
+        .padding(0.0)
+        .min_width(POPOVER_WIDTH.0)
+        .max_width(POPOVER_WIDTH.1)
+        .child(canvas(
+            state,
+            drawn,
+            &item.plugin_id,
+            &format!("{key}-body"),
+            t,
+        ))
+        .on_close(move |state: &mut State| state.close_sidebar_popover(&plugin_id))
+        .build(kit, layer);
+    if row { anchored.w_full() } else { anchored }
 }
 
 /// A shortcut as upstream's `Shortcut` badge: `surface3` at half opacity, radius 6, 4/2 pt
@@ -2832,7 +2889,9 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 plugin_icons.extend(crate::plugin_view::FooterIcon::of(panel));
             }
             NavSource::Panel(panel) => {
-                item_rows.extend(crate::plugin_view::sidebar_item(state, panel, t));
+                if let Some(row) = crate::plugin_view::sidebar_item(state, panel, t) {
+                    item_rows.push(plugin_popover(state, panel, row, t, kit, layer));
+                }
             }
             NavSource::Legacy(_) => {}
         }
@@ -2848,7 +2907,16 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         Vec::new()
     };
-    let more = (!hidden.is_empty()).then(|| footer_more_menu(state, &hidden, t, kit, layer));
+    let more = (!hidden.is_empty()).then(|| {
+        let more = footer_more_menu(state, &hidden, t, kit, layer);
+        hidden.iter().fold(more, |more, icon| {
+            plugin_popover(state, icon.panel, more, t, kit, layer)
+        })
+    });
+    let plugin_icons: Vec<_> = plugin_icons
+        .iter()
+        .map(|icon| plugin_popover(state, icon.panel, icon.button(state, t), t, kit, layer))
+        .collect();
     let help = help_menu(state, t, kit, layer);
     let icons_line = row()
         .key("sidebar-footer-icons")
@@ -2862,7 +2930,7 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .child(host_picker(state, t, kit, layer))
         .child(schedules)
         .child(archived)
-        .children(plugin_icons.iter().map(|icon| icon.button(state, t)))
+        .children(plugin_icons)
         .child(spacer())
         .child(help)
         .children(more)

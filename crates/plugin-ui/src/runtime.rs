@@ -54,11 +54,15 @@ pub(crate) enum RenderTarget {
         item_id: String,
     },
     SidebarFooterItem(String),
+    /// What the sidebar item mounted as this instance last passed to `openPopover`.
+    SidebarPopover(u64),
     WorkspaceRowBadgeItem(String),
     SettingsScreen(String),
     Composer(ComposerSurface),
     FilePanel(String),
 }
+
+const SIDEBAR_POPOVER: &str = "sidebarPopover";
 
 /// Keeps one agent's icon, item and popovers in separate component instances.
 fn composer_location(surface: &ComposerSurface) -> String {
@@ -295,6 +299,16 @@ impl PluginUiRuntime {
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
         self.render_component(RenderTarget::SidebarFooterItem(item_id.to_owned()), input)
+    }
+
+    /// The popover that the sidebar item mounted as `item` opened.
+    pub fn render_sidebar_popover(
+        &self,
+        item: u64,
+        mut input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        input.location = SIDEBAR_POPOVER.into();
+        self.render_component(RenderTarget::SidebarPopover(item), input)
     }
 
     /// One instance per workspace: `input.workspace_id` names the row the item is drawn on.
@@ -1002,6 +1016,24 @@ impl ClientWorker {
                         None,
                     )
                 }
+                RenderTarget::SidebarPopover(item) => {
+                    let owner = state.instances.get(item);
+                    let content = state.item_popovers.get(item);
+                    let (owner, content) =
+                        owner
+                            .zip(content)
+                            .ok_or_else(|| PluginError::ContributionValidation {
+                                message: "the sidebar item has no popover".into(),
+                            })?;
+                    (
+                        // Its handlers and text fields are not the item's own, and the header and
+                        // the footer may use the same item id.
+                        format!("popover:{}:{}", owner.input.location, owner.panel_id),
+                        owner.registration_id,
+                        content.clone(),
+                        None,
+                    )
+                }
                 RenderTarget::WorkspaceRowBadgeItem(id) => {
                     let item = state
                         .workspace_row_badge_items
@@ -1054,7 +1086,7 @@ impl ClientWorker {
                 .values()
                 .find(|instance| {
                     instance.registration_id == registration_id
-                        && (surface
+                        && (surface && instance.input.location != SIDEBAR_POPOVER
                             || (instance.input.workspace_id == input.workspace_id
                                 && instance.input.agent_id == input.agent_id
                                 && instance.input.location == input.location
@@ -1075,8 +1107,8 @@ impl ClientWorker {
         // Another Content in the same popover is another component: its hooks start over.
         let existing = existing.filter(|id| {
             let mut state = self.state.0.borrow_mut();
-            let same =
-                composer.is_none() || JsObject::equals(&state.instances[id].component, &component);
+            let popover = composer.is_some() || matches!(target, RenderTarget::SidebarPopover(_));
+            let same = !popover || JsObject::equals(&state.instances[id].component, &component);
             if !same {
                 state.unmount_instance(*id);
             }
@@ -1190,7 +1222,7 @@ impl ClientWorker {
         };
         let composer = composer.map(|surface| (instance_id, surface));
         let context = &mut self.context;
-        let props = create_panel_props(&input, timeline, kind, composer, context);
+        let props = create_panel_props(&input, instance_id, timeline, kind, composer, context);
         let props = props.and_then(|props| {
             if let Some(file) = &input.file {
                 crate::file_panel::extend_props(&props, file, instance_id, context)?;
@@ -2020,7 +2052,7 @@ fn composer_component(
                     && instance.input.workspace_id == input.workspace_id
                     && instance.input.agent_id == input.agent_id
             })?;
-            let content = state.composer_popovers.get(&owner.id)?;
+            let content = state.item_popovers.get(&owner.id)?;
             Some((registration_id, content.clone()))
         }
         ComposerSurface::Icon { key } => {
@@ -2196,6 +2228,7 @@ fn file_tab(input: &PanelRenderInput) -> Option<&str> {
 
 fn create_panel_props(
     input: &PanelRenderInput,
+    instance_id: u64,
     timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
     kind: Option<crate::host::RegistrationKind>,
     composer: Option<(u64, ComposerSurface)>,
@@ -2352,12 +2385,12 @@ fn create_panel_props(
             ComposerSurface::Item { .. } => {
                 props
                     .function(
-                        composer_callback(composer_open_popover, instance_id),
+                        item_callback(item_open_popover, instance_id),
                         js_string!("openPopover"),
                         1,
                     )
                     .function(
-                        composer_callback(composer_open_screen, instance_id),
+                        item_callback(item_open_screen, instance_id),
                         js_string!("openScreen"),
                         1,
                     );
@@ -2365,25 +2398,42 @@ fn create_panel_props(
             ComposerSurface::ItemPopover { .. } => {
                 props
                     .function(
-                        composer_callback(composer_close_popover, instance_id),
+                        item_callback(item_close_popover, instance_id),
                         js_string!("close"),
                         0,
                     )
                     .function(
-                        composer_callback(composer_open_screen, instance_id),
+                        item_callback(item_open_screen, instance_id),
                         js_string!("openScreen"),
                         1,
                     );
             }
             ComposerSurface::PillPopover { .. } => {
                 props.function(
-                    composer_callback(composer_close_popover, instance_id),
+                    item_callback(item_close_popover, instance_id),
                     js_string!("close"),
                     0,
                 );
             }
         }
         return Ok(props.build());
+    }
+    if input.location == SIDEBAR_POPOVER {
+        return Ok(ObjectInitializer::new(context)
+            .property(js_string!("host"), host, Attribute::all())
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .function(
+                item_callback(item_close_popover, instance_id),
+                js_string!("close"),
+                0,
+            )
+            .function(
+                item_callback(item_open_screen, instance_id),
+                js_string!("openScreen"),
+                1,
+            )
+            .build());
     }
     use crate::host::RegistrationKind;
     if kind == Some(RegistrationKind::WorkspaceRowBadgeItem) {
@@ -2419,7 +2469,11 @@ fn create_panel_props(
             .property(js_string!("theme"), theme, Attribute::all())
             .property(js_string!("layout"), layout, Attribute::all())
             .function(
-                NativeFunction::from_copy_closure(open_screen),
+                if sidebar {
+                    item_callback(item_open_screen, instance_id)
+                } else {
+                    NativeFunction::from_copy_closure(open_screen)
+                },
                 js_string!("openScreen"),
                 1,
             );
@@ -2427,7 +2481,7 @@ fn create_panel_props(
             props
                 .property(js_string!("currentScreen"), route, Attribute::all())
                 .function(
-                    NativeFunction::from_copy_closure(open_popover),
+                    item_callback(item_open_popover, instance_id),
                     js_string!("openPopover"),
                     1,
                 );
@@ -2453,26 +2507,8 @@ fn create_panel_props(
         input.agent_id.as_deref().unwrap_or(""),
         input.location
     );
-    let tab = {
-        let noop = || {
-            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
-                .to_js_function(context.realm())
-        };
-        let set_modified = noop();
-        let set_title = noop();
-        let set_state = noop();
-        let mut tab = ObjectInitializer::new(context);
-        tab.property(
-            js_string!("id"),
-            JsString::from(tab_id.as_str()),
-            Attribute::all(),
-        );
-        tab.property(js_string!("state"), JsValue::undefined(), Attribute::all());
-        tab.property(js_string!("setModified"), set_modified, Attribute::all());
-        tab.property(js_string!("setTitle"), set_title, Attribute::all());
-        tab.property(js_string!("setState"), set_state, Attribute::all());
-        tab.build()
-    };
+    let tab_id = file_tab(input).unwrap_or(&tab_id);
+    let tab = crate::file_panel::tab(tab_id, input.tab_state.as_ref(), instance_id, context)?;
     let mut props = ObjectInitializer::new(context);
     if !input.workspace_id.is_empty() {
         let panel_context = if let Some(id) = agent_id {
@@ -2533,9 +2569,9 @@ fn host_navigation(browser_available: bool, context: &mut Context) -> JsObject {
     navigation.build()
 }
 
-type ComposerCallback = fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> Result<JsValue, JsError>;
+type ItemCallback = fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> Result<JsValue, JsError>;
 
-fn composer_callback(callback: ComposerCallback, instance_id: u64) -> NativeFunction {
+fn item_callback(callback: ItemCallback, instance_id: u64) -> NativeFunction {
     NativeFunction::from_copy_closure_with_captures(callback, (instance_id,))
 }
 
@@ -2544,12 +2580,8 @@ const COMPOSER_PILL_ICON_SIZE: u32 = 14;
 /// How often effects may ask for another render in a row, as React allows.
 const NESTED_UPDATE_LIMIT: usize = 50;
 
-/// Tells the host to show or hide the popover that belongs to a mounted composer surface.
-fn request_composer_popover(
-    instance_id: u64,
-    open: bool,
-    context: &Context,
-) -> Result<(), JsError> {
+/// Tells the host to show or hide the popover of a mounted pill or sidebar item.
+fn request_popover(instance_id: u64, open: bool, context: &Context) -> Result<(), JsError> {
     let handle = HostStateHandle::get(context)?;
     let state = handle.0.borrow();
     let Some(instance) = state.instances.get(&instance_id) else {
@@ -2558,7 +2590,11 @@ fn request_composer_popover(
     let surface = match &instance.composer {
         Some(ComposerSurface::Item { id }) => ComposerSurface::ItemPopover { id: id.clone() },
         Some(surface) => surface.clone(),
-        None => return Ok(()),
+        None => {
+            let event = PluginUiEvent::SidebarPopover { instance_id, open };
+            emit_event(&state.shared, event);
+            return Ok(());
+        }
     };
     emit_event(
         &state.shared,
@@ -2572,7 +2608,7 @@ fn request_composer_popover(
     Ok(())
 }
 
-fn composer_open_popover(
+fn item_open_popover(
     _: &JsValue,
     args: &[JsValue],
     (instance_id,): &(u64,),
@@ -2587,46 +2623,30 @@ fn composer_open_popover(
         if !state.instances.contains_key(instance_id) {
             return Ok(JsValue::undefined());
         }
-        state.composer_popovers.insert(*instance_id, content);
+        state.item_popovers.insert(*instance_id, content);
     }
-    request_composer_popover(*instance_id, true, context)?;
+    request_popover(*instance_id, true, context)?;
     Ok(JsValue::undefined())
 }
 
-fn composer_close_popover(
+fn item_close_popover(
     _: &JsValue,
     _: &[JsValue],
     (instance_id,): &(u64,),
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
-    request_composer_popover(*instance_id, false, context)?;
+    request_popover(*instance_id, false, context)?;
     Ok(JsValue::undefined())
 }
 
-fn composer_open_screen(
+fn item_open_screen(
     this: &JsValue,
     args: &[JsValue],
     (instance_id,): &(u64,),
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     open_screen(this, args, context)?;
-    request_composer_popover(*instance_id, false, context)?;
-    Ok(JsValue::undefined())
-}
-
-fn open_popover(_: &JsValue, _: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let handle = HostStateHandle::get(context)?;
-    let mut state = handle.0.borrow_mut();
-    if !state.warned_popover {
-        state.warned_popover = true;
-        emit_event(
-            &state.shared,
-            PluginUiEvent::Console {
-                stream: crate::ConsoleStream::Stderr,
-                message: "openPopover is unavailable on desktop".into(),
-            },
-        );
-    }
+    request_popover(*instance_id, false, context)?;
     Ok(JsValue::undefined())
 }
 

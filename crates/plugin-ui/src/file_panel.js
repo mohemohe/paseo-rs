@@ -230,20 +230,58 @@
     const own = (object) =>
         Object.fromEntries(Object.getOwnPropertyNames(object).map((name) => [name, object[name]]));
 
+    /**
+     * The `tab` a panel gets. Panels list its functions as effect dependencies, so they never
+     * change; the object does when its state does.
+     */
+    function usePanelTab(tab) {
+        // Plugins may patch the iterators that a destructured pair goes through.
+        const pair = useState(() => tab.state);
+        const state = pair[0];
+        const held = useRef(null);
+        held.current ??= {
+            ...own(tab),
+            state,
+            setState: (next) => {
+                pair[1](() => next);
+                tab.setState(next);
+            },
+        };
+        if (held.current.state !== state) held.current = { ...held.current, state };
+        return held.current;
+    }
+
+    /** The panel's persisted state, or the default while it is missing or does not parse. */
+    function useTabState(tab, schema, defaultState) {
+        const held = useRef(null);
+        if (!held.current || held.current.schema !== schema || held.current.state !== tab.state) {
+            const parsed = schema.safeParse(tab.state);
+            held.current = { schema, state: tab.state, parsed };
+        }
+        const { parsed } = held.current;
+        const setState = useRef((next) => tab.setState(next)).current;
+        return [parsed.success ? parsed.data : defaultState, setState];
+    }
+
+    /**
+     * What the host mounts for a workspace or agent panel. The panel is called rather than
+     * nested, so that what it awaits at first can settle before its first tree is shown.
+     */
+    const workspacePanel = (Component) => (input) => {
+        const props = own(input);
+        // Without a workspace there is no tab.
+        if (!props.tab) return Component(props);
+        return Component({ ...props, tab: usePanelTab(props.tab) });
+    };
+
     /** What the host mounts for a file panel: it hands `Component` the tab and the file. */
     const filePanel = (Component) => (input) => {
-        const { target, tab, closed, ...props } = own(input);
+        const { target, tab: hostTab, closed, ...props } = own(input);
+        const tab = usePanelTab(hostTab);
         const held = useRef(null);
         const [, refresh] = useState(0);
-        const [state, setState] = useState(undefined);
-        // Panels list the functions of `tab` as effect dependencies, so they never change.
-        held.current ??= {
-            handle: new FileHandle(target),
-            actions: { ...own(tab), setState: (next) => setState(() => next) },
-        };
-        const { handle, actions } = held.current;
-        if (!held.current.tab || held.current.tab.state !== state)
-            held.current.tab = { ...actions, state };
+        held.current ??= new FileHandle(target);
+        const handle = held.current;
         handle.retarget(target);
         useEffect(
             () => handle.observe(() => refresh((count) => count + 1)),
@@ -255,7 +293,7 @@
             else handle.watchers.clear();
         }, []);
         if (handle.stat)
-            return createElement(Component, { ...props, file: handle.file, tab: held.current.tab });
+            return createElement(Component, { ...props, file: handle.file, tab });
         return handle.error
             ? createElement("Text", { style: { padding: 16 } }, handle.error.message) : null;
     };
@@ -299,6 +337,8 @@
 
     return {
         filePanel,
+        workspacePanel,
+        useTabState,
         PluginFileConflictError,
         PluginFileDeletedError,
         useFileText: fileHook("readText", "text"),

@@ -1303,6 +1303,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "plugin-provider-icons",
             "plugin-greeting-screen",
             "plugin-footer",
+            "plugin-sidebar-popover",
             "browser",
             "disconnected",
             "visible-error",
@@ -6543,6 +6544,8 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         last_shutdown_cleanup_invoked: false,
         timeline: Default::default(),
         panels: vec![PluginWorkspacePanelSnapshot {
+            modified: false,
+            min_width: None,
             locations: vec!["settings".into()],
             location: "settings".into(),
             icon: None,

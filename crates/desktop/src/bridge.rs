@@ -1060,6 +1060,13 @@ pub enum BridgeCommand {
     },
     /// The composer plugins draw pills above.
     PluginComposer(crate::plugin_composer::ComposerMount),
+    /// The plugin panel's tab was closed in the Explorer.
+    PluginPanelTabClosed {
+        plugin_id: String,
+        tab: paseo_plugin_ui::PluginPanelTab,
+    },
+    /// The user dismissed the popover of this plugin's sidebar item.
+    ClosePluginSidebarPopover(String),
     /// The file tabs plugins' file panels show.
     PluginFilePanels(crate::file_panels::FilePanelMounts),
     ListImportSessions {
@@ -1409,6 +1416,15 @@ impl std::fmt::Debug for BridgeCommand {
             Self::PluginFilePanels(mounts) => formatter
                 .debug_tuple("PluginFilePanels")
                 .field(mounts)
+                .finish(),
+            Self::PluginPanelTabClosed { plugin_id, tab } => formatter
+                .debug_struct("PluginPanelTabClosed")
+                .field("plugin_id", plugin_id)
+                .field("tab", tab)
+                .finish(),
+            Self::ClosePluginSidebarPopover(plugin_id) => formatter
+                .debug_tuple("ClosePluginSidebarPopover")
+                .field(plugin_id)
                 .finish(),
             Self::PluginComposer(mount) => formatter
                 .debug_tuple("PluginComposer")
@@ -6589,6 +6605,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::PluginComposer(_))
+            | Ok(BridgeCommand::ClosePluginSidebarPopover(_))
+            | Ok(BridgeCommand::PluginPanelTabClosed { .. })
             | Ok(BridgeCommand::PluginFilePanels(_))
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
@@ -9451,6 +9469,18 @@ async fn run_connected(
                                 Ok(BridgeCommand::PluginFilePanels(mounts)) => {
                                     if let Some(supervisor) = &plugin_panels {
                                         supervisor.send(PluginPanelCommand::FilePanelsChanged(mounts));
+                                    }
+                                }
+                                Ok(BridgeCommand::PluginPanelTabClosed { plugin_id, tab }) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        let command = PluginPanelCommand::PanelTabClosed { plugin_id, tab };
+                                        supervisor.send(command);
+                                    }
+                                }
+                                Ok(BridgeCommand::ClosePluginSidebarPopover(plugin_id)) => {
+                                    if let Some(supervisor) = &plugin_panels {
+                                        let command = PluginPanelCommand::CloseSidebarPopover { plugin_id };
+                                        supervisor.send(command);
                                     }
                                 }
                                 Ok(BridgeCommand::PluginComposer(mount)) => {

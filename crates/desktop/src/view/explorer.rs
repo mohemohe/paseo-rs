@@ -17,7 +17,15 @@ use paseo_protocol::CheckoutDiffMode;
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
 
-pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
+/// `available` is the width the Explorer shares with the workspace, unless it covers it.
+pub(super) fn panel(
+    s: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    available: Option<f32>,
+) -> El {
+    let overlay = available.is_none();
     let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
         Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
@@ -208,7 +216,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
     for p in s.explorer_plugin_panels() {
         tabs.push_child(tab(
             format!("explorer-tab-{}-{}", p.plugin_id, p.panel_id),
-            p.title.clone(),
+            p.tab_title(),
             crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
             ExplorerTab::Plugin {
                 plugin_id: p.plugin_id.clone(),
@@ -226,7 +234,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         let key = format!("{plugin}:{panel_id}:agent:{agent}");
         tabs.push_child(tab(
             format!("explorer-tab-{key}"),
-            panel.map_or_else(|| panel_id.clone(), |p| p.title.clone()),
+            panel.map_or_else(|| panel_id.clone(), |p| p.tab_title()),
             crate::plugin_icons::glyph(s, panel.and_then(|p| p.icon.as_ref()), 16., t.foreground),
             ExplorerTab::Plugin {
                 plugin_id: plugin.clone(),
@@ -289,12 +297,22 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         .role("region")
         .label("Explorer")
         .h_full();
-    let panel = if overlay {
-        panel.absolute(0., 0.).w_full().fill(t.surface0)
-    } else {
+    let panel = if let Some(available) = available {
+        let min_width = match &current {
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id,
+            } => s
+                .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer")
+                .and_then(|panel| panel.min_width),
+            _ => None,
+        };
         panel
-            .w(320.)
+            .w(width(min_width, available))
             .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
+    } else {
+        panel.absolute(0., 0.).w_full().fill(t.surface0)
     };
     let body = if matches!(current, ExplorerTab::Plugin { .. }) {
         body.with_scroll_bar(t)
@@ -314,6 +332,22 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
             ))
             .child(body),
     )
+}
+
+/// Upstream `resolveExplorerSidebarWidth`: a panel may ask for more than the usual width, which
+/// leaves the workspace at least 360px of the `available` ones.
+fn width(min_width: Option<u32>, available: f32) -> f32 {
+    let wanted = min_width.map_or(320., |width| (width as f32).max(320.));
+    wanted.min((available - 360.).max(320.))
+}
+
+#[test]
+fn a_panel_widens_the_explorer_without_crowding_the_workspace() {
+    assert_eq!(width(None, 1000.), 320.);
+    assert_eq!(width(Some(100), 1000.), 320.);
+    assert_eq!(width(Some(500), 1000.), 500.);
+    assert_eq!(width(Some(900), 1000.), 640.);
+    assert_eq!(width(Some(900), 500.), 320.);
 }
 
 /// Why the last file operation failed.

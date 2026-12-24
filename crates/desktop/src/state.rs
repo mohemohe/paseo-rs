@@ -1623,9 +1623,21 @@ pub struct PluginWorkspacePanelSnapshot {
     /// Workspace whose render input produced `tree`/`error`. The UI shows and dispatches only
     /// panels whose workspace matches the current selection.
     pub workspace_id: String,
+    /// The registered title, or what the panel calls its tab while it is mounted.
     pub title: String,
+    /// The panel has unsaved changes: its tab shows a dot and asks before it closes.
+    pub modified: bool,
+    /// How narrow the Explorer may get while it shows the panel.
+    pub min_width: Option<u32>,
     pub tree: Option<NeutralUiTree>,
     pub error: Option<String>,
+}
+
+impl PluginWorkspacePanelSnapshot {
+    pub(crate) fn tab_title(&self) -> String {
+        let mark = if self.modified { "● " } else { "" };
+        format!("{mark}{}", self.title)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -4127,6 +4139,7 @@ impl State {
             self.reconcile_file_panels();
             crate::plugin_view::sync_plugin_text_inputs(
                 &self.plugin_runtime_snapshots,
+                &self.plugin_surfaces,
                 &mut self.plugin_text_inputs,
             );
             self.flush_pending_plugin_text_inputs();
@@ -6006,6 +6019,34 @@ impl State {
             })
     }
 
+    /// The user dismissed the popover of one of the plugin's sidebar items.
+    pub(crate) fn close_sidebar_popover(&mut self, plugin_id: &str) {
+        self.plugin_surfaces.retain(|panel| {
+            panel.plugin_id != plugin_id || panel.location != crate::plugin_panel::SIDEBAR_POPOVER
+        });
+        if let Some(commands) = &self.bridge_commands {
+            let command = BridgeCommand::ClosePluginSidebarPopover(plugin_id.to_owned());
+            let _ = commands.send(command);
+        }
+    }
+
+    /// The tab's plugin panel, when it has unsaved changes.
+    pub(crate) fn modified_plugin_panel(
+        &self,
+        tab: &WorkspaceTab,
+    ) -> Option<&PluginWorkspacePanelSnapshot> {
+        let WorkspaceTab::PluginPanel {
+            plugin_id,
+            panel_id,
+            agent_id,
+        } = tab
+        else {
+            return None;
+        };
+        self.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
+            .filter(|panel| panel.modified)
+    }
+
     pub(crate) fn plugin_agent_available(&self, agent_id: &str) -> bool {
         self.selected_workspace()
             .is_some_and(|ws| ws.agents.iter().any(|agent| agent.id == agent_id))
@@ -6025,7 +6066,7 @@ impl State {
             return MOCK_COUNTER_PANEL_TITLE.to_owned();
         }
         self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
-            .map(|panel| panel.title.clone())
+            .map(PluginWorkspacePanelSnapshot::tab_title)
             .or_else(|| {
                 self.plugins
                     .iter()
@@ -8950,6 +8991,10 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         && state.file_tab(path).is_some_and(file_tab::Model::unsaved)
     {
         state.request_file_discard(path);
+        return;
+    }
+    if state.modified_plugin_panel(tab).is_some() {
+        crate::tab_menu::close(state, WorkspaceTabSlot::Other(tab.clone()));
         return;
     }
     finish_workspace_tab_close(state, tab);

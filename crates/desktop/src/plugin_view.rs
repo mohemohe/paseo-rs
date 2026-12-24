@@ -209,7 +209,7 @@ pub(crate) fn sidebar_item(
 /// An `addSidebarFooterIcon` item: one button on the footer's icon line, or a row of its overflow
 /// menu.
 pub(crate) struct FooterIcon<'a> {
-    panel: &'a PluginWorkspacePanelSnapshot,
+    pub(crate) panel: &'a PluginWorkspacePanelSnapshot,
     revision: u64,
     props: &'a BTreeMap<String, Value>,
     /// What the plugin drew instead of a declared icon.
@@ -221,28 +221,37 @@ pub(crate) struct FooterIcon<'a> {
 impl<'a> FooterIcon<'a> {
     /// `None` while the plugin draws no icon, or drew it wrong.
     pub(crate) fn of(panel: &'a PluginWorkspacePanelSnapshot) -> Option<Self> {
-        fn find(node: &NeutralNode) -> Option<&NeutralNode> {
+        // Upstream throws, and so draws nothing, for a second icon or a row in the icon's place.
+        fn find<'n>(node: &'n NeutralNode, found: &mut Vec<&'n NeutralNode>) -> bool {
             let NeutralNode::Element {
                 component,
                 children,
                 ..
             } = node
             else {
-                return None;
+                return true;
             };
-            if *component == HostComponentKind::SidebarFooterIcon {
-                return Some(node);
+            match component {
+                HostComponentKind::SidebarFooterIcon => {
+                    found.push(node);
+                    found.len() == 1
+                }
+                HostComponentKind::SidebarRow => false,
+                _ => children.iter().all(|child| find(child, found)),
             }
-            children.iter().find_map(find)
         }
         let tree = panel.tree.as_ref()?;
+        let mut icon = Vec::new();
+        if !find(&tree.root, &mut icon) {
+            return None;
+        }
         let NeutralNode::Element {
             props,
             accessibility_label,
             events,
             children,
             ..
-        } = find(&tree.root)?
+        } = icon.pop()?
         else {
             return None;
         };
@@ -695,13 +704,17 @@ fn plugin_text_input_key(plugin_id: &str, panel_id: &str, node_path: &str) -> St
 /// discard characters typed in the meantime.
 pub(crate) fn sync_plugin_text_inputs(
     snapshots: &[PluginRuntimeSnapshot],
+    surfaces: &[PluginWorkspacePanelSnapshot],
     inputs: &mut BTreeMap<String, PluginTextInputState>,
 ) {
     let mut seen = BTreeSet::new();
     for runtime in snapshots {
-        let panels = runtime.panels.iter().filter_map(|panel| {
+        let surfaces = surfaces
+            .iter()
+            .filter(|panel| panel.plugin_id == runtime.plugin_id);
+        let panels = runtime.panels.iter().chain(surfaces).filter_map(|panel| {
             let tree = panel.tree.as_ref()?;
-            Some((&panel.panel_id, tree))
+            Some((&tree.panel_id, tree))
         });
         let files = runtime.file_panels.trees.values().flatten();
         for (panel_id, tree) in panels.chain(files.map(|tree| (&tree.panel_id, &**tree))) {

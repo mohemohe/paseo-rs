@@ -106,7 +106,7 @@ pub(super) fn main_pane(
                 .grow(1.)
                 .min_h(0.)
                 .w_full()
-                .child(super::explorer::panel(state, t, kit, layer, true).inert())
+                .child(super::explorer::panel(state, t, kit, layer, None).inert())
                 .child(
                     col()
                         .key("explorer-sheet")
@@ -148,6 +148,14 @@ pub(super) fn main_pane(
         view.content(None, true, layer)
     };
     if show_tabs && state.explorer_open {
+        let available = (!overlay).then(|| {
+            let sidebar = if state.sidebar_visible_at(chrome.window_width) {
+                state.visible_sidebar_width()
+            } else {
+                0.
+            };
+            chrome.window_width - sidebar
+        });
         let content = if overlay { content.inert() } else { content };
         return pane.child(
             row()
@@ -163,7 +171,7 @@ pub(super) fn main_pane(
                         .h_full()
                         .child(content),
                 )
-                .child(super::explorer::panel(state, t, kit, layer, overlay)),
+                .child(super::explorer::panel(state, t, kit, layer, available)),
         );
     }
     pane.child(content)

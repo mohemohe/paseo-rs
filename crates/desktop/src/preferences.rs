@@ -320,6 +320,13 @@ impl PreferenceStore {
         })
     }
 
+    /// Removes a value the plugin runtimes keep, without touching the file when there is none.
+    pub(crate) fn forget(&mut self, key: &str) {
+        if self.values.contains_key(key) {
+            self.remove(key);
+        }
+    }
+
     // The store already holds the startup snapshot. Read it directly so dispatch,
     // help and Settings always see the same overrides, including explicit nulls.
     pub(crate) fn shortcut_overrides(&self) -> Option<&Map<String, Value>> {

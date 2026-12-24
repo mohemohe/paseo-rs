@@ -18,7 +18,7 @@ use crate::host::{
 use crate::runtime::WorkerCommand;
 use crate::types::{
     ConsoleStream, FilePanelInput, HostCompletion, PluginFilePanel, PluginFileRequest,
-    PluginFileTarget, PluginUiEvent, emit_event,
+    PluginFileTarget, PluginPanelTab, PluginTabChange, PluginUiEvent, emit_event,
 };
 
 /// The exports of `file_panel.js`, one set per runtime.
@@ -52,6 +52,18 @@ pub(crate) fn exports(context: &mut Context) -> JsResult<JsObject> {
         .ok_or_else(|| type_error("invalid file panel factory"))?;
     state.0.borrow_mut().file_panel_exports = Some(exports.clone());
     Ok(exports)
+}
+
+/// The component the host mounts for a plugin's: `file_panel.js` gives it its tab, and its file.
+pub(crate) fn wrap(kind: &str, component: JsValue, context: &mut Context) -> JsResult<JsFunction> {
+    exports(context)?
+        .get(JsString::from(kind), context)?
+        .as_callable()
+        .ok_or_else(|| type_error("invalid file panel factory"))?
+        .call(&JsValue::undefined(), &[component], context)?
+        .as_object()
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| type_error("invalid file panel factory"))
 }
 
 /// Upstream's selector entries: trimmed names without separators or wildcards.
@@ -145,18 +157,12 @@ pub(crate) fn add_file_panel(
         let nothing = NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()));
         return Ok(nothing.to_js_function(context.realm()).into());
     }
+    crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
     let component = source.get(js_string!("Component"), context)?;
     if component_function(&component, context)?.is_none() {
         return Err(type_error(format!("File panel {id} is not a component")));
     }
-    let component = exports(context)?
-        .get(js_string!("filePanel"), context)?
-        .as_callable()
-        .ok_or_else(|| type_error("invalid file panel factory"))?
-        .call(&JsValue::undefined(), &[component], context)?
-        .as_object()
-        .and_then(JsFunction::from_object)
-        .ok_or_else(|| type_error("invalid file panel factory"))?;
+    let component = wrap("filePanel", component, context)?;
     let handle = HostStateHandle::get(context)?;
     let registration_id = {
         let mut state = handle.0.borrow_mut();
@@ -206,27 +212,37 @@ pub(crate) fn extend_props(
         "path": file.target.path,
         "absolutePath": file.absolute_path,
     });
-    let bound = |changed: fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> JsResult<JsValue>| {
-        NativeFunction::from_copy_closure_with_captures(changed, (instance_id,))
-    };
-    let tab = ObjectInitializer::new(context)
-        .property(
-            js_string!("id"),
-            JsString::from(file.tab_id.as_str()),
-            Attribute::all(),
-        )
-        .function(bound(set_modified), js_string!("setModified"), 1)
-        .function(bound(set_title), js_string!("setTitle"), 1)
-        .build();
     for (name, value) in [("params", params), ("target", target)] {
         let value = JsValue::from_json(&value, context)?;
         props.create_data_property_or_throw(JsString::from(name), value, context)?;
     }
-    let closed = bound(tab_closed).to_js_function(context.realm());
+    let closed = NativeFunction::from_copy_closure_with_captures(tab_closed, (instance_id,))
+        .to_js_function(context.realm());
     props.create_data_property_or_throw(js_string!("closed"), closed, context)?;
-    props.create_data_property_or_throw(js_string!("tab"), tab, context)?;
     props.create_data_property_or_throw(js_string!("revision"), file.revision as f64, context)?;
     Ok(())
+}
+
+/// What `file_panel.js` turns into the `tab` prop of a workspace, agent or file panel.
+pub(crate) fn tab(
+    id: &str,
+    state: Option<&serde_json::Value>,
+    instance_id: u64,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let state = state.map_or(Ok(JsValue::undefined()), |state| {
+        JsValue::from_json(state, context)
+    })?;
+    let bound = |changed: fn(&JsValue, &[JsValue], &(u64,), &mut Context) -> JsResult<JsValue>| {
+        NativeFunction::from_copy_closure_with_captures(changed, (instance_id,))
+    };
+    Ok(ObjectInitializer::new(context)
+        .property(js_string!("id"), JsString::from(id), Attribute::all())
+        .property(js_string!("state"), state, Attribute::all())
+        .function(bound(set_modified), js_string!("setModified"), 1)
+        .function(bound(set_title), js_string!("setTitle"), 1)
+        .function(bound(set_state), js_string!("setState"), 1)
+        .build())
 }
 
 /// Whether the unmounted panel's tab was closed. Asked once, by the panel's last cleanup.
@@ -248,7 +264,7 @@ fn set_modified(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let modified = args.first().is_some_and(JsValue::to_boolean);
-    tab_changed(*instance_id, Some(modified), None, context)
+    tab_changed(*instance_id, PluginTabChange::Modified(modified), context)
 }
 
 fn set_title(
@@ -262,28 +278,42 @@ fn set_title(
         .and_then(JsValue::as_string)
         .map(|title| title.to_std_string_escaped().trim().to_owned())
         .unwrap_or_default();
-    tab_changed(*instance_id, None, Some(title), context)
+    tab_changed(*instance_id, PluginTabChange::Title(title), context)
+}
+
+fn set_state(
+    _: &JsValue,
+    args: &[JsValue],
+    (instance_id,): &(u64,),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = args.first().cloned().unwrap_or_default();
+    let state = state.to_json(context)?;
+    tab_changed(*instance_id, PluginTabChange::State(state), context)
 }
 
 fn tab_changed(
     instance_id: u64,
-    modified: Option<bool>,
-    title: Option<String>,
+    change: PluginTabChange,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let handle = HostStateHandle::get(context)?;
     let state = handle.0.borrow();
-    if let Some(file) = state
-        .instances
-        .get(&instance_id)
-        .and_then(|instance| instance.input.file.as_ref())
-    {
-        let event = PluginUiEvent::FileTabChanged {
-            tab_id: file.tab_id.clone(),
-            modified,
-            title,
+    if let Some(instance) = state.instances.get(&instance_id) {
+        let input = &instance.input;
+        let file = input.file.as_ref();
+        let panel_id = file.and_then(|file| {
+            let id = instance.panel_id.strip_prefix("file:")?;
+            id.strip_suffix(&file.tab_id)?.strip_suffix(':')
+        });
+        let tab = PluginPanelTab {
+            panel_id: panel_id.unwrap_or(&instance.panel_id).to_owned(),
+            location: input.location.clone(),
+            workspace_id: input.workspace_id.clone(),
+            agent_id: input.agent_id.clone(),
+            file: file.map(|file| (file.tab_id.clone(), file.path.clone())),
         };
-        emit_event(&state.shared, event);
+        emit_event(&state.shared, PluginUiEvent::TabChanged { tab, change });
     }
     Ok(JsValue::undefined())
 }

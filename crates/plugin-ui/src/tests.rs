@@ -3719,12 +3719,13 @@ fn plugin_sidebar_multiple_rows_and_cleanup() {
     let runtime=start_synthetic(r#"
         import {createElement} from "react";
         import {SidebarRow} from "@getpaseo/plugin/client/ui";
+        const Details=({close,openScreen,host})=>createElement("Text",{onPress:close},`${typeof openScreen} ${typeof host.id}`);
         export default client=>{
             const remove=client.addScreen({id:"shared", title:"Shared",Component(){return null}});
             return client.addSidebarHeaderItem({id:"shared",title:"Default",Component({openScreen,openPopover,currentScreen}){
                 return [
                     createElement(SidebarRow,{id:"one",label:currentScreen.params.label,onPress:()=>{
-                        openPopover();openPopover();window.open("HTTPS://paseo.sh");remove();
+                        openPopover(()=>"first");openPopover(Details);window.open("HTTPS://paseo.sh");remove();
                         try {openScreen({screenId:"shared"})} catch {return}
                         throw Error("removed screen still available");
                     }}),
@@ -3733,6 +3734,7 @@ fn plugin_sidebar_multiple_rows_and_cleanup() {
             }});
         }"#).unwrap();
     let mut route = input();
+    route.location = "sidebar".into();
     route.current_screen = Some((
         "shared".into(),
         BTreeMap::from([("label".into(), "Custom".into())]),
@@ -3758,10 +3760,49 @@ fn plugin_sidebar_multiple_rows_and_cleanup() {
     assert!(runtime.contributions().screens.is_empty());
     assert_eq!(runtime.contributions().sidebar_header_items.len(), 1);
     let events = runtime.drain_events();
-    assert_eq!(events.iter().filter(|e|matches!(e,PluginUiEvent::Console{message,..} if message.contains("openPopover"))).count(),1);
+    let popovers = |events: &[PluginUiEvent]| {
+        let popovers = events.iter().filter_map(|event| match event {
+            PluginUiEvent::SidebarPopover { instance_id, open } => Some((*instance_id, *open)),
+            _ => None,
+        });
+        popovers.collect::<Vec<_>>()
+    };
+    let owner = tree.instance_id;
+    assert_eq!(popovers(&events), [(owner, true), (owner, true)]);
     assert!(events.iter().any(
         |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="HTTPS://paseo.sh")
     ));
+    let popover = runtime.render_sidebar_popover(owner, input()).unwrap();
+    assert_eq!(popover.panel_id, "popover:sidebar:shared");
+    let NeutralNode::Element {
+        children, events, ..
+    } = &popover.root
+    else {
+        panic!("{popover:?}")
+    };
+    assert_eq!(
+        children,
+        &[NeutralNode::Text {
+            text: "function string".into()
+        }]
+    );
+    runtime
+        .dispatch_ui_event(popover.revision, events["onPress"])
+        .unwrap();
+    assert_eq!(
+        popovers(&runtime.drain_events()),
+        [(popover.instance_id, false)]
+    );
+    // The item keeps its own instance while its popover is mounted.
+    let item = runtime
+        .render_sidebar_header_item("shared", {
+            let mut route = input();
+            let params = BTreeMap::from([("label".into(), "Custom".into())]);
+            route.current_screen = Some(("shared".into(), params));
+            route
+        })
+        .unwrap();
+    assert_eq!(item.instance_id, owner);
     runtime.shutdown().unwrap();
 }
 

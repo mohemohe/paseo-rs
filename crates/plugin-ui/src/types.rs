@@ -25,6 +25,30 @@ pub struct WorkspacePanelContribution {
     pub icon: Option<PluginIcon>,
     pub context: String,
     pub locations: Vec<String>,
+    /// How narrow the desktop Explorer may get while it shows the panel.
+    pub min_width: Option<u32>,
+}
+
+/// The tab a workspace, agent or file panel is mounted in.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginPanelTab {
+    /// The id the panel was registered with.
+    pub panel_id: String,
+    pub location: String,
+    pub workspace_id: String,
+    pub agent_id: Option<String>,
+    /// The tab's id and the path of its file, for a file panel.
+    pub file: Option<(String, String)>,
+}
+
+/// What a panel says about its tab through the `tab` prop.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PluginTabChange {
+    Modified(bool),
+    /// An empty title resets it.
+    Title(String),
+    /// What the panel wants to find in `tab.state` when it is mounted again. `null` is a state.
+    State(Option<Value>),
 }
 
 /// A panel that opens files with one of its extensions or exact names.
@@ -399,6 +423,9 @@ pub struct PanelRenderInput {
     /// Set for a file panel only.
     #[serde(default)]
     pub file: Option<FilePanelInput>,
+    /// What the panel last gave its tab's `setState`. Read when the panel is mounted.
+    #[serde(default)]
+    pub tab_state: Option<Value>,
 }
 
 impl PanelRenderInput {
@@ -416,6 +443,7 @@ impl PanelRenderInput {
             current_screen: None,
             browser_available: true,
             file: None,
+            tab_state: None,
         }
     }
 }
@@ -478,6 +506,12 @@ pub enum PluginUiEvent {
     ComposerPillsChanged,
     /// A component read the host's terminals for the first time.
     TerminalsObserved,
+    /// The sidebar item mounted as `instance_id` opened a popover, or it, or the popover itself,
+    /// closed it.
+    SidebarPopover {
+        instance_id: u64,
+        open: bool,
+    },
     /// A plugin opened or closed the popover `surface` for one agent's composer.
     ComposerPopover {
         surface: ComposerSurface,
@@ -492,11 +526,9 @@ pub enum PluginUiEvent {
     PanelRendered {
         tree: NeutralUiTree,
     },
-    /// A file panel called its tab's `setModified` or `setTitle`. An empty title resets it.
-    FileTabChanged {
-        tab_id: String,
-        modified: Option<bool>,
-        title: Option<String>,
+    TabChanged {
+        tab: PluginPanelTab,
+        change: PluginTabChange,
     },
     OpenScreenRequested {
         screen_id: String,
