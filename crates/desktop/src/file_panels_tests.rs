@@ -237,6 +237,115 @@ fn a_renamed_file_keeps_its_panel_and_a_closed_tab_is_told_apart() {
 }
 
 #[test]
+fn a_panel_holds_its_writes_while_its_tab_asks_to_close() {
+    let (mut rt, rx) = runtime();
+    open(&mut rt, "a.md", FileKind::Text);
+    rt.update(|state, _| state.file_panel_mut("a.md").unwrap().picker.set(false));
+    let holds = |rx: &Receiver<BridgeCommand>| mounts(rx).unwrap().remove(0).input.hold_writes;
+    assert!(!holds(&rx));
+    rt.update(|state, _| state.request_file_discard("a.md"));
+    settle(&mut rt);
+    assert!(holds(&rx));
+    rt.update(|state, _| state.resolve_file_discard(false));
+    settle(&mut rt);
+    assert!(!holds(&rx));
+}
+
+#[test]
+fn a_document_frame_keeps_its_view_while_its_tab_is_hidden() {
+    use crate::browser_webview::fake::{FakeCall, FakeWebviews};
+    use crate::document_frame::Document;
+
+    let (mut rt, rx) = runtime();
+    open(&mut rt, "a.md", FileKind::Text);
+    rt.update(|state, _| state.file_panel_mut("a.md").unwrap().picker.set(false));
+    let mount = mounts(&rx).unwrap().remove(0);
+    let document = move |revision, url: &str| {
+        let mut plugin = drawn(&mount, "");
+        let root = NeutralNode::Element {
+            component: paseo_plugin_ui::HostComponentKind::DocumentFrame,
+            key: None,
+            props: BTreeMap::from([("url".into(), url.into())]),
+            style: BTreeMap::from([
+                ("flex".into(), 1.into()),
+                ("backgroundColor".into(), "white".into()),
+            ]),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        };
+        let tree = NeutralUiTree {
+            panel_id: "file:notes:tab".into(),
+            instance_id: 1,
+            revision,
+            root,
+            shortcuts: Default::default(),
+        };
+        let trees = &mut plugin.file_panels.trees;
+        trees.insert(mount.key(), Ok(Arc::new(tree)));
+        vec![plugin]
+    };
+    const PDF: &str = "data:application/pdf;base64,JVBERg==";
+    let shown = document(1, PDF);
+    rt.update(move |state, _| state.plugin_runtime_snapshots = shown);
+    settle(&mut rt);
+    assert!(shows(&rt, "PDF ファイルはこのデバイスでは表示できません"));
+
+    let fake = FakeWebviews::new();
+    let factory = fake.factory();
+    rt.update(move |state, _| {
+        state.browser_webview_available = true;
+        state.browser_window_visible = true;
+        state.browser_tabs.borrow_mut().set_factory(Some(factory));
+    });
+    let draw = |rt: &mut Runtime<State>| {
+        settle(rt);
+        let frames = crate::document_frame::frames(rt);
+        let mut tabs = rt.state.browser_tabs.borrow_mut();
+        tabs.reconcile_documents(&frames).unwrap();
+        let calls = fake.take_calls().into_iter();
+        calls.map(|(_, call)| call).collect::<Vec<_>>()
+    };
+    let pdf = |bytes: &[u8]| {
+        FakeCall::CreateDocument(Document {
+            media_type: "application/pdf".into(),
+            bytes: bytes.into(),
+        })
+    };
+    assert_eq!(draw(&mut rt), [pdf(b"%PDF"), FakeCall::SetVisible(true)]);
+    let rect = crate::document_frame::frames(&rt)[0].rect.unwrap();
+    assert!(rect[2] > 300. && rect[3] > 300., "{rect:?}");
+
+    // Hidden by a menu, then by another tab, it stays loaded.
+    rt.update(|state, _| state.browser_window_visible = false);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(false)]);
+    rt.update(|state, _| state.browser_window_visible = true);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(true)]);
+    open(&mut rt, "b.txt", FileKind::Text);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(false)]);
+    open(&mut rt, "a.md", FileKind::Text);
+    assert_eq!(draw(&mut rt), [FakeCall::SetVisible(true)]);
+
+    // The same document drawn again stays; another one replaces it.
+    for (next, calls) in [
+        (document(2, PDF), vec![]),
+        (
+            document(3, "data:application/pdf;base64,JVBERjI="),
+            vec![FakeCall::Drop, pdf(b"%PDF2"), FakeCall::SetVisible(true)],
+        ),
+        (snapshot_only(), vec![FakeCall::Drop]),
+    ] {
+        rt.update(move |state, _| state.plugin_runtime_snapshots = next);
+        assert_eq!(draw(&mut rt), calls);
+    }
+}
+
+fn snapshot_only() -> Vec<PluginRuntimeSnapshot> {
+    vec![snapshot(vec![panel("notes", &["md"], &["Dockerfile"])])]
+}
+
+#[test]
 fn the_tab_menu_switches_and_remembers_the_panel() {
     let (mut rt, _rx) = runtime();
     open(&mut rt, "a.md", FileKind::Text);

@@ -296,6 +296,7 @@ static EN: &[(&str, &str)] = &[
     ("{0} を許可しますか？", "Allow {0}?"),
     ("{0} を開く", "Open {0}"),
     ("{0} を開くアプリ", "Open {0} with"),
+    ("{0} ファイルはこのデバイスでは表示できません", "{0} files can't be shown on this device"),
     ("{0} リンクを常に許可する", "Always allow {0} links"),
     ("{0} 件{1}", "{0} {1}"),
     ("{0} 件のインストール", "{0} installs"),

@@ -82,6 +82,9 @@ pub struct FilePanelInput {
     pub line: Option<(u64, u64)>,
     /// Counts the times the tab was opened with this file.
     pub revision: u64,
+    /// The tab asks whether to discard unsaved changes: writes wait until it is answered.
+    #[serde(default)]
+    pub hold_writes: bool,
 }
 
 /// One request of a file panel's `PluginFile`. A failure is answered with `{error}`.
@@ -503,6 +506,8 @@ pub enum HostComponentKind {
     SidebarFooterIcon,
     /// The keys of the action its `action` prop names.
     Shortcut,
+    /// The local document its `url` prop has the bytes of.
+    DocumentFrame,
     ExternalLink,
     SettingsSection,
     SettingsCard,

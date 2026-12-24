@@ -1646,6 +1646,14 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         HostComponentKind::SidebarFooterIcon | HostComponentKind::ComposerControl => {
             el().key(path.clone())
         }
+        HostComponentKind::DocumentFrame => crate::document_frame::element(
+            context.state,
+            tree,
+            plugin_id,
+            &node_path,
+            style_string(props, "url").unwrap_or_default(),
+            &palette.theme,
+        ),
         HostComponentKind::ComposerPill => {
             let label = style_string(props, "label")
                 .or_else(|| style_string(props, "title"))
@@ -1751,6 +1759,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             | HostComponentKind::Shortcut
             | HostComponentKind::WorkspaceRowBadge => element.role("text"),
             HostComponentKind::View
+            | HostComponentKind::DocumentFrame
             | HostComponentKind::TextInput
             | HostComponentKind::Modal
             | HostComponentKind::SettingsSection

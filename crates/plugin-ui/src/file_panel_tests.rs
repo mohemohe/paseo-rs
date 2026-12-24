@@ -133,6 +133,7 @@ fn file_input(tab: &str, line: Option<(u64, u64)>) -> PanelRenderInput {
         },
         line,
         revision: 1,
+        hold_writes: false,
     });
     input
 }
@@ -289,6 +290,99 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
     runtime.unmount_workspace_panel(tree.instance_id).unwrap();
     runtime.shutdown().unwrap();
     assert!(host.0.lock().unwrap().cancelled >= 1);
+}
+
+#[test]
+fn writes_wait_while_the_tab_asks_to_close() {
+    let host = Arc::new(FileHost::default());
+    host.change(Some(b"one"));
+    let runtime =
+        PluginUiRuntime::start_bundle_with_host(synthetic_bundle(PANEL), host.clone()).unwrap();
+    let asking = |tab: &str, hold| {
+        let mut input = file_input(tab, None);
+        input.file.as_mut().unwrap().hold_writes = hold;
+        runtime.render_file_panel("notes", input).unwrap()
+    };
+    let save = || {
+        runtime
+            .select_command_center_item("save", &Default::default())
+            .unwrap();
+    };
+    asking("t", false);
+    wait_for(&runtime, "w a.notes a.notes notes text/plain - one");
+    asking("t", true);
+    save();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(host.text(), "one");
+    asking("t", false);
+    wait_for(&runtime, "w a.notes a.notes notes text/plain kept one");
+    assert_eq!(host.text(), "saved");
+
+    // Closing the tab drops what waited.
+    host.change(Some(b"two"));
+    wait_for(&runtime, "w a.notes a.notes notes text/plain kept two");
+    let tree = asking("t", true);
+    save();
+    runtime.close_file_panel(tree.instance_id).unwrap();
+    asking("other", false);
+    wait_for(&runtime, "w a.notes a.notes notes text/plain - two");
+    assert_eq!(host.text(), "two");
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_document_frame_shows_the_files_url_only() {
+    let host = Arc::new(FileHost::default());
+    host.change(Some(b"one"));
+    let runtime = PluginUiRuntime::start_bundle_with_host(
+        synthetic_bundle(
+            r#"import {createElement} from "react";
+            import {useFileUrl} from "@getpaseo/plugin/client";
+            import {DocumentFrame} from "@getpaseo/plugin/client/ui";
+            export default client => {
+                client.addFilePanel({id: "notes", title: "Notes", icon: "File", files: {extensions: ["notes"]},
+                    Component: ({file, params}) => {
+                        const url = useFileUrl(file);
+                        if (url.status !== "ready") return "...";
+                        return [url.url, "https://paseo.sh"].map(url =>
+                            createElement(DocumentFrame, {key: url, url}));
+                    }});
+                return () => {};
+            };"#,
+        ),
+        host,
+    )
+    .unwrap();
+    runtime
+        .render_file_panel("notes", file_input("t", None))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let urls = loop {
+        assert!(Instant::now() < deadline);
+        let mut trees = runtime
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                PluginUiEvent::PanelRendered { tree } => Some(tree.root),
+                _ => None,
+            });
+        if let Some(crate::NeutralNode::Element { children, .. }) = trees.next_back() {
+            break children;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let [
+        crate::NeutralNode::Element {
+            component, props, ..
+        },
+        crate::NeutralNode::Empty,
+    ] = &urls[..]
+    else {
+        panic!("{urls:?}");
+    };
+    assert_eq!(*component, crate::HostComponentKind::DocumentFrame);
+    assert_eq!(props["url"], "data:text/plain;base64,b25l");
+    runtime.shutdown().unwrap();
 }
 
 #[test]

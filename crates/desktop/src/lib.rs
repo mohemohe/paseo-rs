@@ -30,6 +30,7 @@ pub mod composer;
 pub mod daemon_host;
 mod diagnostics;
 mod diff_highlight;
+pub mod document_frame;
 mod editors;
 mod explorer;
 mod external_links;

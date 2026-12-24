@@ -220,6 +220,7 @@ pub(crate) fn extend_props(
         .to_js_function(context.realm());
     props.create_data_property_or_throw(js_string!("closed"), closed, context)?;
     props.create_data_property_or_throw(js_string!("revision"), file.revision as f64, context)?;
+    props.create_data_property_or_throw(js_string!("holdWrites"), file.hold_writes, context)?;
     Ok(())
 }
 

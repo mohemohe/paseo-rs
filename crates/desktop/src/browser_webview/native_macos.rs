@@ -19,14 +19,15 @@ use objc2_app_kit::{
     NSPageDownFunctionKey, NSPageUpFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey,
 };
 use objc2_foundation::{
-    NSDictionary, NSError, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize, NSString,
+    NSData, NSDictionary, NSError, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
+    NSString, NSURL,
 };
 use objc2_web_kit::{WKFrameInfo, WKSnapshotConfiguration, WKUIDelegate, WKWebView};
 use paseo_protocol::browser::{BrowserDialogAction, BrowserDialogType};
 
 use super::{
-    InputModifiers, MouseButton, NativeDialog, NativeInput, ScreenshotError, ScreenshotImage,
-    ScreenshotTarget, WebviewEvent, WebviewEventSink,
+    Document, InputModifiers, MouseButton, NativeDialog, NativeInput, ScreenshotError,
+    ScreenshotImage, ScreenshotTarget, WebviewEvent, WebviewEventSink,
 };
 
 // WebKit can preserve lone JavaScript surrogates that have no UTF-8 encoding.
@@ -35,6 +36,26 @@ fn decode_string(value: &NSString) -> String {
         .map(|i| value.characterAtIndex(i))
         .collect();
     String::from_utf16_lossy(&units)
+}
+
+pub(super) fn load_document(
+    webview: &WKWebView,
+    document: &Document,
+    url: &str,
+) -> Result<(), String> {
+    let url = NSURL::URLWithString(&NSString::from_str(url)).ok_or("Invalid document URL")?;
+    // SAFETY: The arguments outlive the call, which copies what it keeps.
+    let navigation = unsafe {
+        webview.loadData_MIMEType_characterEncodingName_baseURL(
+            &NSData::with_bytes(&document.bytes),
+            &NSString::from_str(&document.media_type),
+            &NSString::from_str("utf-8"),
+            &url,
+        )
+    };
+    navigation
+        .map(drop)
+        .ok_or("Cannot load the document".into())
 }
 
 pub(super) fn take_screenshot(

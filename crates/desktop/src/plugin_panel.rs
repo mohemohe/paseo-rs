@@ -365,6 +365,27 @@ fn tab_state_key(server: &str, plugin: &str, tab: &PluginPanelTab) -> String {
     .to_string()
 }
 
+/// The [`tab_state_key`]s of every panel that kept a state for one file's tab.
+fn file_state_keys(
+    settings: &PreferenceStore,
+    server: &str,
+    (workspace, path): &(String, String),
+) -> Vec<(String, Vec<Value>)> {
+    let keys = settings.keys().filter(|key| key.starts_with("[\"tab\","));
+    keys.filter_map(|key| {
+        let parts: Vec<Value> = serde_json::from_str(key).ok()?;
+        let is = |index: usize, name: &str| parts.get(index).is_some_and(|part| part == name);
+        (is(1, server) && is(4, "file") && is(5, workspace) && is(7, path))
+            .then(|| (key.clone(), parts))
+    })
+    .collect()
+}
+
+fn moved_file_state(mut parts: Vec<Value>, path: &str) -> String {
+    parts[7] = path.into();
+    Value::from(parts).to_string()
+}
+
 impl PluginRuntimeDetails {
     pub(crate) fn append_console(
         &mut self,
@@ -601,8 +622,6 @@ struct SupervisorState {
     open_panels: OpenPluginPanels,
     composer: ComposerMount,
     file_panels: FilePanelMounts,
-    /// The plugins' panels each open file tab showed, whose states go when the tab closes.
-    file_tabs: BTreeMap<String, Vec<(String, PluginPanelTab)>>,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
     /// Where the host's terminals are reported while a plugin shows them.
     own_commands: Option<Sender<PluginPanelCommand>>,
@@ -649,7 +668,6 @@ impl SupervisorState {
             open_panels: BTreeSet::new(),
             composer: ComposerMount::default(),
             file_panels: FilePanelMounts::default(),
-            file_tabs: BTreeMap::new(),
             timelines: tokio_mpsc::unbounded_channel().0,
             own_commands: None,
             terminal_readers: BTreeSet::new(),
@@ -945,8 +963,8 @@ impl SupervisorState {
             }
             PluginPanelCommand::FilePanelsChanged(mounts) => {
                 if self.file_panels != mounts {
-                    self.file_panels = mounts;
-                    self.follow_file_tabs();
+                    let old = std::mem::replace(&mut self.file_panels, mounts);
+                    self.follow_file_tabs(&old.tabs);
                     self.render_all_file_panels(false);
                     self.emit_snapshot();
                 }
@@ -1532,34 +1550,29 @@ impl SupervisorState {
     }
 
     /// The state of a panel goes with its tab: it moves when the file is renamed, also while
-    /// another panel shows it, and is dropped when the tab closes.
-    fn follow_file_tabs(&mut self) {
-        let (mounts, server) = (&self.file_panels, &self.server_id);
+    /// another panel shows it or none was shown yet, and is dropped when the tab closes.
+    fn follow_file_tabs(&self, old: &BTreeMap<String, (String, String)>) {
         let mut settings = lock(&self.settings);
-        self.file_tabs.retain(|id, panels| {
-            let Some(path) = mounts.tabs.get(id) else {
-                for (plugin, tab) in panels {
-                    settings.forget(&tab_state_key(server, plugin, tab));
-                }
-                return false;
-            };
-            for (plugin, tab) in panels {
-                let old = tab_state_key(server, plugin, tab);
-                match &mut tab.file {
-                    Some((_, shown)) if shown != path => shown.clone_from(path),
-                    _ => continue,
-                }
-                let Some(value) = settings.get(&old).cloned() else {
-                    continue;
-                };
-                settings.forget(&old);
-                let new = tab_state_key(server, plugin, tab);
-                if let Err(error) = settings.save_device_setting(new, value) {
-                    eprintln!("paseo-desktop: cannot save the state of a plugin's tab: {error}");
-                }
+        let mut moves = Vec::new();
+        for (id, tab) in old {
+            let new = self.file_panels.tabs.get(id);
+            if new == Some(tab) {
+                continue;
             }
-            true
-        });
+            for (key, parts) in file_state_keys(&settings, &self.server_id, tab) {
+                if let Some((_, path)) = new
+                    && let Some(value) = settings.get(&key).cloned()
+                {
+                    moves.push((moved_file_state(parts, path), value));
+                }
+                settings.forget(&key);
+            }
+        }
+        for (key, value) in moves {
+            if let Err(error) = settings.save_device_setting(key, value) {
+                eprintln!("paseo-desktop: cannot save the state of a plugin's tab: {error}");
+            }
+        }
     }
 
     fn render_all_file_panels(&mut self, refresh: bool) {
@@ -1611,17 +1624,8 @@ impl SupervisorState {
             input.host_id.clone_from(&self.server_id);
             input.layout.compact = self.compact;
             input.file = Some(mount.input.clone());
-            let tab = file_panel_tab(mount);
-            let state_key = tab_state_key(&self.server_id, plugin_id, &tab);
+            let state_key = tab_state_key(&self.server_id, plugin_id, &file_panel_tab(mount));
             input.tab_state = lock(&self.settings).get(&state_key).cloned();
-            let shown = self.file_tabs.entry(mount.input.tab_id.clone());
-            let shown = shown.or_default();
-            if !shown
-                .iter()
-                .any(|(plugin, old)| plugin == plugin_id && *old == tab)
-            {
-                shown.push((plugin_id.to_owned(), tab));
-            }
             let tree = runtime
                 .render_file_panel(&mount.panel_id, input)
                 .map(Arc::new)
@@ -3562,7 +3566,10 @@ mod tests {
                 panels: panels.iter().map(|mount| (*mount).clone()).collect(),
                 tabs: panels
                     .iter()
-                    .map(|mount| (mount.input.tab_id.clone(), mount.input.path.clone()))
+                    .map(|mount| {
+                        let tab = (mount.workspace_id.clone(), mount.input.path.clone());
+                        (mount.input.tab_id.clone(), tab)
+                    })
                     .collect(),
             })
         };
@@ -3644,7 +3651,7 @@ mod tests {
         let hidden = |path: &str| {
             PluginPanelCommand::FilePanelsChanged(FilePanelMounts {
                 panels: Vec::new(),
-                tabs: [("first".to_owned(), path.to_owned())].into(),
+                tabs: [("first".to_owned(), ("one".to_owned(), path.to_owned()))].into(),
             })
         };
         assert_eq!(kept(&state, &first), Some(Value::Null));
@@ -3659,8 +3666,21 @@ mod tests {
         state.process_command(mounts(&[&renamed]));
         assert_eq!(kept(&state, &renamed), Some(Value::Null));
         state.process_command(hidden("b.md"));
+        // Another plugin showed the file before the app was started again.
+        let other = tab_state_key(&state.server_id, "other", &file_panel_tab(&renamed));
+        let elsewhere = FilePanelMount {
+            workspace_id: "two".into(),
+            ..renamed.clone()
+        };
+        let elsewhere = tab_state_key(&state.server_id, ID, &file_panel_tab(&elsewhere));
+        for key in [&other, &elsewhere] {
+            let mut settings = lock(&state.settings);
+            settings.save_device_setting(key.clone(), 1.into()).unwrap();
+        }
         state.process_command(mounts(&[]));
         assert_eq!(kept(&state, &renamed), None);
+        assert_eq!(lock(&state.settings).get(&other), None);
+        assert_eq!(lock(&state.settings).get(&elsewhere), Some(&1.into()));
         state.shutdown_all_runtimes();
     }
 

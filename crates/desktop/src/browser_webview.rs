@@ -8,6 +8,8 @@ mod wry_backend;
 #[cfg(target_os = "macos")]
 pub use wry_backend::WryWebviewFactory;
 
+use crate::document_frame::Document;
+
 /// Persistent named WKWebsiteDataStores require macOS 14.
 pub fn named_profiles_supported() -> bool {
     #[cfg(target_os = "macos")]
@@ -199,6 +201,13 @@ pub trait BrowserWebviewFactory {
         spec: WebviewSpec,
         events: WebviewEventSink,
     ) -> Result<Box<dyn BrowserWebview>, String>;
+    /// A view of one local document: without scripts, storage or navigation.
+    fn create_document(
+        &self,
+        id: &str,
+        document: &Document,
+        bounds: [f32; 4],
+    ) -> Result<Box<dyn BrowserWebview>, String>;
     fn native_capabilities(&self) -> NativeCapabilities {
         NativeCapabilities::default()
     }
@@ -207,14 +216,15 @@ pub trait BrowserWebviewFactory {
 #[doc(hidden)]
 pub mod fake {
     use super::{
-        BrowserWebview, BrowserWebviewFactory, FullDocumentSize, NativeCapabilities, NativeInput,
-        ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, Document, FullDocumentSize, NativeCapabilities,
+        NativeInput, ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec,
     };
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
     #[derive(Debug, Clone, PartialEq)]
     pub enum FakeCall {
         Create(WebviewSpec),
+        CreateDocument(Document),
         LoadUrl(String),
         Reload,
         Evaluate(String),
@@ -305,6 +315,24 @@ pub mod fake {
             state.live.insert(id.clone(), events);
             Ok(Box::new(View {
                 id,
+                shared: self.clone(),
+            }))
+        }
+
+        fn create_document(
+            &self,
+            id: &str,
+            document: &Document,
+            _: [f32; 4],
+        ) -> Result<Box<dyn BrowserWebview>, String> {
+            let mut state = self.0.borrow_mut();
+            let call = FakeCall::CreateDocument(document.clone());
+            state.calls.push((id.into(), call));
+            if let Some(error) = state.failure.take() {
+                return Err(error);
+            }
+            Ok(Box::new(View {
+                id: id.into(),
                 shared: self.clone(),
             }))
         }

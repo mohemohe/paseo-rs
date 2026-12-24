@@ -2499,6 +2499,7 @@ pub struct State {
     pub(crate) terminals: crate::terminal::Terminals,
     archived_browser_urls: BTreeMap<String, String>,
     pub(crate) browser_tabs: Rc<std::cell::RefCell<crate::browser_tabs::BrowserTabs>>,
+    pub(crate) document_frames: crate::document_frame::DocumentFrames,
     /// Browser proxies by host server id; each stays alive while the state holds it.
     pub(crate) browser_proxies:
         BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
@@ -3022,6 +3023,7 @@ impl Default for State {
             terminals: Default::default(),
             archived_browser_urls: BTreeMap::new(),
             browser_tabs: Default::default(),
+            document_frames: Default::default(),
             browser_proxies: BTreeMap::new(),
             browser_proxy_connect_listen: None,
             browser_proxy_server_id: None,

@@ -320,6 +320,10 @@ impl PreferenceStore {
         })
     }
 
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.values.keys()
+    }
+
     /// Removes a value the plugin runtimes keep, without touching the file when there is none.
     pub(crate) fn forget(&mut self, key: &str) {
         if self.values.contains_key(key) {

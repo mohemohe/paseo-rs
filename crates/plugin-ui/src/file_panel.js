@@ -43,6 +43,8 @@
             this.hasBom = false;
             this.writes = Promise.resolve();
             this.writing = 0;
+            this.held = null;
+            this.resume = null;
             this.currentUrl = null;
             this.disposed = false;
             this.file = {
@@ -100,6 +102,18 @@
         dispose() {
             this.disposed = true;
             this.watchers.clear();
+            this.hold(false);
+        }
+
+        /** Holds writes while the tab asks whether to discard unsaved changes. */
+        hold(holding) {
+            if (holding === (this.held !== null)) return;
+            if (holding) {
+                this.held = new Promise((resolve) => { this.resume = resolve; });
+            } else {
+                this.resume();
+                this.held = this.resume = null;
+            }
         }
 
         /**
@@ -182,6 +196,8 @@
         }
 
         async performWrite(content, force) {
+            this.assertOpen();
+            if (this.held) await this.held;
             this.assertOpen();
             this.writing += 1;
             try {
@@ -276,21 +292,23 @@
 
     /** What the host mounts for a file panel: it hands `Component` the tab and the file. */
     const filePanel = (Component) => (input) => {
-        const { target, tab: hostTab, closed, ...props } = own(input);
+        const { target, tab: hostTab, closed, holdWrites, ...props } = own(input);
         const tab = usePanelTab(hostTab);
         const held = useRef(null);
         const [, refresh] = useState(0);
         held.current ??= new FileHandle(target);
         const handle = held.current;
         handle.retarget(target);
+        handle.hold(holdWrites);
         useEffect(
             () => handle.observe(() => refresh((count) => count + 1)),
             [target.cwd, target.path],
         );
         // Another panel may take over the tab: what this one writes in its cleanup still counts.
         useEffect(() => () => {
-            if (closed()) handle.dispose();
-            else handle.watchers.clear();
+            if (closed()) return handle.dispose();
+            handle.watchers.clear();
+            handle.hold(false);
         }, []);
         if (handle.stat)
             return createElement(Component, { ...props, file: handle.file, tab });

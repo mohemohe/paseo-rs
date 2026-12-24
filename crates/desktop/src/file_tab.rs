@@ -502,8 +502,14 @@ pub(crate) struct Discard {
     was_active: bool,
 }
 
+impl Discard {
+    pub(crate) fn is(&self, workspace: &str, path: &str) -> bool {
+        self.workspace == workspace && self.path == path
+    }
+}
+
 impl State {
-    pub(super) fn request_file_discard(&mut self, path: &str) {
+    pub(crate) fn request_file_discard(&mut self, path: &str) {
         if self.file_discard.is_some() {
             return;
         }

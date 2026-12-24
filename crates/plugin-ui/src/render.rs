@@ -366,7 +366,6 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         | "Image"
         | "FlatList"
         | "Animated.View"
-        | "DocumentFrame"
         | "HtmlFrame"
         | "AgentChat"
         | "StatusBar"
@@ -375,6 +374,7 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
             HostComponentKind::Text
         }
         "Shortcut" => HostComponentKind::Shortcut,
+        "DocumentFrame" => HostComponentKind::DocumentFrame,
         "Pressable" | "TouchableOpacity" | "TouchableHighlight" => HostComponentKind::Pressable,
         "TextInput" | "SettingsInput" => HostComponentKind::TextInput,
         "Switch" | "SettingsSwitch" => HostComponentKind::SettingsSwitch,
@@ -777,6 +777,27 @@ fn neutralize_element(
     let mut props = BTreeMap::new();
     if type_name == "SidebarSeparator" {
         return sidebar_separator(key, instance_id, context);
+    }
+    if component == HostComponentKind::DocumentFrame {
+        let url = props_object.get(js_string!("url"), context)?;
+        let url = url.as_string().map(|url| url.to_std_string_escaped());
+        // As upstream, only a URL the host made of a file is shown.
+        let Some(url) = url.filter(|url| url.starts_with("data:")) else {
+            return Ok(NeutralNode::Empty);
+        };
+        return Ok(NeutralNode::Element {
+            component,
+            key,
+            props: BTreeMap::from([("url".to_owned(), Value::String(url))]),
+            style: BTreeMap::from([
+                ("flex".to_owned(), 1.into()),
+                ("backgroundColor".to_owned(), "white".into()),
+            ]),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        });
     }
     if component == HostComponentKind::SidebarFooterIcon {
         return neutralize_footer_icon(

@@ -1,6 +1,6 @@
 use super::{
-    BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, ScreenshotTarget,
-    WebviewEvent, WebviewEventSink, WebviewSpec, native_macos,
+    BrowserWebview, BrowserWebviewFactory, Document, NativeCapabilities, NativeInput,
+    ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec, native_macos,
 };
 use objc2::rc::Retained;
 use wry::{
@@ -111,7 +111,40 @@ impl BrowserWebviewFactory for WryWebviewFactory {
             events,
         }))
     }
+
+    fn create_document(
+        &self,
+        _: &str,
+        document: &Document,
+        rect: [f32; 4],
+    ) -> Result<Box<dyn BrowserWebview>, String> {
+        let view = self
+            .window
+            .with_raw_handle(|handle| {
+                WebViewBuilder::new()
+                    .with_bounds(bounds(rect))
+                    .with_visible(false)
+                    .with_incognito(true)
+                    .with_javascript_disabled()
+                    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                    // The document itself loads under this URL; its links go nowhere.
+                    .with_navigation_handler(|url| url == DOCUMENT_URL)
+                    .with_devtools(cfg!(debug_assertions))
+                    .build_as_child(&handle)
+            })?
+            .map_err(|e| e.to_string())?;
+        native_macos::load_document(&view.webview(), document, DOCUMENT_URL)?;
+        let events: WebviewEventSink = std::sync::Arc::new(|_| {});
+        let dialogs = native_macos::DialogProxy::install(&view.webview(), events.clone());
+        Ok(Box::new(WryBrowserWebview {
+            view,
+            dialogs,
+            events,
+        }))
+    }
 }
+
+const DOCUMENT_URL: &str = "about:blank";
 
 struct WryBrowserWebview {
     view: WebView,
