@@ -34,12 +34,15 @@ mod browser_events;
 mod browser_host;
 mod browser_routing;
 mod connected_hosts;
+pub(crate) mod host_access;
 mod host_devices;
 mod host_directories;
 pub(crate) mod host_remote_data;
 pub(crate) use connected_hosts::*;
-pub use host_devices::DevicePart;
+#[doc(hidden)]
+pub use host_access::{AccessChange, AccessSnapshot};
 pub(crate) use host_devices::HostDevices;
+pub use host_devices::{DevicePart, HostReach};
 pub use host_directories::HostWorkspaceDirectory;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
@@ -1722,11 +1725,76 @@ pub struct VisibleError {
     pub message: String,
 }
 
-/// A host that does not let this client in, and what it offers instead.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A host that does not let this client in, and what the user types to get in.
 pub struct Refusal {
-    pub message: String,
-    pub action: paseo_client::RejectionAction,
+    pub host: crate::bridge::HostRefusal,
+    pub(crate) entry: TextEdit,
+    /// The user would rather enter the password than an invitation.
+    pub(crate) prefers_password: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) connecting: bool,
+}
+
+impl Refusal {
+    pub(crate) fn new(host: crate::bridge::HostRefusal) -> Self {
+        let mut refusal = Self {
+            host,
+            entry: TextEdit::default(),
+            prefers_password: false,
+            error: None,
+            connecting: false,
+        };
+        refusal.clear();
+        refusal
+    }
+
+    pub(crate) fn wants_password(&self) -> bool {
+        self.host.password && (self.prefers_password || !self.host.invite)
+    }
+
+    fn clear(&mut self) {
+        self.entry = TextEdit::default();
+        if self.wants_password() {
+            self.entry = std::mem::take(&mut self.entry).secure();
+        }
+        self.error = None;
+    }
+
+    pub(crate) fn switch(&mut self) {
+        self.prefers_password = !self.prefers_password;
+        self.clear();
+    }
+}
+
+/// Signs in to the host that refused the connection with what the user typed.
+pub(crate) fn submit_sign_in(state: &mut State) {
+    let lang = state.settings.lang();
+    let Some(refusal) = &mut state.refusal else {
+        return;
+    };
+    if refusal.connecting {
+        return;
+    }
+    let text = &refusal.entry.text;
+    let entered = if refusal.wants_password() {
+        (!text.is_empty())
+            .then(|| paseo_client::Entered::Password(text.clone()))
+            .ok_or("続行するにはパスワードを入力してください。")
+    } else {
+        paseo_client::invite_of_link(text)
+            .map(paseo_client::Entered::Invite)
+            .ok_or("無効な招待リンク")
+    };
+    match entered {
+        Err(error) => refusal.error = Some(tr(lang, error).to_owned()),
+        Ok(entered) => {
+            refusal.error = None;
+            refusal.connecting = state
+                .bridge_commands
+                .as_ref()
+                .is_some_and(|commands| commands.send(BridgeCommand::SignIn(entered)).is_ok());
+        }
+    }
 }
 
 /// Actions the user asked the UI to perform. These are records of intent in mock
@@ -8705,6 +8773,8 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         request_host_providers(state);
     }
     state.remote_settings.devices.confirm = None;
+    state.cancel_access();
+    state.remote_settings.devices.access.invite = None;
     if section == SettingsSection::Devices {
         state.fetch_host_devices();
     }

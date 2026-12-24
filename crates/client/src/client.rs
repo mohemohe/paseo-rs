@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 mod diffs;
@@ -119,8 +120,17 @@ pub(crate) struct RouteCarrier {
     pub(crate) frames: FrameTransportConfig,
 }
 
+/// What the user typed after a daemon refused the connection.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Entered {
+    Password(String),
+    Invite(String),
+}
+
 #[derive(Clone)]
 pub struct ClientIdentity {
+    /// Used instead of every other way to sign in.
+    pub entered: Option<Entered>,
     /// Override system trust for TLS connections, including reconnects using this identity.
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
     pub password: Option<String>,
@@ -128,7 +138,7 @@ pub struct ClientIdentity {
     /// Without one the key is the way to sign in, and always goes along.
     pub enroll_device: bool,
     #[doc(hidden)]
-    pub ssh_program: Option<std::path::PathBuf>,
+    pub ssh_program: Option<PathBuf>,
     /// Override the default codec offer, including on local connections.
     pub frame_codecs: Option<Vec<String>>,
     pub warning_sink: Option<WarningSink>,
@@ -165,6 +175,7 @@ impl ClientIdentity {
             client_id_file_name: client_id_file_name.into(),
             timeline_rewind_operations: false,
             password: None,
+            entered: None,
             enroll_device: false,
             tls_config: None,
             ssh_program: None,
@@ -187,6 +198,8 @@ pub enum ClientError {
         reason: String,
         message: String,
         action: Option<RejectionAction>,
+        /// The kinds of credentials the daemon would take instead.
+        accepts: Vec<String>,
     },
     Connect {
         message: String,
@@ -1075,10 +1088,14 @@ impl DaemonClient {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
-        let proof = resolve_proof(&endpoint, identity, client_home)?;
-        let mut client =
-            Self::connect_and_hello(&endpoint, &client_id, proof, timeout_duration, identity)
-                .await?;
+        let mut client = Self::sign_in(
+            &endpoint,
+            &client_id,
+            client_home,
+            timeout_duration,
+            identity,
+        )
+        .await?;
         if !server_feature(client.server_info(), "connectedHosts") {
             return Err(ClientError::protocol(
                 "managing daemon does not advertise connectedHosts",
@@ -1135,11 +1152,15 @@ impl DaemonClient {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
-        let proof = resolve_proof(&endpoint, identity, client_home)?;
         timeout(timeout_duration, async {
-            let mut client =
-                Self::connect_and_hello(&endpoint, &client_id, proof, timeout_duration, identity)
-                    .await?;
+            let mut client = Self::sign_in(
+                &endpoint,
+                &client_id,
+                client_home,
+                timeout_duration,
+                identity,
+            )
+            .await?;
             let Some(server_id) = destination else {
                 return Ok(client);
             };
@@ -1187,6 +1208,58 @@ impl DaemonClient {
         .map_err(|_| ClientError::Timeout {
             message: "timed out connecting to daemon".into(),
         })?
+    }
+
+    /// An invitation lets one connection in. The others sign in with the key it enrolled.
+    async fn sign_in(
+        endpoint: &crate::DaemonEndpoint,
+        client_id: &str,
+        home: &Path,
+        request_timeout: Duration,
+        identity: &ClientIdentity,
+    ) -> Result<Self, ClientError> {
+        let hello =
+            |proof| Self::connect_and_hello(endpoint, client_id, proof, request_timeout, identity);
+        let proof = resolve_proof(endpoint, identity, home)?;
+        let Some(invite) = proof.invite.clone() else {
+            return hello(proof).await;
+        };
+        let enrolled = Proof {
+            device: DeviceKey::load_or_create(home).ok(),
+            ..Proof::default()
+        };
+        static JOINED: LazyLock<tokio::sync::Mutex<HashSet<(PathBuf, String)>>> =
+            LazyLock::new(Default::default);
+        let mut joined = JOINED.lock().await;
+        let used = (home.to_owned(), invite);
+        if joined.contains(&used) {
+            drop(joined);
+            return hello(enrolled).await;
+        }
+        let client = match hello(proof).await {
+            // An earlier run of this program may have used it.
+            Err(refused) if matches!(&refused, ClientError::Rejected { reason, .. } if reason == "invalid_invite") =>
+            {
+                let Ok(mut client) = hello(enrolled).await else {
+                    return Err(refused);
+                };
+                // An open host lets everybody in. Only an enrolled key means that it was used here.
+                let sessions = client.list_daemon_clients(false).await;
+                if sessions.is_ok_and(|payload| {
+                    payload.sessions.iter().any(|own| {
+                        own.is_current_session
+ && matches!(&own.auth_method, OptionalNullable::Value(method) if method == "unprotected")
+                    })
+                }) {
+                    client.close().await;
+                    return Err(refused);
+                }
+                client
+            }
+            answer => answer?,
+        };
+        joined.insert(used);
+        Ok(client)
     }
 
     async fn connect_and_hello(
@@ -1289,7 +1362,7 @@ impl DaemonClient {
                             reason,
                             message,
                             action,
-                            ..
+                            accepts,
                         } => {
                             match reason.as_str() {
                                 "password_required" => return Err(ClientError::PasswordRequired),
@@ -1301,6 +1374,11 @@ impl DaemonClient {
                                     .unwrap_or_else(|| describe_rejection(reason.as_str())),
                                 reason: reason.into_string(),
                                 action: action.as_ref().and_then(RejectionAction::read),
+                                accepts: accepts
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(NonEmptyString::into_string)
+                                    .collect(),
                             });
                         }
                         WSOutboundMessage::Pong => {}
@@ -3685,7 +3763,11 @@ fn resolve_proof(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Result<Proof, ClientError> {
-    let invite = endpoint.invite.clone();
+    let invite = match &identity.entered {
+        Some(Entered::Invite(invite)) => Some(invite.clone()),
+        Some(Entered::Password(_)) => None,
+        None => endpoint.invite.clone(),
+    };
     // An invitation is for an account of its own, not for the owner of this machine.
     let auth = resolve_auth(endpoint, identity, home)
         .filter(|auth| invite.is_none() || matches!(auth, HelloAuth::Password { .. }));
@@ -3721,6 +3803,15 @@ pub(crate) fn resolve_auth(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Option<HelloAuth> {
+    match &identity.entered {
+        Some(Entered::Password(password)) => {
+            return Some(HelloAuth::Password {
+                password: password.clone(),
+            });
+        }
+        Some(Entered::Invite(_)) => return None,
+        None => {}
+    }
     if let Some(password) = endpoint
         .password
         .iter()

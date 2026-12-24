@@ -296,6 +296,16 @@ impl HostClientLease {
             .expect("host client lease holds a connection")
     }
 
+    /// Has the next use connect anew, which reads what the host says about itself again.
+    pub(super) fn retire(&mut self) {
+        if let (Some(pool), Some(server_id)) = (&self.pool, &self.server_id) {
+            pool.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(server_id);
+        }
+    }
+
     /// Kept for callers that mark the end of a successful use; shared handles need
     /// no discard bookkeeping.
     pub(super) fn completed(&mut self) {}

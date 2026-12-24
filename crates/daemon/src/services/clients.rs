@@ -1,4 +1,4 @@
-use super::access::session::Principal;
+use super::access::{Access, session::Principal};
 use super::password::AuthMethod;
 use super::plugin::{Limits, caller::Caller};
 use crate::router::{SessionContext, iso8601_utc_now};
@@ -361,9 +361,9 @@ impl Registry {
         }
     }
 
-    fn snapshot(&self, id: u64, internal: bool) -> Vec<DaemonSessionSummary> {
+    fn snapshot(&self, access: &Access, id: u64, internal: bool) -> Vec<DaemonSessionSummary> {
         let mut result = Vec::new();
-        for session in self.sessions.lock().expect("client registry").values() {
+        for (key, session) in self.sessions.lock().expect("client registry").iter() {
             let current = session
                 .sockets
                 .iter()
@@ -380,6 +380,11 @@ impl Registry {
             let mut summary = session.visible_summary();
             summary.is_current_session = current;
             summary.socket_count = session.sockets.len() as u64;
+            summary.account_label = access.account(&key.account_id).map(|own| own.label);
+            summary.credential_id = nullable(
+                key.device()
+                    .and_then(|device| access.credential(&key.account_id, device)),
+            );
             result.push(summary);
         }
         result.sort_by(|a, b| {
@@ -394,6 +399,7 @@ impl Registry {
     pub(crate) async fn list(
         self: &Arc<Self>,
         ctx: &SessionContext,
+        access: &Arc<Access>,
         request: DaemonClientsListRequest,
     ) {
         let id = ctx.connection_id();
@@ -418,6 +424,7 @@ impl Registry {
             let response_id = ids.response_id.clone();
             let mut changes = self.changes.subscribe();
             let registry = self.clone();
+            let accounts = access.clone();
             let mut disconnect = ctx.disconnect_watch();
             let (ready, started) = tokio::sync::oneshot::channel();
             start = Some(ready);
@@ -431,7 +438,7 @@ impl Registry {
                             changes.borrow_and_update();
                             let payload = DaemonClientsChangedPayload {
                                 subscription_id: response_id.clone(),
-                                sessions: registry.snapshot(id, internal),
+                                sessions: registry.snapshot(&accounts, id, internal),
                             };
                             if !outbound.send_session(SessionOutboundMessage::DaemonClientsChanged { payload: Box::new(payload) }).await { break; }
                         }
@@ -454,7 +461,7 @@ impl Registry {
         let payload = DaemonClientsListResponsePayload {
             request_id: request.request_id,
             subscription_id,
-            sessions: self.snapshot(id, internal),
+            sessions: self.snapshot(access, id, internal),
         };
         if ctx
             .send_session(SessionOutboundMessage::DaemonClientsListResponse {
@@ -508,6 +515,9 @@ impl Identity {
             connected_at,
             device_key: Some(format!("client:{account_id}:{}", self.client_id)),
             principal_id: account_id.into(),
+            account_id: Some(account_id.into()),
+            account_label: None,
+            credential_id: OptionalNullable::Null,
             is_current_session: false,
             name: RequiredNullable(
                 info.and_then(|i| i.name.as_ref())
@@ -649,6 +659,12 @@ fn apply_user_agent(s: &mut DaemonSessionSummary, ua: &str) {
 mod tests {
     use super::*;
 
+    fn accounts() -> (tempfile::TempDir, Access) {
+        let home = tempfile::tempdir().unwrap();
+        let access = Access::open(home.path(), Default::default()).unwrap();
+        (home, access)
+    }
+
     fn identity(host_link: bool) -> Identity {
         Identity {
             client_id: "shared".into(),
@@ -666,6 +682,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_non_host_sibling_preserves_host_link_after_host_disconnects() {
+        let (_home, access) = accounts();
         let registry = Arc::new(Registry::default());
         let attach = |id, host_link| {
             let (_tx, rx) = watch::channel(false);
@@ -678,7 +695,7 @@ mod tests {
         let sibling = attach(2, false);
         for (socket, remaining) in [(host, 1), (sibling, 0)] {
             drop(socket);
-            let snapshot = registry.snapshot(0, false).pop().unwrap();
+            let snapshot = registry.snapshot(&access, 0, false).pop().unwrap();
             assert_eq!(snapshot.socket_count, remaining);
             assert_eq!(snapshot.serves_host_link, Some(true));
         }
@@ -686,6 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_snapshot_uses_attach_order_then_retains_last_attachment() {
+        let (_home, access) = accounts();
         let registry = Arc::new(Registry::default());
         let method = AuthMethod::Unprotected;
         let key = Key::new(method, "shared", &Principal::owner(None));
@@ -721,7 +739,7 @@ mod tests {
                 id,
             })
         };
-        let snapshot = || registry.snapshot(0, false).pop().unwrap();
+        let snapshot = || registry.snapshot(&access, 0, false).pop().unwrap();
         assert_eq!(snapshot().transport, DaemonSessionTransport::LocalIpc);
         close(3);
         let live = snapshot();

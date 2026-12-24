@@ -2,14 +2,14 @@
 use std::path::Path;
 
 use clap::{Arg, ArgMatches, Command};
-use paseo_client::{DaemonTransport, new_request_id, parse_daemon_endpoint};
+use paseo_client::{direct_invite_link, new_request_id};
 use paseo_daemon::{AccessError, OfflineAccess};
 use paseo_protocol::{
     AccessAccountEntry, AccessAccountRevokeRequest, AccessAccountsListRequest,
     AccessCredentialRevokeRequest, AccessCurrentAccount, AccessInvitationCreateRequest,
     AccessInvitationRevokeRequest, AccessInvitationSummary, AccessInvitationTargetKind, AccessMode,
-    AccessPolicy, AccessPolicySetRequest, AccessStatusGetRequest, DaemonPermission,
-    SessionInboundMessage as Request, SessionOutboundMessage as Response,
+    AccessPolicy, AccessPolicySetRequest, AccessStatusGetRequest, SessionInboundMessage as Request,
+    SessionOutboundMessage as Response, role_permissions,
 };
 use serde_json::{Value, json};
 
@@ -360,53 +360,6 @@ fn invalid(message: impl Into<String>) -> CliError {
     CliError::new("INVALID_OPTIONS", message)
 }
 
-/// What a role stands for (upstream `ACCESS_PERMISSION_PRESETS`).
-fn role_permissions(role: &str) -> Result<Vec<DaemonPermission>, CliError> {
-    let mut permissions = DaemonPermission::ALL.to_vec();
-    match role {
-        "owner" => {}
-        "collaborator" => permissions.retain(|permission| {
-            !matches!(
-                permission,
-                DaemonPermission::DaemonManage
-                    | DaemonPermission::AccessManage
-                    | DaemonPermission::TunnelManage
-            )
-        }),
-        _ => {
-            return Err(invalid(format!(
-                "--role must be owner or collaborator, not {role}."
-            )));
-        }
-    }
-    Ok(permissions)
-}
-
-/// The link that connects with the token. An address only this machine can reach gets none.
-fn invite_link(listen: &str, token: &str) -> Option<String> {
-    let endpoint = parse_daemon_endpoint(listen).ok()?;
-    let DaemonTransport::Tcp {
-        authority,
-        path,
-        tls,
-    } = endpoint.transport
-    else {
-        return None;
-    };
-    if endpoint.local || path != "/ws" {
-        return None;
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.ends_with(']') => (host, port),
-        _ => (authority.as_str(), if tls { "443" } else { "80" }),
-    };
-    if matches!(host, "0.0.0.0" | "[::]") {
-        return None;
-    }
-    let ssl = if tls { "ssl=true&" } else { "" };
-    Some(format!("tcp://{host}:{port}?{ssl}invite={token}"))
-}
-
 async fn invite(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let option = |name: &str| matches.get_one::<String>(name).map(|value| value.trim());
     let label = option("account").filter(|label| !label.is_empty());
@@ -427,7 +380,12 @@ async fn invite(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliE
         )));
     }
     let role = option("role").unwrap_or("collaborator");
-    let permissions = role_permissions(role)?;
+    if !matches!(role, "owner" | "collaborator") {
+        return Err(invalid(format!(
+            "--role must be owner or collaborator, not {role}."
+        )));
+    }
+    let permissions = role_permissions(role == "owner");
     let expires_in_ms = option("expires")
         .map(|raw| parse_duration_ms(raw).map_err(invalid))
         .transpose()?;
@@ -452,7 +410,7 @@ async fn invite(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliE
     };
     let offline = control.close().await;
     let (invitation, token) = created?;
-    let link = listen.and_then(|listen| invite_link(&listen, &token));
+    let link = listen.and_then(|listen| direct_invite_link(&listen, &token));
     let target = match (label, device_of) {
         (Some(label), _) => json!({"kind": "new_account", "label": label, "role": role}),
         (_, id) => json!({"kind": "existing_account", "accountId": id}),
@@ -609,39 +567,4 @@ async fn revoke(id: &str, global: &GlobalOptions) -> Result<(), CliError> {
     print_output(&view, QuietId::Field("id"), || {
         println!("Revoked {kind} {id}.")
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_an_address_others_can_reach_gets_a_link() {
-        let link = |listen: &str| invite_link(listen, "paseo_inv_x");
-        assert_eq!(
-            link("192.168.1.4:6767").as_deref(),
-            Some("tcp://192.168.1.4:6767?invite=paseo_inv_x")
-        );
-        assert_eq!(
-            link("wss://daemon.example").as_deref(),
-            Some("tcp://daemon.example:443?ssl=true&invite=paseo_inv_x")
-        );
-        assert_eq!(
-            link("tcp://[2001:db8::1]:6767").as_deref(),
-            Some("tcp://[2001:db8::1]:6767?invite=paseo_inv_x")
-        );
-        for hidden in [
-            "127.0.0.1:6767",
-            "localhost:6767",
-            "0.0.0.0:6767",
-            "[::]:6767",
-            "/tmp/paseo.sock",
-            "ssh://host",
-            "wss://daemon.example/behind/a/proxy",
-        ] {
-            assert_eq!(link(hidden), None, "{hidden}");
-        }
-        let endpoint = parse_daemon_endpoint(&link("192.168.1.4:6767").unwrap()).unwrap();
-        assert_eq!(endpoint.invite.as_deref(), Some("paseo_inv_x"));
-    }
 }

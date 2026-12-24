@@ -1312,6 +1312,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "settings-host-picker",
             "settings-connected-hosts",
             "settings-devices",
+            "settings-devices-access",
+            "settings-devices-invite",
+            "settings-devices-invite-link",
+            "host-refusal",
             "settings-agent-profiles",
             "settings-remote-daemon",
             "settings-remote-projects",
@@ -1397,6 +1401,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                     "provider-detail" => "provider-detail",
                     "settings-connected-hosts" => "connected-host-add",
                     "settings-devices" => "settings-devices",
+                    "settings-devices-access" => "settings-devices",
+                    "settings-devices-invite" | "settings-devices-invite-link" => {
+                        "settings-devices"
+                    }
                     "settings-agent-profiles" => "settings-agent-profiles",
                     "settings-remote-daemon" => "settings-daemon",
                     "settings-remote-projects" => "settings-projects",

@@ -168,7 +168,7 @@ fn retry(iso: &str, now: i64, lang: Lang) -> Option<String> {
 }
 
 /// Upstream `formatAgo`.
-fn ago(iso: &str, now: i64, lang: Lang) -> Option<String> {
+pub(crate) fn ago(iso: &str, now: i64, lang: Lang) -> Option<String> {
     let minutes = (now - iso_millis(iso)?).div_euclid(60_000);
     Some(match minutes {
         ..1 => tr(lang, "たった今").to_owned(),

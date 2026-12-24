@@ -33,6 +33,22 @@ pub struct AccessPolicy {
     pub updated_at: String,
 }
 
+/// What a role stands for (upstream `ACCESS_PERMISSION_PRESETS`).
+pub fn role_permissions(owner: bool) -> Vec<DaemonPermission> {
+    let mut permissions = DaemonPermission::ALL.to_vec();
+    if !owner {
+        permissions.retain(|permission| {
+            !matches!(
+                permission,
+                DaemonPermission::DaemonManage
+                    | DaemonPermission::AccessManage
+                    | DaemonPermission::TunnelManage
+            )
+        });
+    }
+    permissions
+}
+
 /// A device that may sign in as an account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

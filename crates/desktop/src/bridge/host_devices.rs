@@ -1,11 +1,15 @@
 //! Host device RPCs share one short-lived session so the list includes only
 //! one additional current session. Publish each result as soon as it arrives.
 use super::*;
-use crate::state::DevicePart;
-use paseo_client::ClientError;
+use crate::state::{AccessChange, AccessSnapshot, DevicePart, HostReach};
+use paseo_client::{ClientError, Entered};
+use paseo_core::device_key::{CLIENT_KEYPAIR_FILENAME, DeviceKey};
 use paseo_protocol::{
-    DaemonGetPairingOfferResponsePayload, DaemonGetStatusResponsePayload, ExtraListener,
-    TailscaleStatus,
+    AccessAccountRevokeRequest, AccessAccountsListRequest, AccessCredentialRevokeRequest,
+    AccessInvitationCreateRequest, AccessInvitationRevokeRequest, AccessMode,
+    AccessPolicySetRequest, AccessStatusGetRequest, DaemonGetPairingOfferResponsePayload,
+    DaemonGetStatusResponsePayload, SessionInboundMessage as Request,
+    SessionOutboundMessage as Response,
 };
 
 fn event(server_id: &str, part: DevicePart) -> BridgeEvent {
@@ -29,14 +33,17 @@ pub(super) fn failed(
     emit(
         events,
         waker,
+        event(&server_id, DevicePart::Access(Err(message.clone()))),
+    );
+    emit(
+        events,
+        waker,
         event(&server_id, DevicePart::Clients(Err(message.clone()))),
     );
     event(&server_id, DevicePart::Pairing(Err(message)))
 }
 
-fn listeners(
-    status: DaemonGetStatusResponsePayload,
-) -> Result<(TailscaleStatus, Vec<ExtraListener>), String> {
+fn listeners(status: DaemonGetStatusResponsePayload) -> Result<HostReach, String> {
     let tailscale = serde_json::from_value(status.tailscale.unwrap_or_default())
         .map_err(|error| error.to_string())?;
     let extras = status
@@ -45,7 +52,189 @@ fn listeners(
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    Ok((tailscale, extras))
+    Ok(HostReach {
+        tailscale,
+        extra_listeners: extras,
+        listen: status.listen.0,
+    })
+}
+
+async fn ask(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    request_id: &str,
+    request: Request,
+) -> Result<Response, String> {
+    client
+        .request(request, request_id)
+        .await
+        .map_err(|error| connected_host_error(lang.get(), error))
+}
+
+fn unexpected() -> String {
+    "unexpected response from daemon".to_owned()
+}
+
+async fn access(
+    connector: &ComposerConnector,
+    client: &mut DaemonClient,
+) -> Result<AccessSnapshot, String> {
+    let lang = &connector.lang;
+    let request_id = new_request_id();
+    let request = Request::AccessStatusGet(Box::new(AccessStatusGetRequest {
+        request_id: request_id.clone(),
+    }));
+    let Response::AccessStatusGetResponse { payload: status } =
+        ask(lang, client, &request_id, request).await?
+    else {
+        return Err(unexpected());
+    };
+    let request_id = new_request_id();
+    let request = Request::AccessAccountsList(Box::new(AccessAccountsListRequest {
+        request_id: request_id.clone(),
+        observe: None,
+    }));
+    let Response::AccessAccountsListResponse { payload: listed } =
+        ask(lang, client, &request_id, request).await?
+    else {
+        return Err(unexpected());
+    };
+    let home = connector.home.clone();
+    let device_key = tokio::task::spawn_blocking(move || {
+        // Reading it would create the key of a device that never paired.
+        if !home.join(CLIENT_KEYPAIR_FILENAME).exists() {
+            return Ok(None);
+        }
+        DeviceKey::load_or_create(&home).map(|key| Some(key.public_key_b64().to_owned()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    Ok(AccessSnapshot {
+        permissions: client.server_info().permissions.clone(),
+        policy: status.policy,
+        current_account: status.current_account,
+        accounts: listed.accounts,
+        invitations: listed.invitations.unwrap_or_default(),
+        device_key,
+    })
+}
+
+async fn set_policy(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    mode: Option<AccessMode>,
+    relay_requires_auth: Option<bool>,
+) -> Result<(), String> {
+    let request_id = new_request_id();
+    let request = Request::AccessPolicySet(Box::new(AccessPolicySetRequest {
+        request_id: request_id.clone(),
+        mode,
+        relay_requires_auth,
+    }));
+    match ask(lang, client, &request_id, request).await? {
+        Response::AccessPolicySetResponse { .. } => Ok(()),
+        _ => Err(unexpected()),
+    }
+}
+
+async fn revoke(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    change: AccessChange,
+) -> Result<(), String> {
+    let request_id = new_request_id();
+    let id = request_id.clone();
+    let request = match change {
+        AccessChange::RevokeAccount(account_id) => {
+            Request::AccessAccountRevoke(Box::new(AccessAccountRevokeRequest {
+                request_id: id,
+                account_id,
+            }))
+        }
+        AccessChange::RevokeCredential(credential_id) => {
+            Request::AccessCredentialRevoke(Box::new(AccessCredentialRevokeRequest {
+                request_id: id,
+                credential_id,
+            }))
+        }
+        AccessChange::RevokeInvitation(invitation_id) => {
+            Request::AccessInvitationRevoke(Box::new(AccessInvitationRevokeRequest {
+                request_id: id,
+                invitation_id,
+            }))
+        }
+        AccessChange::Protect | AccessChange::RequireRelayInvites | AccessChange::Open { .. } => {
+            unreachable!("not a revocation")
+        }
+    };
+    // Something that is gone already is as good as revoked.
+    match ask(lang, client, &request_id, request).await? {
+        Response::AccessAccountRevokeResponse { .. }
+        | Response::AccessCredentialRevokeResponse { .. }
+        | Response::AccessInvitationRevokeResponse { .. } => Ok(()),
+        _ => Err(unexpected()),
+    }
+}
+
+pub(super) async fn change_access(
+    connector: &ComposerConnector,
+    server_id: String,
+    change: AccessChange,
+) -> BridgeEvent {
+    let lang = &connector.lang;
+    let result = async {
+        let mut client = host_client(connector, &server_id).await?;
+        let result = match change {
+            AccessChange::Protect => {
+                set_policy(lang, &mut client, Some(AccessMode::Protected), None).await
+            }
+            AccessChange::RequireRelayInvites => {
+                set_policy(lang, &mut client, None, Some(true)).await
+            }
+            AccessChange::Open {
+                remove_password,
+                current_password,
+            } => {
+                let removed = if remove_password {
+                    write_password(connector, &server_id, &mut client, None, current_password)
+                        .await
+                        .map(drop)
+                } else {
+                    Ok(())
+                };
+                match removed {
+                    Ok(()) => set_policy(lang, &mut client, Some(AccessMode::Open), None).await,
+                    Err(error) => Err(error),
+                }
+            }
+            change => revoke(lang, &mut client, change).await,
+        };
+        client.completed();
+        result
+    }
+    .await;
+    event(&server_id, DevicePart::AccessChanged(result))
+}
+
+pub(super) async fn invite(
+    connector: &ComposerConnector,
+    server_id: String,
+    request: Box<AccessInvitationCreateRequest>,
+) -> BridgeEvent {
+    let request_id = request.request_id.clone();
+    let result = async {
+        let mut client = host_client(connector, &server_id).await?;
+        let request = Request::AccessInvitationCreate(request);
+        let result = ask(&connector.lang, &mut client, &request_id, request).await;
+        client.completed();
+        match result? {
+            Response::AccessInvitationCreateResponse { payload } => Ok(payload),
+            _ => Err(unexpected()),
+        }
+    }
+    .await;
+    event(&server_id, DevicePart::Invited { request_id, result })
 }
 
 async fn pairing(
@@ -93,6 +282,11 @@ pub(super) async fn fetch(
         event(&server_id, DevicePart::Status(status.and_then(listeners))),
     );
 
+    if setup::supports(&client, "daemonAccounts") {
+        let access = access(connector, &mut client).await;
+        emit(events, waker, event(&server_id, DevicePart::Access(access)));
+    }
+
     let sessions = client
         .list_daemon_clients(false)
         .await
@@ -136,30 +330,50 @@ pub(super) async fn set_password(
 ) -> BridgeEvent {
     let result = async {
         let mut client = host_client(connector, &server_id).await?;
-        let local_auth = client.server_info().local_credential_auth == Some(true);
-        let result = client
-            .set_daemon_password(password.clone(), current_password)
-            .await
-            .map(|response| {
-                (
-                    response.password_configured,
-                    response.disconnected_session_count,
-                )
-            })
-            .map_err(|e| connected_host_error(connector.lang.get(), e));
-        client.completed();
-        sync_password(
-            &connector.identity,
-            &connector.manager_id,
+        let result = write_password(
+            connector,
             &server_id,
-            local_auth,
+            &mut client,
             password,
-            &result,
-        );
+            current_password,
+        )
+        .await;
+        client.completed();
         result
     }
     .await;
     BridgeEvent::HostDaemonPassword { server_id, result }
+}
+
+async fn write_password(
+    connector: &ComposerConnector,
+    server_id: &str,
+    client: &mut host_settings::HostClientLease,
+    password: Option<String>,
+    current_password: Option<String>,
+) -> Result<(bool, u64), String> {
+    let local_auth = client.server_info().local_credential_auth == Some(true);
+    let result = client
+        .set_daemon_password(password.clone(), current_password)
+        .await
+        .map(|response| {
+            (
+                response.password_configured,
+                response.disconnected_session_count,
+            )
+        })
+        .map_err(|e| connected_host_error(connector.lang.get(), e));
+    // The connection only knew at its start whether there is a password.
+    client.retire();
+    sync_password(
+        &connector.identity,
+        &connector.manager_id,
+        server_id,
+        local_auth,
+        password,
+        &result,
+    );
+    result
 }
 
 // Routed sessions authenticate only their carrier with the manager identity.
@@ -175,6 +389,10 @@ fn sync_password(
         return;
     }
     let mut identity = identity.0.lock().expect("manager identity");
+    if let Some(Entered::Password(_)) = &identity.entered {
+        identity.entered = password.map(Entered::Password);
+        return;
+    }
     // The daemon can advertise local auth even when a password took precedence.
     if identity.password.is_some() || !local_auth {
         identity.password = password;

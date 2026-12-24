@@ -658,6 +658,21 @@ pub struct DaemonSessionSummary {
     )]
     pub device_key: Option<String>,
     pub principal_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_label: Option<String>,
+    /// The device the session proved the key of.
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub credential_id: OptionalNullable<String>,
     pub is_current_session: bool,
     pub name: RequiredNullable<String>,
     pub platform: RequiredNullable<String>,
@@ -3847,6 +3862,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerUsageList"
             | "agentDetach"
             | "agentThinkingUpdate"
+            | "daemonAccounts"
             | "daemonDiagnostics"
             | "daemonSelfUpdate"
             | "terminalsSurviveRestart"

@@ -1,7 +1,8 @@
+use super::host_access::{AccessSnapshot, HostAccess};
 use super::*;
 use paseo_protocol::{
-    DaemonGetPairingOfferResponsePayload, DaemonSessionSummary, DaemonTailscaleSetResponsePayload,
-    ExtraListener, TailscaleStatus,
+    AccessInvitationCreateResponsePayload, DaemonGetPairingOfferResponsePayload,
+    DaemonSessionSummary, DaemonTailscaleSetResponsePayload, ExtraListener, TailscaleStatus,
 };
 
 #[derive(Default)]
@@ -9,7 +10,12 @@ use paseo_protocol::{
 pub struct HostDevices {
     pub tailscale: Option<TailscaleStatus>,
     pub extra_listeners: Vec<ExtraListener>,
+    /// The main addresses of the host, separated by commas.
+    pub listen: Option<String>,
     pub clients: Vec<DaemonSessionSummary>,
+    /// The host has listed its sessions at least once.
+    pub clients_known: bool,
+    pub access: HostAccess,
     pub pairing: Option<DaemonGetPairingOfferResponsePayload>,
     pub unsupported: bool,
     pub status_error: Option<String>,
@@ -21,9 +27,23 @@ pub struct HostDevices {
     pub relay_pending: bool,
 }
 
+/// Where a host listens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostReach {
+    pub tailscale: TailscaleStatus,
+    pub extra_listeners: Vec<ExtraListener>,
+    pub listen: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevicePart {
-    Status(Result<(TailscaleStatus, Vec<ExtraListener>), String>),
+    Status(Result<HostReach, String>),
+    Access(Result<AccessSnapshot, String>),
+    AccessChanged(Result<(), String>),
+    Invited {
+        request_id: String,
+        result: Result<Box<AccessInvitationCreateResponsePayload>, String>,
+    },
     Clients(Result<Vec<DaemonSessionSummary>, String>),
     Pairing(Result<Option<DaemonGetPairingOfferResponsePayload>, String>),
     Changed(bool, Result<DaemonTailscaleSetResponsePayload, String>),
@@ -45,7 +65,8 @@ impl State {
         let devices = &mut self.remote_settings.devices;
         devices.status_error = error.clone();
         devices.clients_error = error.clone();
-        devices.pairing_error = error;
+        devices.pairing_error = error.clone();
+        devices.access.error = error;
         devices.pairing = None;
         devices.unsupported = false;
     }
@@ -80,12 +101,25 @@ impl State {
         match part {
             DevicePart::Status(result) => {
                 devices.status_error = result.as_ref().err().cloned();
-                let (status, listeners) = result.ok().unzip();
-                devices.tailscale = status;
-                devices.extra_listeners = listeners.unwrap_or_default();
+                let reach = result.ok();
+                devices.tailscale = reach.as_ref().map(|reach| reach.tailscale.clone());
+                devices.listen = reach.as_ref().and_then(|reach| reach.listen.clone());
+                devices.extra_listeners =
+                    reach.map(|reach| reach.extra_listeners).unwrap_or_default();
+            }
+            DevicePart::Access(result) => {
+                devices.access.error = result.as_ref().err().cloned();
+                if let Ok(snapshot) = result {
+                    devices.access.snapshot = Some(snapshot);
+                }
+            }
+            DevicePart::AccessChanged(result) => self.apply_access_change(result),
+            DevicePart::Invited { request_id, result } => {
+                self.apply_invitation(&request_id, result.map(|created| *created));
             }
             DevicePart::Clients(result) => {
                 devices.clients_error = result.as_ref().err().cloned();
+                devices.clients_known = result.is_ok();
                 devices.clients = result.unwrap_or_default();
             }
             DevicePart::Pairing(result) => {

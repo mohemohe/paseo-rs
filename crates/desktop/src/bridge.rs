@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::composer::search::{Items, Search};
 use crate::daemon_host::{self, DaemonLauncher, DaemonStartError, DaemonStartRequest, OwnedDaemon};
 use paseo_client::{
-    ClientIdentity, DaemonClient, RejectionAction, daemon_not_running, new_request_id,
+    ClientIdentity, DaemonClient, Entered, RejectionAction, daemon_not_running, new_request_id,
     normalize_host_target, read_running_lock, resolve_home,
 };
 use paseo_core::{
@@ -896,6 +896,16 @@ pub enum BridgeCommand {
         server_id: String,
         patch: serde_json::Value,
     },
+    ChangeHostAccess {
+        server_id: String,
+        change: crate::state::AccessChange,
+    },
+    InviteToHost {
+        server_id: String,
+        request: Box<paseo_protocol::AccessInvitationCreateRequest>,
+    },
+    /// Signs in to the manager with what the user typed after it refused the connection.
+    SignIn(Entered),
     SetHostDaemonPassword {
         server_id: String,
         password: Option<String>,
@@ -1523,6 +1533,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
             Self::SetHostDaemonConfig { .. } => formatter.write_str("SetHostDaemonConfig"),
             Self::SetHostDaemonPassword { .. } => formatter.write_str("SetHostDaemonPassword"),
+            Self::ChangeHostAccess { .. } => formatter.write_str("ChangeHostAccess"),
+            Self::InviteToHost { .. } => formatter.write_str("InviteToHost"),
+            Self::SignIn(_) => formatter.write_str("SignIn"),
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
             Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
@@ -3282,11 +3295,8 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
-    /// The host does not let this client in, and offers a way around that.
-    Refused {
-        message: String,
-        action: RejectionAction,
-    },
+    /// The host does not let this client in, and there is a way around that.
+    Refused(HostRefusal),
     /// The result of a `SelectHost` request; a failure asks the UI to revert its selection
     /// to `active_host`, the host the bridge is actually connected to (`None` is the manager).
     SelectHostFinished {
@@ -5349,11 +5359,84 @@ enum ConnectFailureKind {
     Protocol,
 }
 
+/// Why a host does not let this client in, and what the user can do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRefusal {
+    pub reason: String,
+    pub message: String,
+    pub action: Option<RejectionAction>,
+    /// It takes a password.
+    pub password: bool,
+    /// It takes an invitation.
+    pub invite: bool,
+}
+
+impl HostRefusal {
+    /// `None` when there is nothing to do but to try again.
+    fn read(error: &paseo_client::ClientError) -> Option<Self> {
+        use paseo_client::ClientError;
+        let refusal = |reason: &str, action: Option<RejectionAction>| Self {
+            reason: reason.to_owned(),
+            message: error.to_string(),
+            action,
+            password: false,
+            invite: false,
+        };
+        match error {
+            ClientError::PasswordRequired => Some(Self {
+                password: true,
+                ..refusal("password_required", None)
+            }),
+            ClientError::IncorrectPassword => Some(Self {
+                password: true,
+                ..refusal("incorrect_password", None)
+            }),
+            ClientError::Rejected {
+                reason,
+                action,
+                accepts,
+                ..
+            } => {
+                let takes = |kind| accepts.iter().any(|own| own == kind);
+                let outdated = reason == "incompatible_protocol";
+                let knows_us = matches!(
+                    reason.as_str(),
+                    "account_revoked" | "invalid_credential" | "invite_expired" | "invalid_invite"
+                );
+                let refusal = Self {
+                    password: !outdated && takes("password"),
+                    invite: !outdated && (knows_us || takes("invite") || takes("device_auth")),
+                    ..refusal(reason, action.clone())
+                };
+                (refusal.password || refusal.invite || refusal.action.is_some()).then_some(refusal)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the UI shows of the refusals that repeat while the bridge keeps trying.
+#[derive(Default)]
+struct Offers {
+    shown: Option<Box<HostRefusal>>,
+    /// The host refused what the user typed. That stays until the user tries again: without it
+    /// the host only says that something is missing.
+    answered: bool,
+}
+
+impl Offers {
+    fn next(&mut self, refusal: Option<Box<HostRefusal>>, answered: bool) -> Option<HostRefusal> {
+        let shows = answered || (!self.answered && self.shown != refusal);
+        self.answered |= answered;
+        self.shown.clone_from(&refusal);
+        refusal.filter(|_| shows).map(|refusal| *refusal)
+    }
+}
+
 struct ConnectFailure {
     kind: ConnectFailureKind,
     message: String,
-    /// What a host that refused the connection offers instead.
-    action: Option<RejectionAction>,
+    refusal: Option<Box<HostRefusal>>,
 }
 
 impl ConnectFailure {
@@ -5361,7 +5444,7 @@ impl ConnectFailure {
         Self {
             kind: ConnectFailureKind::Unreachable,
             message: message.into(),
-            action: None,
+            refusal: None,
         }
     }
 
@@ -5369,27 +5452,25 @@ impl ConnectFailure {
         Self {
             kind: ConnectFailureKind::Startup,
             message: message.into(),
-            action: None,
+            refusal: None,
         }
     }
 
     /// A daemon client failure; protocol errors (malformed or undecodable daemon
     /// frames) stay distinct from an unreachable daemon.
     fn client(error: paseo_client::ClientError) -> Self {
+        let refusal = HostRefusal::read(&error).map(Box::new);
         match error {
             paseo_client::ClientError::Protocol { message }
             | paseo_client::ClientError::InvalidResponse { message, .. } => Self {
                 kind: ConnectFailureKind::Protocol,
                 message,
-                action: None,
+                refusal: None,
             },
-            paseo_client::ClientError::Rejected {
-                message, action, ..
-            } => Self {
-                action,
-                ..Self::unreachable(message)
+            other => Self {
+                refusal,
+                ..Self::unreachable(other.to_string())
             },
-            other => Self::unreachable(other.to_string()),
         }
     }
 
@@ -5539,6 +5620,8 @@ struct ReconnectState {
     role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
+    /// What to sign in to the manager with next.
+    entered: Option<Entered>,
     /// The host `SelectHost` selected; `None` shows the manager.
     active_host: Option<String>,
     /// The UI request whose selection is being connected, answered once it succeeds or fails.
@@ -5610,8 +5693,7 @@ async fn run_bridge(
     lang: LangHandle,
 ) {
     let mut backoff = options.reconnect_initial;
-    // The offer the UI already shows.
-    let mut offered = None;
+    let mut offers = Offers::default();
 
     let mut viewed = ViewedAgents::default();
     let mut cache = ReconnectState {
@@ -5628,19 +5710,28 @@ async fn run_bridge(
             &mut cache.browser_host,
             &mut cache.active_host,
             &mut cache.pending_select,
+            &mut cache.entered,
             cache.manager_id.as_deref(),
             &events,
             &waker,
         ) {
             break;
         }
+        let entered = cache.entered.take();
+        if entered.is_some() {
+            backoff = options.reconnect_initial;
+            offers = Offers::default();
+        }
 
+        let mut identity = None;
         let established = establish_session(
             &lang,
             &options,
             &mut cache.daemon,
             cache.active_host.as_deref(),
             cache.manager_id.as_deref(),
+            entered,
+            &mut identity,
             &events,
             &waker,
         )
@@ -5649,12 +5740,15 @@ async fn run_bridge(
             Ok(session) => session,
             Err(failure) => {
                 let reason = failure.disconnected_reason(lang.get());
-                if offered != failure.action {
-                    offered = failure.action.clone();
-                    if let Some(action) = offered.clone() {
-                        let message = failure.message.clone();
-                        let _ = emit(&events, &waker, BridgeEvent::Refused { message, action });
-                    }
+                // What the host refused is not worth sending again: it slows down after a few
+                // wrong passwords, also for the right one.
+                let answered = failure.refusal.is_some()
+                    && identity.is_some_and(|identity: ManagerIdentity| {
+                        let mut identity = identity.0.lock().expect("manager identity");
+                        identity.entered.take().is_some()
+                    });
+                if let Some(refusal) = offers.next(failure.refusal.clone(), answered) {
+                    let _ = emit(&events, &waker, BridgeEvent::Refused(refusal));
                 }
                 if let Some(pending) = cache.pending_select.take() {
                     // The requested host is unreachable: return to the host the UI restores.
@@ -5720,7 +5814,7 @@ async fn run_bridge(
         };
 
         backoff = options.reconnect_initial;
-        offered = None;
+        offers = Offers::default();
         cache.active_host = session.host.clone();
         if let Some(pending) = cache.pending_select.take() {
             let active_host = cache.active_host.clone();
@@ -6023,6 +6117,7 @@ fn drain_disconnected_commands(
     browser_host: &mut browser_host::BrowserHost,
     active_host: &mut Option<String>,
     pending_select: &mut Option<PendingSelect>,
+    entered: &mut Option<Entered>,
     manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -6030,6 +6125,7 @@ fn drain_disconnected_commands(
     loop {
         match commands.try_recv() {
             Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
+            Ok(BridgeCommand::SignIn(with)) => *entered = Some(with),
             Ok(BridgeCommand::SelectHost {
                 server_id,
                 request_id,
@@ -6336,6 +6432,8 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchHostWorkspaceDirectory { .. }
                 | BridgeCommand::FetchRemoteSettings { .. }
                 | BridgeCommand::SetHostDaemonPassword { .. }
+                | BridgeCommand::ChangeHostAccess { .. }
+                | BridgeCommand::InviteToHost { .. }
                 | BridgeCommand::FetchHostDevices { .. }
                 | BridgeCommand::SetHostTailscale { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
@@ -6365,6 +6463,19 @@ fn drain_disconnected_commands(
                     }
                     BridgeCommand::FetchHostDevices { server_id } => {
                         host_devices::failed(events, waker, server_id, message)
+                    }
+                    BridgeCommand::ChangeHostAccess { server_id, .. } => BridgeEvent::HostDevices {
+                        server_id,
+                        part: crate::state::DevicePart::AccessChanged(Err(message)),
+                    },
+                    BridgeCommand::InviteToHost { server_id, request } => {
+                        BridgeEvent::HostDevices {
+                            server_id,
+                            part: crate::state::DevicePart::Invited {
+                                request_id: request.request_id,
+                                result: Err(message),
+                            },
+                        }
                     }
                     BridgeCommand::SetHostDaemonPassword { server_id, .. } => {
                         BridgeEvent::HostDaemonPassword {
@@ -6679,13 +6790,14 @@ async fn wait_backoff(
                     &mut cache.browser_host,
                     &mut cache.active_host,
                     &mut cache.pending_select,
+                    &mut cache.entered,
                     cache.manager_id.as_deref(),
                     events,
                     waker,
                 ) {
                     return true;
                 }
-                if cache.active_host != host {
+                if cache.active_host != host || cache.entered.is_some() {
                     return false;
                 }
             }
@@ -6770,7 +6882,7 @@ async fn resolve_endpoint(
         return Err(ConnectFailure {
             kind: ConnectFailureKind::Stopped,
             message: reason.clone(),
-            action: None,
+            refusal: None,
         });
     }
 
@@ -6818,12 +6930,15 @@ async fn resolve_endpoint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_session(
     lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
     active_host: Option<&str>,
     manager_id: Option<&str>,
+    entered: Option<Entered>,
+    signs_in_as: &mut Option<ManagerIdentity>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
@@ -6844,6 +6959,10 @@ async fn establish_session(
         &endpoint,
         desktop_identity,
     );
+    if entered.is_some() {
+        manager_identity.0.lock().expect("manager identity").entered = entered;
+    }
+    *signs_in_as = Some(manager_identity.clone());
     let identity = manager_identity.snapshot();
     let mut resolved_manager_id = manager_id.map(str::to_owned);
     let mut host = None;
@@ -7012,6 +7131,12 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             password,
             current_password,
         } => host_devices::set_password(connector, server_id, password, current_password).await,
+        BridgeCommand::ChangeHostAccess { server_id, change } => {
+            host_devices::change_access(connector, server_id, change).await
+        }
+        BridgeCommand::InviteToHost { server_id, request } => {
+            host_devices::invite(connector, server_id, request).await
+        }
         BridgeCommand::SetHostTailscale {
             server_id,
             enabled,
@@ -8905,6 +9030,8 @@ async fn run_connected(
                                     cache.active_host = target;
                                     break 'connected LoopExit::SwitchHost;
                                 }
+                                // The manager took this client meanwhile.
+                                Ok(BridgeCommand::SignIn(_)) => {}
                                 Ok(BridgeCommand::SetBrowserHost(enabled)) => {
                                     if let Some(message) = browser_host.set_enabled(enabled)
                                         && let Err(error) = events_client.send(message).await
@@ -8960,7 +9087,7 @@ async fn run_connected(
                                     | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
@@ -19008,6 +19135,7 @@ mod disconnected_command_tests {
             &mut Default::default(),
             &mut None,
             &mut None,
+            &mut None,
             None,
             &events,
             &waker
@@ -19084,6 +19212,7 @@ mod disconnected_command_tests {
             &receiver,
             &mut viewed,
             &mut Default::default(),
+            &mut None,
             &mut None,
             &mut None,
             None,
@@ -19241,6 +19370,7 @@ mod remote_agent_tests {
             &mut Default::default(),
             &mut None,
             &mut None,
+            &mut None,
             None,
             &events,
             &waker
@@ -19263,3 +19393,36 @@ mod remote_agent_tests {
 
 #[cfg(test)]
 mod turn_tests;
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_password_stays_on_screen_until_the_user_tries_again() {
+        let refusal = |reason: &str| {
+            Some(Box::new(HostRefusal {
+                reason: reason.into(),
+                message: String::new(),
+                action: None,
+                password: true,
+                invite: false,
+            }))
+        };
+        let shown = |offers: &mut Offers, reason, answered| {
+            offers.next(refusal(reason), answered).map(|own| own.reason)
+        };
+        let mut offers = Offers::default();
+        let required = Some("password_required".to_owned());
+        assert_eq!(shown(&mut offers, "password_required", false), required);
+        assert_eq!(shown(&mut offers, "password_required", false), None);
+        for _ in 0..2 {
+            let wrong = Some("incorrect_password".to_owned());
+            assert_eq!(shown(&mut offers, "incorrect_password", true), wrong);
+        }
+        // The next attempts of the bridge send no password.
+        assert_eq!(shown(&mut offers, "password_required", false), None);
+        assert_eq!(offers.next(None, false), None);
+        assert_eq!(shown(&mut offers, "password_required", false), None);
+    }
+}

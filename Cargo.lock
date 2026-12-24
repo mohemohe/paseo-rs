@@ -4824,6 +4824,7 @@ dependencies = [
 name = "paseo-client"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "futures-util",
  "paseo-core",
  "paseo-protocol",

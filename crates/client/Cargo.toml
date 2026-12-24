@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64 = "0.23.1"
 futures-util = { workspace = true }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }

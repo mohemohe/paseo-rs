@@ -4,6 +4,7 @@
 //! management lives only here, under ホスト → プラグイン.
 
 mod about;
+mod access;
 pub(crate) mod agent_profiles;
 mod appearance;
 mod chat;

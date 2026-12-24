@@ -15,6 +15,9 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
     if let Some(enabled) = devices.confirm {
         confirm_dialog(state, enabled, t, kit, layer);
     }
+    if state.settings_online() && state.settings_supports("daemonAccounts") {
+        return super::access::accounts_page(state, t, kit, layer);
+    }
     let title = tr(lang, "デバイス");
     let sessions = if let Some(error) = &devices.clients_error {
         vec![message_row(
@@ -38,12 +41,14 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
             .collect()
     };
     page("settings-devices", title, None, t)
-        .children(
-            state
-                .remote_settings
-                .password_configured
-                .map(|configured| access(state, configured, t, kit)),
-        )
+        .children(state.remote_settings.password_configured.map(|configured| {
+            let rows = password_rows(state, configured, false, t, kit);
+            section("devices-access", tr(lang, "アクセス"), t).child(card(
+                "devices-access-card",
+                rows,
+                t,
+            ))
+        }))
         .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
         .child(
             section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(card(
@@ -59,7 +64,7 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
         )))
 }
 
-fn local_credential(state: &State) -> bool {
+pub(super) fn local_credential(state: &State) -> bool {
     state
         .remote_settings
         .devices
@@ -70,7 +75,14 @@ fn local_credential(state: &State) -> bool {
         .is_some_and(|method| method == "local_credential")
 }
 
-fn access(state: &State, configured: bool, t: &Theme, kit: &Kit) -> El {
+/// `protected` hosts keep asking for invitations without the password.
+pub(super) fn password_rows(
+    state: &State,
+    configured: bool,
+    protected: bool,
+    t: &Theme,
+    kit: &Kit,
+) -> Vec<El> {
     let lang = state.settings.lang();
     let managed = state.remote_settings.password_managed_by_env;
     let edit = &state.remote_settings.password_editor;
@@ -151,7 +163,11 @@ fn access(state: &State, configured: bool, t: &Theme, kit: &Kit) -> El {
         if confirming {
             rows.push(message_row(
                 "devices-password-remove-warning".into(),
-                tr(lang, "ペアリングリンクまたはネットワークアクセスを持つ誰でもパスワードなしで接続できるようになります。").into(),
+                tr(lang, if protected {
+                    "アクセス制御はオンのままです。新しいデバイスには招待が必要です。"
+                } else {
+                    "ペアリングリンクまたはネットワークアクセスを持つ誰でもパスワードなしで接続できるようになります。"
+                }).into(),
                 t.status_danger,
                 true,
             ));
@@ -236,7 +252,7 @@ fn access(state: &State, configured: bool, t: &Theme, kit: &Kit) -> El {
             },
         )));
     }
-    section("devices-access", tr(lang, "アクセス"), t).child(card("devices-access-card", rows, t))
+    rows
 }
 
 fn submit_password(state: &mut State, remove: bool) {
@@ -318,7 +334,7 @@ fn tailscale_hint(status: &TailscaleStatus, lang: Lang) -> String {
     }
 }
 
-fn ways_to_connect(state: &State, t: &Theme) -> El {
+pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let settings = &state.remote_settings;
     let devices = &settings.devices;
@@ -411,7 +427,7 @@ fn ways_to_connect(state: &State, t: &Theme) -> El {
     card("devices-ways-card", rows, t)
 }
 
-fn copy_row(key: &'static str, value: &str, lang: Lang, t: &Theme) -> El {
+pub(super) fn copy_row(key: &'static str, value: &str, lang: Lang, t: &Theme) -> El {
     let copy = tr(lang, "コピー");
     let value = value.to_owned();
     row()
@@ -442,6 +458,23 @@ fn copy_row(key: &'static str, value: &str, lang: Lang, t: &Theme) -> El {
         ))
 }
 
+pub(super) fn qr_tile(state: &State, url: Option<&str>, t: &Theme) -> El {
+    if let Some((side, pixels)) = state.remote_settings.pairing_qr.image(url) {
+        el().key("devices-pair-qr")
+            .size(224., 224.)
+            .padding(12.)
+            .radius(8.)
+            .border(1., t.border)
+            .fill(Color::WHITE)
+            .center()
+            .child(el().size(side, side).pixels(&pixels))
+    } else {
+        text(tr(state.settings.lang(), "QRコードを表示できません。"))
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+    }
+}
+
 fn pairing(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let devices = &state.remote_settings.devices;
@@ -455,7 +488,6 @@ fn pairing(state: &State, t: &Theme) -> El {
                 && devices.pairing_error.is_none()
         })
         .map(|offer| offer.url.as_str());
-    let image = state.remote_settings.pairing_qr.image(url);
     let hint = if devices.unsupported {
         tr(lang, "このホストはデバイスのペアリングに対応していません。")
     } else if let Some(error) = &devices.pairing_error {
@@ -466,20 +498,7 @@ fn pairing(state: &State, t: &Theme) -> El {
             true,
         );
     } else if let Some(url) = url {
-        let qr = if let Some((side, pixels)) = image {
-            el().key("devices-pair-qr")
-                .size(224., 224.)
-                .padding(12.)
-                .radius(8.)
-                .border(1., t.border)
-                .fill(Color::WHITE)
-                .center()
-                .child(el().size(side, side).pixels(&pixels))
-        } else {
-            text(tr(lang, "QRコードを表示できません。"))
-                .font(type_scale::sm())
-                .color(t.foreground_muted)
-        };
+        let qr = qr_tile(state, Some(url), t);
         let intro = tr(
             lang,
             "スマートフォンのPaseoでこのQRコードをスキャンするか、下のリンクをコピーしてください。",
@@ -520,7 +539,7 @@ fn pairing(state: &State, t: &Theme) -> El {
     )
 }
 
-fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t: &Theme) -> El {
+pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t: &Theme) -> El {
     let transport = match session.transport {
         DaemonSessionTransport::LocalIpc | DaemonSessionTransport::Local => tr(lang, "ローカル"),
         DaemonSessionTransport::Direct => tr(lang, "ダイレクト"),

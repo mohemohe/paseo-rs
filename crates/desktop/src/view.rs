@@ -39,9 +39,10 @@ use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
 pub(crate) use composer::COMPOSER_INPUT_KEY;
 
-use crate::i18n::tr;
+use crate::i18n::{Lang, tr};
 use crate::state::{Page, State, dismiss_error};
-use crate::theme::{self, Theme, metrics, type_scale};
+use crate::theme::{self, Theme, kit, metrics, type_scale};
+use rune_kit::TextInput;
 
 /// Keep the original keys in an unsplit workspace. Rune resolves layout reads and
 /// popup anchors by key across the window, including elements outside the pane.
@@ -650,31 +651,164 @@ pub(crate) fn error_banner(state: &State, t: &Theme) -> Option<El> {
             &error.message,
             None,
             t,
-            dismiss_error,
+            Some(dismiss_error),
         ));
     }
     let refusal = state.refusal.as_ref()?;
     let lang = state.settings.lang();
-    let label = refusal.action.label.as_deref();
-    let label = label.unwrap_or_else(|| tr(lang, "サインイン"));
-    let url = refusal.action.url.clone();
-    let open = action_button(
-        "refusal-action",
-        label,
-        label,
-        true,
-        t.accent,
-        t.accent_foreground,
-        move |state, _| crate::external_links::launch(state, &url),
-    );
+    let host = &refusal.host;
+    let open = host.action.as_ref().map(|action| {
+        let label = action.label.as_deref();
+        let label = label.unwrap_or_else(|| tr(lang, "サインイン"));
+        let url = action.url.clone();
+        action_button(
+            "refusal-action",
+            label,
+            label,
+            true,
+            t.accent,
+            t.accent_foreground,
+            move |state, _| crate::external_links::launch(state, &url),
+        )
+    });
+    let entry = (host.password || host.invite).then(|| refusal_entry(refusal, lang, t));
+    // The host words what only it knows about.
+    let known = refusal_copy(&host.reason).filter(|_| host.action.is_none());
+    let (title, message) = match known {
+        Some((title, message)) => (tr(lang, title), tr(lang, message)),
+        None => (tr(lang, "ホストに接続できません"), host.message.as_str()),
+    };
+    let actions = col().gap(8.).items_end().children(entry).children(open);
     Some(banner(
         "host-refusal",
-        tr(lang, "ホストに接続できません"),
-        &refusal.message,
-        Some(open),
+        title,
+        message,
+        Some(actions),
         t,
-        |state| state.refusal = None,
+        // It goes away with the connection: there is no other place to get in from.
+        None,
     ))
+}
+
+/// Upstream `hostRefusal`: the title and what to do.
+fn refusal_copy(reason: &str) -> Option<(&'static str, &'static str)> {
+    Some(match reason {
+        "password_required" => (
+            "パスワードが必要です",
+            "接続するにはこのホストのパスワードを入力してください。",
+        ),
+        "incorrect_password" => (
+            "パスワードが正しくありません",
+            "パスワードがこのホストによって拒否されました。",
+        ),
+        "auth_required" => (
+            "招待が必要です",
+            "このホストは招待されたアカウントのみ受け付けます。オーナーに招待を依頼してください。",
+        ),
+        "account_revoked" => (
+            "アクセスが取り消されました",
+            "オーナーがこのホストへのアクセスを削除しました。新しい招待をオーナーに依頼してください。",
+        ),
+        "invalid_credential" => (
+            "デバイスを認識できません",
+            "このホストはこのデバイスを認識できません。新しい招待をオーナーに依頼してください。",
+        ),
+        "invite_expired" => (
+            "招待の期限が切れました",
+            "この招待は無効になっています。新しい招待をオーナーに依頼してください。",
+        ),
+        "invalid_invite" => (
+            "無効な招待リンク",
+            "この招待リンクは使用できません。新しい招待をオーナーに依頼してください。",
+        ),
+        _ => return None,
+    })
+}
+
+/// Where the user types the password or pastes an invitation.
+fn refusal_entry(refusal: &crate::state::Refusal, lang: Lang, t: &Theme) -> El {
+    let password = refusal.wants_password();
+    let label = tr(
+        lang,
+        if password {
+            "ホストのパスワードを入力"
+        } else {
+            "招待リンクを貼り付け"
+        },
+    );
+    let mut input = TextInput::new(&refusal.entry)
+        .label(label)
+        .placeholder(label)
+        .width(Some(260.))
+        .text_style(type_scale::base())
+        .invalid(refusal.error.is_some())
+        .read_only(refusal.connecting)
+        .on_submit(|state: &mut State, _| crate::state::submit_sign_in(state));
+    if password {
+        input = input.secure();
+    }
+    let input = input
+        .on_edit(|state: &mut State| {
+            let refusal = state.refusal.as_mut().expect("the banner shows a refusal");
+            refusal.error = None;
+            &mut refusal.entry
+        })
+        .build(&kit(t.dark))
+        .key("refusal-entry");
+    let connect = tr(lang, "接続する");
+    let submit = action_button(
+        "refusal-connect",
+        if refusal.connecting {
+            tr(lang, "接続中...")
+        } else {
+            connect
+        },
+        connect,
+        !refusal.connecting,
+        t.accent,
+        t.accent_foreground,
+        |state, _| crate::state::submit_sign_in(state),
+    );
+    let switch = (refusal.host.password && refusal.host.invite).then(|| {
+        let label = tr(
+            lang,
+            if password {
+                "招待リンクを貼り付け"
+            } else {
+                "パスワードを入力"
+            },
+        );
+        action_button(
+            "refusal-switch",
+            label,
+            label,
+            !refusal.connecting,
+            t.surface2,
+            t.foreground,
+            |state, _| {
+                if let Some(refusal) = &mut state.refusal {
+                    refusal.switch();
+                }
+            },
+        )
+    });
+    col()
+        .gap(4.)
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(input)
+                .child(submit)
+                .children(switch),
+        )
+        .children(refusal.error.as_ref().map(|error| {
+            text(error.clone())
+                .key("refusal-error")
+                .role("alert")
+                .font(type_scale::sm())
+                .color(t.status_danger)
+        }))
 }
 
 fn banner(
@@ -683,7 +817,7 @@ fn banner(
     message: &str,
     action: Option<El>,
     t: &Theme,
-    dismiss: fn(&mut State),
+    dismiss: Option<fn(&mut State)>,
 ) -> El {
     let label = format!("{title}: {message}");
     row()
@@ -717,13 +851,15 @@ fn banner(
                 ),
         )
         .children(action)
-        .child(action_button(
-            "dismiss-error",
-            "閉じる",
-            "Dismiss error",
-            true,
-            t.surface2,
-            t.foreground,
-            move |state, _| dismiss(state),
-        ))
+        .children(dismiss.map(|dismiss| {
+            action_button(
+                "dismiss-error",
+                "閉じる",
+                "Dismiss error",
+                true,
+                t.surface2,
+                t.foreground,
+                move |state, _| dismiss(state),
+            )
+        }))
 }

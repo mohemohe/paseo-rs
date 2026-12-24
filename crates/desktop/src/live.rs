@@ -843,6 +843,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ConnectionChanged(status) => {
                 state.pending_timeline_link = None;
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
+                if let Some(refusal) = &mut state.refusal
+                    && matches!(status, ConnectionStatus::Disconnected { .. })
+                {
+                    refusal.connecting = false;
+                }
                 if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
                     state.refusal = None;
                     if let Some(info) = &state.server_info {
@@ -1476,8 +1481,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
-            BridgeEvent::Refused { message, action } => {
-                state.refusal = Some(crate::state::Refusal { message, action });
+            BridgeEvent::Refused(refusal) => {
+                state.refusal = Some(crate::state::Refusal::new(refusal));
             }
             BridgeEvent::SelectHostFinished {
                 request_id,
@@ -1722,6 +1727,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= state.tick_access(tx);
     if tick_running_elapsed(state, tx) {
         changed = true;
     }
@@ -2108,12 +2114,17 @@ mod host_tests {
             rt.frame(0.);
         };
         let url = "https://sso.example.com/";
-        let refused = |label: Option<&str>| BridgeEvent::Refused {
-            message: "Sign in first".into(),
-            action: paseo_client::RejectionAction {
-                url: url.into(),
-                label: label.map(str::to_owned),
-            },
+        let refused = |label: Option<&str>| {
+            BridgeEvent::Refused(crate::bridge::HostRefusal {
+                reason: "plugin".into(),
+                message: "Sign in first".into(),
+                action: Some(paseo_client::RejectionAction {
+                    url: url.into(),
+                    label: label.map(str::to_owned),
+                }),
+                password: false,
+                invite: false,
+            })
         };
         deliver(&mut rt, refused(Some("Open SSO")));
         assert!(rt.find("host-refusal").is_some());
@@ -2126,8 +2137,8 @@ mod host_tests {
                 &crate::state::MockOutgoingAction::ExternalUrlRequested { url: url.into() }
             )
         );
-        rt.click("dismiss-error");
-        assert!(rt.find("host-refusal").is_none());
+        // Nothing else would bring it back while the host keeps refusing.
+        assert!(rt.find("dismiss-error").is_none());
 
         deliver(&mut rt, refused(None));
         assert!(rt.find("host-refusal").is_some());
@@ -2137,6 +2148,75 @@ mod host_tests {
             BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }),
         );
         assert!(rt.find("host-refusal").is_none());
+    }
+
+    #[test]
+    fn a_refused_user_signs_in_with_a_password_or_an_invitation() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, sent) = std::sync::mpsc::channel();
+        let disconnected = || ConnectionStatus::Disconnected {
+            reason: "refused".into(),
+        };
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = disconnected();
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+            rt.frame(0.);
+        };
+        let refused = |reason: &str, invite| {
+            BridgeEvent::Refused(crate::bridge::HostRefusal {
+                reason: reason.into(),
+                message: "refused".into(),
+                action: None,
+                password: true,
+                invite,
+            })
+        };
+        let entered = |sent: &std::sync::mpsc::Receiver<BridgeCommand>| {
+            sent.try_iter().find_map(|command| match command {
+                BridgeCommand::SignIn(paseo_client::Entered::Password(text)) => Some((true, text)),
+                BridgeCommand::SignIn(paseo_client::Entered::Invite(text)) => Some((false, text)),
+                _ => None,
+            })
+        };
+        let type_in = |rt: &mut Runtime<State>, text: &str| {
+            rt.state.refusal.as_mut().unwrap().entry.insert(text);
+            rt.frame(0.);
+            rt.click("refusal-connect");
+            rt.frame(0.);
+        };
+
+        deliver(&mut rt, refused("auth_required", true));
+        type_in(&mut rt, "not a link");
+        assert!(rt.state.refusal.as_ref().unwrap().error.is_some());
+        assert_eq!(entered(&sent), None);
+
+        // What was typed for one way is not carried over to the other.
+        rt.click("refusal-switch");
+        rt.frame(0.);
+        type_in(&mut rt, "wrong");
+        assert_eq!(entered(&sent), Some((true, "wrong".into())));
+        assert!(rt.state.refusal.as_ref().unwrap().connecting);
+        rt.click("refusal-connect");
+        assert_eq!(entered(&sent), None);
+
+        deliver(&mut rt, refused("incorrect_password", true));
+        deliver(&mut rt, BridgeEvent::ConnectionChanged(disconnected()));
+        let link = paseo_client::direct_invite_link("192.0.2.4:6767", "token").unwrap();
+        type_in(&mut rt, &link);
+        assert_eq!(entered(&sent), Some((false, "token".into())));
+
+        // The host is away: the same words can be sent again.
+        deliver(&mut rt, BridgeEvent::ConnectionChanged(disconnected()));
+        rt.click("refusal-connect");
+        assert_eq!(entered(&sent), Some((false, "token".into())));
     }
 
     #[test]

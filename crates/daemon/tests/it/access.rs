@@ -368,7 +368,17 @@ async fn tunnels_end_with_the_right_to_them() {
     let sessions = call(&mut session, json!({"type":"daemon.clients.list.request"})).await;
     let mut all = sessions["sessions"].as_array().unwrap().iter();
     let current = all.find(|session| session["isCurrentSession"] == true);
-    let id = current.unwrap_or_else(|| panic!("{sessions}"))["sessionId"].clone();
+    let current = current.unwrap_or_else(|| panic!("{sessions}"));
+    assert_eq!(current["accountId"], "owner", "{current}");
+    assert!(current["accountLabel"].is_string(), "{current}");
+    assert!(
+        current["credentialId"]
+            .as_str()
+            .unwrap()
+            .starts_with("cred_"),
+        "{current}"
+    );
+    let id = current["sessionId"].clone();
     let evicted = call(
         &mut owner,
         json!({"type":"access.session.evict.request","sessionId":id}),
@@ -427,6 +437,13 @@ async fn clients_join_through_a_link_and_then_sign_in_by_themselves() {
     let mut client = connect(&link, &machine).await.unwrap();
     assert_eq!(account(&mut client).await, "Teammate");
     client.close().await;
+    // The link keeps working on the device it let in.
+    let (first, second) = tokio::join!(connect(&link, &machine), connect(&link, &machine));
+    for client in [first, second] {
+        let mut client = client.unwrap();
+        assert_eq!(account(&mut client).await, "Teammate");
+        client.close().await;
+    }
     let mut client = connect(&address, &machine).await.unwrap();
     assert_eq!(account(&mut client).await, "Teammate");
     client.close().await;
@@ -436,5 +453,15 @@ async fn clients_join_through_a_link_and_then_sign_in_by_themselves() {
         panic!("the invitation worked twice");
     };
     assert_eq!(reason, "invalid_invite");
+
+    // Not even while the host lets everybody in without one.
+    set_mode(&mut owner, "open").await;
+    let Err(ClientError::Rejected { reason, .. }) = connect(&link, &other).await else {
+        panic!("a used invitation passed for a valid one");
+    };
+    assert_eq!(reason, "invalid_invite");
+    let mut client = connect(&link, &machine).await.unwrap();
+    assert_eq!(account(&mut client).await, "Teammate");
+    client.close().await;
     shutdown_cleanly(daemon).await;
 }

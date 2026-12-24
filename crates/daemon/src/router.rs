@@ -3576,7 +3576,8 @@ fn request_handler(
             crate::services::file_download::token(&ctx, &services, *request).await;
         }
         SessionInboundMessage::DaemonClientsListRequest(request) => {
-            services.clients.list(&ctx, *request).await;
+            let access = &services.password.access;
+            services.clients.list(&ctx, access, *request).await;
         }
         SessionInboundMessage::AccessStatusGet(_)
         | SessionInboundMessage::AccessPolicySet(_)

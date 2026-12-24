@@ -491,6 +491,86 @@ fn settings_devices_scene(state: &mut State) {
     }
 }
 
+fn settings_devices_access_scene(state: &mut State) {
+    use paseo_protocol::DaemonPermission as Permission;
+    use serde_json::json;
+    settings_devices_scene(state);
+    let info = state.remote_settings.info.as_mut().unwrap();
+    info.features.insert("daemonAccounts".into());
+    let devices = &mut state.remote_settings.devices;
+    devices.clients_known = true;
+    for (session, credential) in devices.clients.iter_mut().zip(["studio", "phone"]) {
+        session.credential_id = paseo_protocol::OptionalNullable::Value(credential.into());
+    }
+    let credential = |id: &str, account: &str, label: &str, kind: &str, used: &str| {
+        json!({"id":id,"accountId":account,"alg":"ed25519","publicKeyB64":format!("key-{id}"),
+            "label":label,"clientType":kind,"createdAt":used,"lastUsedAt":used,"revokedAt":null})
+    };
+    devices.access.snapshot = Some(crate::state::AccessSnapshot {
+        permissions: Some(Permission::ALL.to_vec()),
+        policy: serde_json::from_value(json!({
+            "mode":"protected", "relayRequiresAuth":true, "updatedAt":"2026-12-01T09:00:00Z"
+        }))
+        .unwrap(),
+        current_account: serde_json::from_value(json!({
+            "id":"owner","service":false,"label":"Taylor","avatarRevision":null,
+            "permissions":Permission::ALL
+        }))
+        .unwrap(),
+        accounts: serde_json::from_value(json!([
+            {"id":"owner","service":false,"label":"Taylor","avatarRevision":null,
+                "permissions":Permission::ALL,"credentials":[
+                    credential("studio", "owner", "Studio", "browser", "2026-12-15T11:58:00Z"),
+                    credential("tablet", "owner", "Tablet", "mobile", "2026-12-13T08:00:00Z"),
+                ]},
+            {"id":"acc_1","service":false,"label":"Morgan","avatarRevision":null,
+                "permissions":["daemon.read"],"credentials":[
+                    credential("phone", "acc_1", "Phone", "mobile", "2026-12-15T11:40:00Z"),
+                ]},
+        ]))
+        .unwrap(),
+        invitations: serde_json::from_value(json!([
+            {"id":"inv_1","targetKind":"new_account","targetAccountId":null,"targetLabel":"Riley",
+                "targetPermissions":["daemon.read"],"expiresAt":"2026-12-15T12:45:00Z",
+                "createdByAccountId":"owner","createdAt":"2026-12-15T11:45:00Z"},
+        ]))
+        .unwrap(),
+        device_key: Some("key-studio".into()),
+    });
+}
+
+fn settings_devices_invite_scene(state: &mut State) {
+    settings_devices_access_scene(state);
+    let form = crate::state::host_access::InviteForm {
+        for_other: true,
+        name: rune::TextEdit::new("Riley"),
+        ..Default::default()
+    };
+    state.remote_settings.devices.access.invite = Some(form);
+}
+
+fn settings_devices_invite_link_scene(state: &mut State) {
+    settings_devices_invite_scene(state);
+    let expires_at_ms = state.sidebar_now_ms + 60 * 60_000;
+    let form = state.remote_settings.devices.access.invite.as_mut();
+    form.unwrap().share = Some(crate::state::host_access::InviteShare {
+        link: "https://example.com/pair#demo".into(),
+        opens: true,
+        expires_at_ms,
+    });
+}
+
+fn host_refusal_scene(state: &mut State) {
+    default_scene(state);
+    state.refusal = Some(crate::state::Refusal::new(crate::bridge::HostRefusal {
+        reason: "auth_required".into(),
+        message: "This host only accepts invited accounts".into(),
+        action: None,
+        password: true,
+        invite: true,
+    }));
+}
+
 fn host_picker_scene(state: &mut State) {
     connected_hosts_scene(state);
     state.host_management.picker_open = true;
@@ -2251,6 +2331,13 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
     ("settings-devices", settings_devices_scene),
+    ("settings-devices-access", settings_devices_access_scene),
+    ("settings-devices-invite", settings_devices_invite_scene),
+    (
+        "settings-devices-invite-link",
+        settings_devices_invite_link_scene,
+    ),
+    ("host-refusal", host_refusal_scene),
     ("settings-agent-profiles", settings_agent_profiles_scene),
     ("settings-remote-daemon", |s| {
         remote_settings_scene(s, SettingsSection::Daemon);
