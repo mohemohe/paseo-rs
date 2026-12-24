@@ -374,12 +374,14 @@ pub(super) struct Server {
     child: Option<Child>,
     /// The service that OpenCode runs in the background for the user.
     service: bool,
+    /// What a server that Paseo started for an agent loads.
+    plugin: Option<v2::service::Plugin>,
 }
 
 const SERVER_URL_ENV: [&str; 2] = ["PASEO_OPENCODE_SERVER_URL", "OPENCODE_SERVER_URL"];
 
 /// The first of the variables that is set for the provider or the daemon.
-fn server_env(env: &BTreeMap<String, String>, keys: [&str; 2]) -> Option<String> {
+fn server_env<const N: usize>(env: &BTreeMap<String, String>, keys: [&str; N]) -> Option<String> {
     let value = |key: &str| env.get(key).cloned().or_else(|| std::env::var(key).ok());
     keys.into_iter()
         .filter_map(value)
@@ -391,16 +393,34 @@ impl Server {
         let mut command = vec![spec.executable.to_string_lossy().into_owned()];
         command.extend(spec.args.clone());
         let id = &spec.provider_id;
-        Self::open(id, &command, &spec.env, &spec.cwd, &spec.launch_wrap).await
+        let wrap = Some(spec.launch_wrap.as_slice());
+        Self::open(id, &command, &spec.env, &spec.cwd, wrap).await
     }
 
+    /// A server to read from: the service of the user, or else one that stops afterwards.
+    async fn for_provider(
+        provider: &ResolvedProviderConfig,
+        cwd: &std::path::Path,
+    ) -> Result<Self, String> {
+        let env = &provider.env;
+        if provider.opencode_service
+            && let Some(service) = v2::service::connect(env, cwd, [2, 0, 10]).await
+        {
+            return Ok(service);
+        }
+        Self::open(&provider.id, &provider.command, env, cwd, None).await
+    }
+
+    /// `wrap` is what an agent runs behind, and `None` for a server without an agent.
     async fn open(
         provider_id: &str,
         command: &[String],
         env: &BTreeMap<String, String>,
         cwd: &std::path::Path,
-        wrap: &[String],
+        wrap: Option<&[String]>,
     ) -> Result<Self, String> {
+        let agent = wrap.is_some();
+        let wrap = wrap.unwrap_or_default();
         let password = server_env(
             env,
             ["PASEO_OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_PASSWORD"],
@@ -418,6 +438,7 @@ impl Server {
                 version,
                 child: None,
                 service: false,
+                plugin: None,
             });
         }
 
@@ -435,6 +456,19 @@ impl Server {
         let password = match version {
             OpenCodeApiVersion::V1 => password,
             OpenCodeApiVersion::V2 => Some(new_id()),
+        };
+        let plugin = if agent && version == OpenCodeApiVersion::V2 {
+            let plugin = v2::service::Plugin::prepare(env).await;
+            // An agent works without the plugin, but not with structured answers.
+            let plugin = plugin.inspect_err(|error| {
+                eprintln!("OpenCode runs without the Paseo plugin: {error}");
+            });
+            // The program that wraps OpenCode may keep it from reading temporary files.
+            plugin
+                .ok()
+                .filter(|plugin| wrap.is_empty() || plugin.env().is_none())
+        } else {
+            None
         };
         let (executable, args) = wrapped_command(wrap, executable, args);
         let mut attempts = 3;
@@ -462,6 +496,9 @@ impl Server {
             {
                 cmd.env("OPENCODE_PASSWORD", password);
             }
+            if let Some((key, value)) = plugin.as_ref().and_then(v2::service::Plugin::env) {
+                cmd.env(key, value);
+            }
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Failed to spawn OpenCode serve: {e}"))?;
@@ -483,6 +520,7 @@ impl Server {
             version,
             child: Some(child),
             service: false,
+            plugin,
         })
     }
 
@@ -1264,18 +1302,16 @@ impl OpenCodeAgentSession {
 
 /// Discover models and modes from OpenCode (v1 or v2).
 pub async fn discover_opencode_catalog(
-    provider_id: &str,
-    command: &[String],
-    env: &BTreeMap<String, String>,
+    provider: &ResolvedProviderConfig,
     cwd: Option<&std::path::Path>,
 ) -> Result<ProviderCatalogData, String> {
     // A workspace can have models and agents of its own.
     let cwd = super::catalog_directory(cwd);
-    let server = Server::open(provider_id, command, env, &cwd, &[]).await?;
+    let server = Server::for_provider(provider, &cwd).await?;
     let result = if server.is_v2() {
-        v2::catalog(provider_id, &server, &cwd).await
+        v2::catalog(&provider.id, &server, &cwd).await
     } else {
-        v1_catalog(provider_id, &server.target, &cwd).await
+        v1_catalog(&provider.id, &server.target, &cwd).await
     };
     server.close().await;
     let (models, modes) = result?;
@@ -1293,8 +1329,7 @@ pub async fn list_opencode_commands(
     provider: &ResolvedProviderConfig,
     cwd: &std::path::Path,
 ) -> Result<Vec<AgentSlashCommand>, String> {
-    let (id, env) = (&provider.id, &provider.env);
-    let server = Server::open(id, &provider.command, env, cwd, &[]).await?;
+    let server = Server::for_provider(provider, cwd).await?;
     let listed = if server.is_v2() {
         v2::commands(&server, cwd).await
     } else {

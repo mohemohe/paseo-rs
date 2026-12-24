@@ -4786,6 +4786,7 @@ dependencies = [
 name = "paseo-agent"
 version = "0.1.0"
 dependencies = [
+ "jsonschema",
  "paseo-protocol",
  "serde",
  "serde_json",

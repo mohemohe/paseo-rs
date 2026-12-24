@@ -1,5 +1,6 @@
 // paseo-rs bridge: gives the tools of a Paseo agent to its OpenCode 2 session (upstream
-// `opencode/v2/shared-bridge-plugin.mjs`). Paseo installs it and keeps it up to date.
+// `opencode/v2/shared-bridge-plugin.mjs` and `structured-output-plugin.mjs`). Paseo installs it and
+// keeps it up to date.
 const STRUCTURED_OUTPUT_TOOL = "paseo_structured_output";
 
 export default {
@@ -27,6 +28,60 @@ async function registerSharedBridge(context) {
   // they keep running Paseo tools, and they do not get Paseo-hosted MCP tools.
   const checksPermissions = typeof context.permission?.assert === "function";
   let updating = Promise.resolve();
+  // The prompt of a turn that has to end with a structured answer carries the schema of it.
+  async function schemaFor(sessionID) {
+    const history = await context.session.context({ sessionID });
+    const prompt = history.findLast((message) => message.type === "user");
+    return prompt?.metadata?.paseoOutputSchema;
+  }
+  const structured = await context.tool.transform((editor) => {
+    editor.add({
+      name: STRUCTURED_OUTPUT_TOOL,
+      description: "Submit the final answer in the required structured format.",
+      input: {
+        type: "object",
+        properties: { value: {} },
+        required: ["value"],
+        additionalProperties: false,
+      },
+      options: { codemode: false },
+      async execute(input, call) {
+        const schema = await schemaFor(call.sessionID);
+        if (schema === undefined) throw new Error("This turn has no structured-output request");
+        const scope = await find(call.sessionID);
+        if (!scope) throw new Error("OpenCode session is not bound to a Paseo agent");
+        // Paseo checks the value here, so that the model can correct it, and again after the turn.
+        await request(
+          scope,
+          `/sessions/${encodeURIComponent(scope.sessionID)}/structured-output`,
+          { schema, value: input.value },
+          true,
+          call.signal,
+        );
+        return {
+          content:
+            "Final structured answer accepted. End this turn without additional text or tool calls.",
+          metadata: { paseoStructuredOutput: input.value },
+        };
+      },
+    });
+  });
+  async function configureStructuredOutput(input) {
+    const schema = await schemaFor(input.sessionID);
+    if (schema === undefined) {
+      delete input.tools[STRUCTURED_OUTPUT_TOOL];
+      return false;
+    }
+    const tool = input.tools[STRUCTURED_OUTPUT_TOOL];
+    if (!tool) throw new Error("Structured-output tool is unavailable");
+    tool.input = {
+      type: "object",
+      properties: { value: schema },
+      required: ["value"],
+      additionalProperties: false,
+    };
+    return true;
+  }
   async function request(binding, pathname, body, allowMissing = false, signal) {
     const requestSignal = signal ?? (body === undefined ? AbortSignal.timeout(5_000) : undefined);
     const response = await fetch(new URL(`/_internal/opencode${pathname}`, binding.baseUrl), {
@@ -318,6 +373,11 @@ async function registerSharedBridge(context) {
       binding &&
       (await request(binding, `/sessions/${encodeURIComponent(binding.sessionID)}/context?tools`));
     filterTools(input, scope);
+    if (await configureStructuredOutput(input))
+      input.system.push({
+        type: "text",
+        text: `Complete the user's task, then submit the final answer using ${STRUCTURED_OUTPUT_TOOL}. Its value must satisfy the tool schema. Do not finish with an ordinary text answer. After the tool accepts the value, end the turn without additional text or tool calls.`,
+      });
     // The instructions of Paseo-hosted MCP servers go with every turn request of the session and its
     // descendants. OpenCode loads instruction entries before this hook runs, so an entry written
     // when a child is adopted would miss the child's first request.
@@ -333,11 +393,13 @@ async function registerSharedBridge(context) {
         `/sessions/${encodeURIComponent(binding.sessionID)}/context?tools`,
       ).catch(() => null));
     filterTools(input, scope);
+    await configureStructuredOutput(input);
   });
   return async () => {
     await compaction.dispose();
     await filter.dispose();
     await rpc.dispose();
+    await structured.dispose();
     await Promise.all([...registrations.values()].map((registration) => registration.dispose()));
   };
 }

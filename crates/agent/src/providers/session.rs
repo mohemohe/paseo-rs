@@ -434,6 +434,7 @@ impl ProviderSession {
         match self {
             Self::Codex(s) => s.send_turn(input, Some(schema)).await,
             Self::OpenCode(s) => s.send_turn(input, Some(schema)).await,
+            Self::OpenCode2(s) => s.send_turn(input, Some(schema)).await,
             Self::Plugin(s) => s.send_turn(input, Some(schema)).await,
             _ => self.send_prompt(input).await,
         }

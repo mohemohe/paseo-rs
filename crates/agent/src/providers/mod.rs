@@ -123,9 +123,7 @@ pub async fn discover_provider_catalog(
             )
             .await
         }
-        ProviderKind::OpenCode => {
-            discover_opencode_catalog(&provider.id, &provider.command, &provider.env, cwd).await
-        }
+        ProviderKind::OpenCode => discover_opencode_catalog(provider, cwd).await,
         ProviderKind::Pi => {
             discover_pi_catalog(&provider.id, &provider.command, &provider.env, cwd).await
         }

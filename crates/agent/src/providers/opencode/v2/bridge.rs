@@ -2,8 +2,8 @@
 //! to the MCP servers itself, and the plugin in OpenCode asks for them over HTTP (upstream
 //! `opencode/bridge.ts` and `session-mcp.ts`).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,10 +14,13 @@ use tokio::time::Instant;
 use super::super::super::common::{is_paseo_mcp, new_id};
 use super::super::super::mcp_client::{McpConnection, McpServer};
 use super::super::super::session::ProviderLaunchSpec;
-use super::{Api, HTTP_TIMEOUT, READY_TIMEOUT, session_path, timeline};
+use super::super::server_env;
+use super::{Api, HTTP_TIMEOUT, READY_TIMEOUT, session_path, structured, timeline};
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const UNBIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a port that the user chose may stay taken.
+const PORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Hosted {
     connection: Arc<McpConnection>,
@@ -145,6 +148,108 @@ impl Tools {
     }
 }
 
+/// The address of Paseo that OpenCode uses when it runs on another machine, such as the end of a
+/// tunnel there.
+pub(super) fn advertised_url(env: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+    let Some(url) = server_env(env, ["PASEO_OPENCODE_BRIDGE_URL"]) else {
+        return Ok(None);
+    };
+    let url = url.trim();
+    let host = ["http://", "https://"]
+        .into_iter()
+        .find_map(|scheme| url.strip_prefix(scheme));
+    match host {
+        Some(host) if !host.is_empty() && !host.starts_with('/') => Ok(Some(url.to_owned())),
+        _ => Err("PASEO_OPENCODE_BRIDGE_URL must be an absolute HTTP or HTTPS URL".to_owned()),
+    }
+}
+
+fn configured_port(env: &BTreeMap<String, String>) -> Result<Option<u16>, String> {
+    let Some(port) = server_env(env, ["PASEO_OPENCODE_BRIDGE_PORT"]) else {
+        return Ok(None);
+    };
+    match port.trim().parse() {
+        Ok(port) if port != 0 => Ok(Some(port)),
+        _ => Err("PASEO_OPENCODE_BRIDGE_PORT must be an integer between 1 and 65535".to_owned()),
+    }
+}
+
+/// Where OpenCode reaches the agents, each of which has its own token.
+struct Listener {
+    port: u16,
+    hosts: Arc<Mutex<HashMap<String, Arc<Host>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Listener {
+    /// A port that the user chose serves all agents, since a tunnel leads to one port.
+    async fn open(port: Option<u16>) -> Result<Arc<Self>, String> {
+        type Open = HashMap<u16, Weak<Listener>>;
+        static OPEN: LazyLock<tokio::sync::Mutex<Open>> = LazyLock::new(Default::default);
+        let Some(port) = port else {
+            return Self::bind(0).await.map(Arc::new);
+        };
+        let mut open = OPEN.lock().await;
+        if let Some(listener) = open.get(&port).and_then(Weak::upgrade) {
+            return Ok(listener);
+        }
+        let listener = Arc::new(Self::bind(port).await?);
+        open.insert(port, Arc::downgrade(&listener));
+        Ok(listener)
+    }
+
+    async fn bind(port: u16) -> Result<Self, String> {
+        let deadline = Instant::now() + PORT_TIMEOUT;
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => break listener,
+                // The last agent that used the port may just have closed.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "The Paseo tool bridge cannot use port {port}: {error}"
+                    ));
+                }
+            }
+        };
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let hosts = Arc::<Mutex<HashMap<String, Arc<Host>>>>::default();
+        let task = tokio::spawn({
+            let hosts = hosts.clone();
+            async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            tokio::spawn(serve(hosts.clone(), stream));
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            port: address.port(),
+            hosts,
+            task,
+        })
+    }
+
+    fn hosts(&self) -> MutexGuard<'_, HashMap<String, Arc<Host>>> {
+        self.hosts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Host {
     tools: Tools,
     token: String,
@@ -156,44 +261,31 @@ struct Host {
 pub(super) struct Bridge {
     host: Arc<Host>,
     url: String,
-    listener: tokio::task::JoinHandle<()>,
+    listener: Arc<Listener>,
 }
 
 impl Bridge {
     /// Connects to the MCP servers that `takes` chooses. OpenCode knows nothing of them until
-    /// [`Self::bind`].
+    /// [`Self::bind`]. `advertised` replaces the address on this machine.
     pub(super) async fn start(
         api: &Api,
         spec: &ProviderLaunchSpec,
         takes: impl Fn(&Value) -> bool,
         environment: Option<Value>,
+        advertised: Option<String>,
     ) -> Result<Self, String> {
         wait_for_plugin(api).await?;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await;
-        let listener = listener.map_err(|error| error.to_string())?;
-        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let listener = Listener::open(configured_port(&spec.env)?).await?;
         let host = Arc::new(Host {
             tools: Tools::connect(spec, takes).await?,
             token: format!("{}{}", new_id(), new_id()),
             api: api.clone(),
             environment,
         });
-        let listener = tokio::spawn({
-            let host = host.clone();
-            async move {
-                loop {
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            tokio::spawn(host.clone().serve(stream));
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    }
-                }
-            }
-        });
+        listener.hosts().insert(host.token.clone(), host.clone());
         Ok(Self {
             host,
-            url: format!("http://{address}"),
+            url: advertised.unwrap_or_else(|| format!("http://127.0.0.1:{}", listener.port)),
             listener,
         })
     }
@@ -235,23 +327,37 @@ impl Bridge {
 
     pub(super) async fn close(&self, session: &str) {
         let _ = self.call("unbind", session, UNBIND_TIMEOUT).await;
-        self.listener.abort();
+        self.listener.hosts().remove(&self.host.token);
         self.host.tools.close().await;
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.listener.abort();
+        self.listener.hosts().remove(&self.host.token);
     }
 }
 
 /// Whether a server that the user named has the plugin and can reach this machine.
 pub(super) async fn is_available(api: &Api) -> bool {
+    api.target.is_local() && has_plugin(api).await
+}
+
+async fn has_plugin(api: &Api) -> bool {
     let plugins = api.listed("/plugin").await.unwrap_or_default();
     let mut plugins = plugins.iter();
-    api.target.is_local()
-        && plugins.any(|plugin| plugin["id"] == "paseo" && plugin["state"]["status"] == "active")
+    plugins.any(|plugin| plugin["id"] == "paseo" && plugin["state"]["status"] == "active")
+}
+
+/// Has a service that runs for long read its providers, models and commands again.
+pub(super) async fn refresh(api: &Api) {
+    if has_plugin(api).await {
+        let path = format!("/rpc/paseo.bridge/refresh?{}", api.location);
+        let sent = api.post(&path, json!({"input": {}})).await;
+        if let Err(error) = sent {
+            eprintln!("OpenCode did not read its configuration again: {error}");
+        }
+    }
 }
 
 async fn wait_for_plugin(api: &Api) -> Result<(), String> {
@@ -292,26 +398,7 @@ impl Host {
         Ok(())
     }
 
-    async fn serve(self: Arc<Self>, stream: TcpStream) {
-        let mut stream = BufReader::new(stream);
-        let (status, body) = match read_request(&mut stream).await {
-            Ok(request) => self.answer(&request, &mut stream).await,
-            Err(answer) => answer,
-        };
-        let body = body.to_string();
-        let head = format!(
-            "HTTP/1.1 {status} Paseo\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = stream.write_all((head + &body).as_bytes()).await;
-        let _ = stream.shutdown().await;
-    }
-
     async fn answer(&self, request: &Request, stream: &mut BufReader<TcpStream>) -> Answer {
-        if request.token.as_deref() != Some(self.token.as_str()) {
-            return refusal(401, "Unauthorized");
-        }
         let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
         let path = path.strip_prefix("/_internal/opencode/").unwrap_or("");
         let parts: Vec<String> = path.split('/').map(url_decode).collect();
@@ -342,6 +429,16 @@ impl Host {
                 return match self.prepare(child).await {
                     Ok(()) => (200, json!({})),
                     Err(error) => refusal(500, error),
+                };
+            }
+            ("POST", ["sessions", _, "structured-output"]) => {
+                let checked = match request.body.get("value") {
+                    Some(value) => structured::check(&request.body["schema"], value),
+                    None => Err("data must have required property 'value'".to_owned()),
+                };
+                return match checked {
+                    Ok(()) => (200, json!({})),
+                    Err(error) => refusal(400, format!("Invalid structured output: {error}")),
                 };
             }
             ("POST", ["sessions", _, "tools", name]) => (tools.paseo.get(*name), *name),
@@ -377,6 +474,31 @@ impl Host {
             Err(error) => refusal(500, error),
         }
     }
+}
+
+async fn serve(hosts: Arc<Mutex<HashMap<String, Arc<Host>>>>, stream: TcpStream) {
+    let mut stream = BufReader::new(stream);
+    let (status, body) = match read_request(&mut stream).await {
+        Ok(request) => {
+            let host = request.token.as_ref().and_then(|token| {
+                let hosts = hosts.lock().unwrap_or_else(|e| e.into_inner());
+                hosts.get(token).cloned()
+            });
+            match host {
+                Some(host) => host.answer(&request, &mut stream).await,
+                None => refusal(401, "Unauthorized"),
+            }
+        }
+        Err(answer) => answer,
+    };
+    let body = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} Paseo\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all((head + &body).as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 struct Request {

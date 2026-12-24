@@ -24,7 +24,7 @@ use super::history;
 use super::requests::{allowed, denied, dropped};
 use super::shells::Shells;
 use super::timeline::Timeline;
-use super::{End, PROMPT_MARK, Shared, Turn, chosen_variant, model_id, session_path};
+use super::{End, PROMPT_MARK, Shared, Turn, chosen_variant, model_id, session_path, structured};
 use crate::ChildHistoryEntry;
 use crate::session::ClaudeProcessState;
 
@@ -284,6 +284,8 @@ impl Worker {
         let ordinal = data["ordinal"].as_u64().unwrap_or_default();
         let message = data["assistantMessageID"].as_str().unwrap_or_default();
         match kind {
+            // The answer of such a turn comes through a tool.
+            "session.text.started" if self.asks_structured() => return,
             "session.text.started" | "session.reasoning.started" => {
                 // A tool that ended before the text has to show before it.
                 if self.sync_at.take().is_some() {
@@ -338,6 +340,14 @@ impl Worker {
         turn.executing = true;
         turn.end = None;
         self.shared.announce(turn);
+    }
+
+    fn asks_structured(&self) -> bool {
+        let state = self.shared.state();
+        state
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.schema.is_some())
     }
 
     fn end_execution(&mut self, end: Option<End>) {
@@ -715,6 +725,13 @@ impl Worker {
         let messages = std::mem::take(&mut self.turn_messages);
         let Some(turn) = self.shared.state().turn.take() else {
             return;
+        };
+        let end = match (end, &turn.schema) {
+            (End::Completed, Some(schema)) => match structured::verify(schema, &messages) {
+                Ok(()) => End::Completed,
+                Err(error) => End::Failed { error, code: None },
+            },
+            (end, _) => end,
         };
         let provider = &self.shared.provider;
         let turn_id = Some(turn.id);

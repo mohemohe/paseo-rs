@@ -15,10 +15,6 @@ use crate::provider_image::Image;
 const MIN_DIRECTORY_WINDOW: usize = 50;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn open(provider: &ResolvedProviderConfig, cwd: &Path) -> Result<Server, String> {
-    Server::open(&provider.id, &provider.command, &provider.env, cwd, &[]).await
-}
-
 async fn get(server: &Server, path: &str) -> Result<Value, String> {
     let target = &server.target;
     target
@@ -35,7 +31,7 @@ pub(crate) async fn list(
         .filter(|path| path.is_dir())
         .map_or_else(std::env::temp_dir, Path::to_path_buf);
     let window = scan_window(options, MIN_DIRECTORY_WINDOW);
-    let server = open(provider, &directory).await?;
+    let server = Server::for_provider(provider, &directory).await?;
     let sessions = if server.is_v2() {
         v2::history::sessions(&server, options.cwd.as_deref(), window).await
     } else {
@@ -84,7 +80,7 @@ pub(crate) async fn read(
     cwd: &Path,
     images: Option<&ProviderImageStore>,
 ) -> Result<ImportedSession, String> {
-    let server = open(provider, cwd).await?;
+    let server = Server::for_provider(provider, cwd).await?;
     if server.is_v2() {
         let imported = v2::history::read(&provider.id, &server, handle, cwd, images).await;
         server.close().await;
@@ -175,7 +171,7 @@ pub(crate) async fn archive(
     cwd: &Path,
     archived: bool,
 ) -> Result<(), String> {
-    let server = open(provider, cwd).await?;
+    let server = Server::for_provider(provider, cwd).await?;
     // OpenCode 2 has no archive of its own.
     if server.is_v2() {
         server.close().await;

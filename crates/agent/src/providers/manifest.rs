@@ -593,6 +593,8 @@ pub struct ResolvedProviderConfig {
     pub default_modes: Vec<AgentMode>,
     pub order: Option<f64>,
     pub launch_wrap: bool,
+    /// Whether the OpenCode service of the user may answer for the provider. The daemon decides.
+    pub opencode_service: bool,
 }
 
 impl ResolvedProviderConfig {
@@ -658,6 +660,7 @@ pub fn resolve_provider_registry(
             default_modes: def.modes.iter().map(|m| m.to_agent_mode()).collect(),
             order: ov.and_then(|o| o.order),
             launch_wrap: def.launch_wrap,
+            opencode_service: false,
         };
         order_list.push(def.id.to_owned());
         by_id.insert(def.id.to_owned(), resolved);
@@ -706,6 +709,7 @@ pub fn resolve_provider_registry(
             default_modes: def.modes.iter().map(|m| m.to_agent_mode()).collect(),
             order: ov.order,
             launch_wrap: def.launch_wrap,
+            opencode_service: false,
         };
         order_list.push(def.id.to_owned());
         by_id.insert(def.id.to_owned(), resolved);
@@ -752,6 +756,7 @@ pub fn resolve_provider_registry(
                 default_modes: Vec::new(),
                 order: ov.order,
                 launch_wrap: true,
+                opencode_service: false,
             };
             order_list.push(id.clone());
             by_id.insert(id.clone(), resolved);
@@ -802,6 +807,7 @@ pub fn resolve_provider_registry(
             default_modes: base.default_modes.clone(),
             order: ov.order,
             launch_wrap: base.launch_wrap,
+            opencode_service: false,
         };
         order_list.push(id.clone());
         by_id.insert(id.clone(), resolved);

@@ -1,7 +1,7 @@
-//! Files Paseo hands to Pi and OMP for one session.
+//! Files Paseo hands to Pi, OMP and OpenCode 2 for one session.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A file only the user can read, because it can carry credentials. It is deleted with the
 /// session.
@@ -23,15 +23,24 @@ impl ExtensionFile {
             path: dir.join(name),
             dir,
         };
+        file.add(name, text)?;
+        Ok(file)
+    }
+
+    /// Puts another file next to it.
+    pub(super) fn add(&self, name: &str, text: &str) -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options
-            .open(&file.path)
+            .open(self.dir.join(name))
             .and_then(|mut output| output.write_all(text.as_bytes()))
-            .map_err(failed)?;
-        Ok(file)
+            .map_err(|error| format!("Failed to write {name}: {error}"))
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        &self.dir
     }
 
     pub(super) fn path(&self) -> String {

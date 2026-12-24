@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::super::super::common::{is_paseo_mcp, new_id};
+use super::super::super::extension_file::ExtensionFile;
 use super::super::super::session::ProviderLaunchSpec;
 use super::super::{HttpTarget, OpenCodeApiVersion, SERVER_URL_ENV, Server, server_env};
 use super::Api;
@@ -19,6 +20,10 @@ const SERVER_JS: &str = include_str!("plugin/server.js");
 const STATE_JS: &str = include_str!("plugin/state.mjs");
 /// How [`SERVER_JS`] starts. Upstream installs its own build under the same name.
 const OWN_MARK: &str = "// paseo-rs bridge";
+/// The name of the package in the user's configuration.
+const MANAGED: &str = "paseo-managed-bridge";
+/// Configuration that OpenCode takes on top of the files.
+const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
 /// What the environment of a provider may have when an OpenCode that runs already takes its
 /// sessions. Anything else is meant for the process of OpenCode, so Paseo has to start it.
@@ -66,14 +71,26 @@ fn plugin_directory(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 
 /// The running service, ready to take the session, or `None` to start a server for it.
 pub(in super::super::super) async fn discover(spec: &ProviderLaunchSpec) -> Option<Server> {
-    if !spec.opencode_service
-        || !spec.launch_wrap.is_empty()
-        || server_env(&spec.env, SERVER_URL_ENV).is_some()
-    {
+    if !spec.opencode_service || !spec.launch_wrap.is_empty() {
         return None;
     }
-    let state = variable(&spec.env, "XDG_STATE_HOME");
-    let state = state.or_else(|| Some(home(&spec.env)?.join(".local/state")))?;
+    // Before 2.0.29 a plugin could not ask for permission, which MCP tools need.
+    let own_servers = spec.mcp_servers.values().all(is_paseo_mcp);
+    let oldest = if own_servers { [2, 0, 10] } else { [2, 0, 29] };
+    connect(&spec.env, &spec.cwd, oldest).await
+}
+
+/// The running service with the plugin in it, when it is `oldest` or newer.
+pub(in super::super) async fn connect(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    oldest: [u32; 3],
+) -> Option<Server> {
+    if server_env(env, SERVER_URL_ENV).is_some() {
+        return None;
+    }
+    let state = variable(env, "XDG_STATE_HOME");
+    let state = state.or_else(|| Some(home(env)?.join(".local/state")))?;
     let registered = tokio::fs::read(state.join("opencode/service.json")).await;
     let registered: Value = serde_json::from_slice(&registered.ok()?).ok()?;
     let url = registered["url"].as_str()?.trim_end_matches('/');
@@ -90,14 +107,11 @@ pub(in super::super::super) async fn discover(spec: &ProviderLaunchSpec) -> Opti
     {
         return None;
     }
-    // Before 2.0.29 a plugin could not ask for permission, which MCP tools need.
-    let own_servers = spec.mcp_servers.values().all(is_paseo_mcp);
-    let oldest = if own_servers { [2, 0, 10] } else { [2, 0, 29] };
     let version = super::super::version_numbers(version.as_str()?)?;
     if version < oldest || version[0] != 2 {
         return None;
     }
-    if let Err(error) = install_plugin(&target, spec).await {
+    if let Err(error) = install_plugin(&target, env, cwd).await {
         eprintln!("The running OpenCode service cannot take the session: {error}");
         return None;
     }
@@ -106,12 +120,17 @@ pub(in super::super::super) async fn discover(spec: &ProviderLaunchSpec) -> Opti
         version: OpenCodeApiVersion::V2,
         child: None,
         service: true,
+        plugin: None,
     })
 }
 
-async fn install_plugin(target: &HttpTarget, spec: &ProviderLaunchSpec) -> Result<(), String> {
-    let config = config_directory(&spec.env).ok_or("No home directory")?;
-    let api = Api::new(target.clone(), &spec.cwd);
+async fn install_plugin(
+    target: &HttpTarget,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<(), String> {
+    let config = config_directory(env).ok_or("No home directory")?;
+    let api = Api::new(target.clone(), cwd);
     let entries = api.get(&format!("/config?{}", api.location)).await?;
     let mut entries = entries.as_array().into_iter().flatten();
     let same = |path: &str| {
@@ -123,24 +142,84 @@ async fn install_plugin(target: &HttpTarget, spec: &ProviderLaunchSpec) -> Resul
     {
         return Err(format!("it does not use {}", config.display()));
     }
-    let directory = plugin_directory(&spec.env).ok_or("No home directory")?;
+    let directory = plugin_directory(env).ok_or("No home directory")?;
     provision(&directory).await.map_err(|e| e.to_string())
 }
 
-/// Whether the OpenCode that the agent starts loads the plugin too. It then keeps away every tool
-/// named like Paseo's that did not come through the plugin.
-pub(super) async fn has_plugin(spec: &ProviderLaunchSpec) -> bool {
-    let Some(directory) = plugin_directory(&spec.env) else {
-        return false;
-    };
+/// How an OpenCode that Paseo starts for an agent gets the plugin.
+pub(in super::super) enum Plugin {
+    /// The user's configuration has it.
+    Installed,
+    /// The configuration of this one server names it.
+    Given {
+        _package: ExtensionFile,
+        config: String,
+    },
+}
+
+impl Plugin {
+    pub(in super::super) async fn prepare(env: &BTreeMap<String, String>) -> Result<Self, String> {
+        let directory = plugin_directory(env).ok_or("No home directory")?;
+        if is_installed(&directory).await {
+            let server = directory.join("server.js");
+            let installed = tokio::fs::read_to_string(&server).await;
+            if installed.is_ok_and(|text| text.starts_with(OWN_MARK)) {
+                let updated = provision(&directory).await;
+                updated.map_err(|error| error.to_string())?;
+            }
+            return Ok(Self::Installed);
+        }
+        let config = variable(env, CONFIG_ENV);
+        let config = config.map(|config| config.to_string_lossy().into_owned());
+        let mut config: Value = match &config {
+            Some(config) => serde_json::from_str(config)
+                .map_err(|error| format!("{CONFIG_ENV} is not JSON: {error}"))?,
+            None => json!({}),
+        };
+        let package = ExtensionFile::create(
+            "package.json",
+            &manifest("paseo-opencode-bridge").to_string(),
+        )?;
+        package.add("state.mjs", STATE_JS)?;
+        package.add("server.js", SERVER_JS)?;
+        let url = crate::provider_image::file_url(package.directory());
+        let url = url.ok_or("The temporary directory is not UTF-8")?;
+        let own = json!({"package": url, "options": {}});
+        let fields = config
+            .as_object_mut()
+            .ok_or(format!("{CONFIG_ENV} is no object"))?;
+        fields
+            .entry("plugins")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("OpenCode v2 plugins must be an array")?
+            .push(own);
+        Ok(Self::Given {
+            _package: package,
+            config: config.to_string(),
+        })
+    }
+
+    /// What the server needs in its environment.
+    pub(in super::super) fn env(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Installed => None,
+            Self::Given { config, .. } => Some((CONFIG_ENV, config)),
+        }
+    }
+}
+
+/// Whether the user's OpenCode loads the plugin. It then keeps away every tool named like Paseo's
+/// that did not come through the plugin.
+async fn is_installed(directory: &Path) -> bool {
     let manifest = tokio::fs::read(directory.join("package.json")).await;
     let server = tokio::fs::metadata(directory.join("server.js")).await;
     manifest.is_ok_and(|manifest| is_managed(&manifest)) && server.is_ok_and(|file| file.len() > 0)
 }
 
-fn manifest() -> Value {
+fn manifest(name: &str) -> Value {
     json!({
-        "name": "paseo-managed-bridge",
+        "name": name,
         "private": true,
         "type": "module",
         "exports": {"./server": "./server.js"},
@@ -149,7 +228,7 @@ fn manifest() -> Value {
 
 fn is_managed(content: &[u8]) -> bool {
     let found: Value = serde_json::from_slice(content).unwrap_or_default();
-    manifest()
+    manifest(MANAGED)
         .as_object()
         .into_iter()
         .flatten()
@@ -171,7 +250,7 @@ async fn provision(directory: &Path) -> std::io::Result<()> {
         }
     } else {
         tokio::fs::create_dir_all(directory).await?;
-        write(&package, &manifest().to_string()).await?;
+        write(&package, &manifest(MANAGED).to_string()).await?;
     }
     // OpenCode keeps this module across reloads of the plugin, so it must not change.
     let state = directory.join("state.mjs");

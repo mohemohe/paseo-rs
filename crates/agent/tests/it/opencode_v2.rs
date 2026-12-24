@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 /// Keeps its sessions in `store.json`, and works on a prompt as its text says.
 const SERVER: &str = r#"#!/usr/bin/env python3
-import base64, json, os, queue, sys, threading, time, urllib.request
+import base64, json, os, queue, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
 
@@ -88,6 +88,22 @@ def ask_paseo(session, path, body=None):
     request = urllib.request.Request(bound[session]["baseUrl"] + "/_internal/opencode/" + path,
         None if body is None else json.dumps(body).encode(), {"Authorization": "Bearer " + bound[session]["token"]})
     return json.load(urllib.request.urlopen(request))
+
+def submit(session, message, schema):
+    # The first value is refused, and the second one says why.
+    try:
+        ask_paseo(session, "sessions/%s/structured-output" % session, {"schema": schema, "value": {}})
+    except urllib.error.HTTPError as error:
+        value = {"said": json.load(error)["error"]}
+    ask_paseo(session, "sessions/%s/structured-output" % session, {"schema": schema, "value": value})
+    finish_tool(session, run_tool(session, message, "paseo_structured_output"), status="completed",
+                content=[], metadata={"paseoStructuredOutput": value})
+
+def plugin():
+    given = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}")).get("plugins", [])
+    found = [plugin["package"][len("file://"):] for plugin in given]
+    found.append(os.environ["OPENCODE_CONFIG_DIR"] + "/plugins/paseo-managed-bridge")
+    return any(os.path.exists(place + "/server.js") for place in found)
 
 def work(session, text):
     active[session] = {"type": "running"}
@@ -159,6 +175,8 @@ def work(session, text):
                  [("tools", name) for name in context["tools"]] + [("mcp-tools", tool["name"]) for tool in context["mcpTools"]]]
         text = json.dumps([context["tools"], [tool["name"] for tool in context["mcpTools"]], found, context.get("mcpInstructions")])
     say(session, message, 0, ["Hel", "lo"])
+    if text == "answer":
+        submit(session, message, store[session]["messages"][-2]["metadata"]["paseoOutputSchema"])
     finish_tool(session, run_tool(session, message, "bash"), status="completed",
                 content=[{"type": "text", "text": "a.txt"}])
     say(session, message, 1, [text])
@@ -219,15 +237,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.stream()
         if kind == "plugin":
             plugins[0] += 1
-            own = os.path.exists(os.environ["OPENCODE_CONFIG_DIR"] + "/plugins/paseo-managed-bridge/server.js")
-            own = [{"id": "paseo", "state": {"status": "active"}}] if own else []
+            own = [{"id": "paseo", "state": {"status": "active"}}] if plugin() else []
             return self.answer({"data": [{"id": "core"}] + own if here and plugins[0] > 1 else []})
         if kind == "info":
             return self.answer({"version": "2.0.29", "pid": os.getpid()})
         if kind == "config":
             return self.answer([{"type": "directory", "path": os.environ["OPENCODE_CONFIG_DIR"]}])
         if kind == "rpc":
-            bound[body["input"]["sessionID"]] = body["input"]
+            if parts[3] == "bind":
+                bound[body["input"]["sessionID"]] = body["input"]
             return self.answer({"output": {"features": {"mcpTools": True}}})
         if kind == "provider":
             return self.answer({"data": [] if os.environ.get("FAKE_LOGGED_OUT") else [{"id": "p"}]})
@@ -516,6 +534,74 @@ async fn a_turn_shows_each_row_once_and_measures_itself() {
 }
 
 #[tokio::test]
+async fn a_structured_answer_comes_through_the_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = ProviderSession::start_non_claude(spec(dir.path()))
+        .await
+        .unwrap();
+    let schema =
+        json!({"type": "object", "required": ["said"], "properties": {"said": {"type": "string"}}});
+    let answer = "assistant_message {\"said\":\"Invalid structured output: data: \\\"said\\\" is a required property\"}";
+    let input = || ClaudePromptInput::Text("answer".to_owned());
+    session
+        .send_structured_prompt(input(), &schema)
+        .await
+        .unwrap();
+    let (mut rows, end) = turn(&mut session).await;
+    rows.retain(|row| row != "bash Running");
+    let shown = answer.replace("assistant_message", "text");
+    assert_eq!(rows, [shown.as_str(), "bash Completed"]);
+    assert!(
+        matches!(end, AgentStreamEvent::TurnCompleted { .. }),
+        "{end:?}"
+    );
+
+    let input = ClaudePromptInput::Text("one".to_owned());
+    session
+        .send_structured_prompt(input, &schema)
+        .await
+        .unwrap();
+    let (rows, end) = turn(&mut session).await;
+    assert!(rows.iter().all(|row| row.starts_with("bash")), "{rows:?}");
+    let AgentStreamEvent::TurnFailed { error, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(
+        error,
+        "OpenCode finished without submitting the required structured output"
+    );
+    send(&mut session, "two").await;
+    let (rows, _) = turn(&mut session).await;
+    assert_eq!(rows[0], "text Hello", "the next turn has no schema");
+    let invalid = json!({"type": "nothing"});
+    let input = ClaudePromptInput::Text("one".to_owned());
+    let refused = session.send_structured_prompt(input, &invalid).await;
+    assert!(refused.is_err());
+    let id = session.session_id().unwrap();
+    session.close().await.unwrap();
+
+    let provider = provider(dir.path(), &[]);
+    let imported = read_importable_session(&provider, &id, dir.path(), None);
+    let history = imported.await.unwrap().history;
+    let texts = history.iter().filter_map(|row| {
+        let item = json!(row.item);
+        let text = item["text"].as_str()?;
+        Some(format!("{} {}", item["type"].as_str()?, text.trim()))
+    });
+    assert_eq!(
+        texts.collect::<Vec<_>>(),
+        [
+            "user_message answer",
+            answer,
+            "user_message one",
+            "user_message two",
+            "assistant_message Hello",
+            "assistant_message two",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_turn_ends_as_opencode_ended_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = ProviderSession::start_non_claude(spec(dir.path()))
@@ -748,11 +834,15 @@ async fn a_session_resumes_rewinds_and_imports() {
     again.model = Some("p/n".to_owned());
     again.mode_id = Some("plan".to_owned());
     again.thinking_option_id = None;
-    let before = requests(dir.path()).len();
+    let changes = || {
+        let all = requests(dir.path()).into_iter();
+        all.filter(|request| !request.1.contains("/rpc/")).count()
+    };
+    let before = changes();
     let mut same = ProviderSession::start_non_claude(again.clone())
         .await
         .unwrap();
-    assert_eq!(requests(dir.path()).len(), before + 1, "only instructions");
+    assert_eq!(changes(), before + 1, "only instructions");
     same.close().await.unwrap();
     // Settings that were cleared go back to the defaults.
     again.model = None;
@@ -887,10 +977,15 @@ async fn the_service_of_the_user_takes_a_session_with_the_tools_of_the_agent() {
     start.mcp_servers = [("files".to_owned(), command), ("paseo".to_owned(), paseo)].into();
     start.opencode_service = true;
 
-    let port = {
+    let free_port = || {
         let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         free.local_addr().unwrap().port()
     };
+    let (port, bridge) = (free_port(), free_port());
+    let mut set = |key: &str, value: String| start.env.insert(key.to_owned(), value);
+    set("PASEO_OPENCODE_BRIDGE_PORT", bridge.to_string());
+    let advertised = format!("http://localhost:{bridge}");
+    set("PASEO_OPENCODE_BRIDGE_URL", advertised.clone());
     let mut service = tokio::process::Command::new(&start.executable)
         .args(["serve", "--port", &port.to_string()])
         .current_dir(dir.path())
@@ -926,7 +1021,30 @@ async fn the_service_of_the_user_takes_a_session_with_the_tools_of_the_agent() {
         told,
         json!([["read"], ["files_read"], [said, said], instructions])
     );
+    let bound = last_request(dir.path(), "/rpc/paseo.bridge/bind");
+    assert_eq!(bound["input"]["baseUrl"], advertised);
+    // The port serves every agent.
+    let mut other = ProviderSession::start_non_claude(start.clone())
+        .await
+        .unwrap();
+    for session in [&mut other, &mut session] {
+        send(session, "tools").await;
+        let (rows, _) = turn(session).await;
+        assert!(rows.last().unwrap().contains("files_read"), "{rows:?}");
+    }
+    other.close().await.unwrap();
+
+    let mut provider = provider(dir.path(), &[]);
+    provider.command = vec!["/nonexistent".to_owned()];
+    assert!(discover_provider_catalog(&provider, None).await.is_err());
+    provider.opencode_service = true;
+    let found = discover_provider_catalog(&provider, Some(&start.cwd)).await;
+    assert_eq!(found.unwrap().models.len(), 2);
+    last_request(dir.path(), "/rpc/paseo.bridge/refresh");
     let id = session.session_id().unwrap();
+    let imported = read_importable_session(&provider, &id, dir.path(), None).await;
+    assert!(!imported.unwrap().history.is_empty());
+
     for own in [id.as_str(), "kid"] {
         let sent = last_request(dir.path(), &format!("/session/{own}/environment"));
         assert_eq!(

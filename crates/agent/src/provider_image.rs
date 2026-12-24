@@ -254,6 +254,10 @@ impl<I: Iterator<Item = u8>> Read for DecodedImage<I> {
 }
 
 pub(crate) fn file_markdown(path: &Path) -> Option<String> {
+    Some(format!("\n\n![Image]({})\n\n", file_url(path)?))
+}
+
+pub(crate) fn file_url(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     #[cfg(windows)]
     let normalized = path.replace('\\', "/");
@@ -276,7 +280,7 @@ pub(crate) fn file_markdown(path: &Path) -> Option<String> {
             _ => write!(url, "%{byte:02X}").unwrap(),
         }
     }
-    Some(format!("\n\n![Image]({url})\n\n"))
+    Some(url)
 }
 
 #[cfg(test)]

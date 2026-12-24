@@ -6823,9 +6823,15 @@ async fn all_providers(
 ) -> Result<(Vec<ResolvedProviderConfig>, Vec<PluginProvider>), String> {
     let registered = plugin_provider_metadata(inner);
     let home = inner.paseo_home.clone();
+    let config = inner.daemon_config.as_ref();
+    let service = config.is_some_and(|config| config.opencode_service);
     tokio::task::spawn_blocking(move || {
         let overrides = read_provider_overrides(&home)?;
         let mut registry = read_provider_registry(&home)?;
+        for provider in &mut registry {
+            provider.opencode_service =
+                service && paseo_agent::providers::opencode_service_fits(&provider.env);
+        }
         // Upstream has these only as plugins, which therefore replace the daemon's own.
         let replaceable =
             |kind: ProviderKind| matches!(kind, ProviderKind::Antigravity | ProviderKind::Muse);
@@ -6915,6 +6921,7 @@ fn plugin_provider_config(
         default_modes: Vec::new(),
         order: input.order,
         launch_wrap: metadata.launch_wrap.unwrap_or(false),
+        opencode_service: false,
     }
 }
 
@@ -7236,11 +7243,7 @@ async fn launch_non_claude(
         plugin_instructions: opened.system_prompt().is_some(),
         launch_wrap: opened.launch.wrap,
         instruction_receipt,
-        opencode_service: inner
-            .daemon_config
-            .as_ref()
-            .is_some_and(|config| config.opencode_service)
-            && paseo_agent::providers::opencode_service_fits(&provider.env),
+        opencode_service: provider.opencode_service,
     };
     if plugin {
         let connection = connect_plugin_provider(inner, &provider).await?;

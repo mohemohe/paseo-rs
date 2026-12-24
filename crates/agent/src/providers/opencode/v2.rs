@@ -40,6 +40,7 @@ mod prompt;
 mod requests;
 pub(in super::super) mod service;
 mod shells;
+mod structured;
 pub(super) mod timeline;
 mod worker;
 
@@ -51,6 +52,7 @@ pub(super) use timeline::detail as tool_detail;
 /// What upstream calls it too, so that either daemon knows the prompts of the other.
 const PROMPT_MARK: &str = "paseoClientMessageId";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_NEEDS_BRIDGE: &str = "Remote OpenCode requires PASEO_OPENCODE_BRIDGE_URL pointing to a reachable Paseo bridge tunnel and the Paseo plugin installed on the server";
 /// How long a stop waits for the turn to end.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -219,6 +221,9 @@ pub(super) async fn catalog(
 ) -> Result<(Vec<AgentModelDefinition>, Vec<AgentMode>), String> {
     let api = Api::new(server.target.clone(), cwd);
     api.ready().await?;
+    if server.service {
+        bridge::refresh(&api).await;
+    }
     if api.listed("/provider").await?.is_empty() {
         return Err(
             "OpenCode has no connected providers. Authenticate using `opencode auth login`."
@@ -259,6 +264,8 @@ struct Turn {
     stopping: bool,
     /// OpenCode stores the text of a command as a prompt of its own making.
     command: bool,
+    /// The JSON schema of its final answer.
+    schema: Option<Value>,
     end: Option<End>,
     /// When the session last became idle before the turn.
     idle_before: Option<f64>,
@@ -273,15 +280,19 @@ impl Turn {
             executing: false,
             stopping: false,
             command: false,
+            schema: None,
             end: None,
             idle_before,
         }
     }
 }
 
-/// Names the prompt as one of Paseo's, which shows it itself.
-fn marked(mut prompt: Value) -> Value {
+/// Names the prompt as one of Paseo's, which shows it itself, with the schema of its answer.
+fn marked(mut prompt: Value, schema: Option<&Value>) -> Value {
     prompt["metadata"] = json!({ PROMPT_MARK: new_id() });
+    if let Some(schema) = schema {
+        prompt["metadata"][structured::SCHEMA] = schema.clone();
+    }
     prompt
 }
 
@@ -593,6 +604,8 @@ pub struct OpenCodeV2Session {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// How the server uses the tools of the agent, unless it connects to them itself.
     bridge: Option<Bridge>,
+    /// The server may load it again while it runs.
+    _plugin: Option<service::Plugin>,
     child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
 }
 
@@ -605,13 +618,15 @@ impl OpenCodeV2Session {
             target,
             child,
             service,
+            plugin,
             ..
         } = server;
         let api = Api::new(target, &spec.cwd);
         api.ready().await?;
         let bridge = if child.is_some() {
-            let bridge = if service::has_plugin(&spec).await {
-                Bridge::start(&api, &spec, is_paseo_mcp, None).await
+            let bridge = if plugin.is_some() {
+                let bridge = Bridge::start(&api, &spec, is_paseo_mcp, None, None).await;
+                bridge.inspect_err(|error| eprintln!("{error}"))
             } else {
                 Err(String::new())
             };
@@ -620,12 +635,22 @@ impl OpenCodeV2Session {
             })
             .await?;
             bridge.ok()
-        } else if service || bridge::is_available(&api).await {
-            let environment = json!(crate::login_shell::launch_env(spec.env.clone()));
-            Some(Bridge::start(&api, &spec, |_| true, Some(environment)).await?)
         } else {
-            refuse_mcp_servers(&spec)?;
-            None
+            let advertised = bridge::advertised_url(&spec.env)?;
+            let local = api.target.is_local();
+            if service || advertised.is_some() || bridge::is_available(&api).await {
+                // Another machine has an environment of its own.
+                let environment =
+                    local.then(|| json!(crate::login_shell::launch_env(spec.env.clone())));
+                let bridge = Bridge::start(&api, &spec, |_| true, environment, advertised);
+                Some(bridge.await?)
+            } else if local {
+                refuse_mcp_servers(&spec)?;
+                None
+            } else {
+                refuse_mcp_servers(&spec).map_err(|_| REMOTE_NEEDS_BRIDGE)?;
+                None
+            }
         };
         let info = open_session(&api, &spec).await?;
         let session = info["id"]
@@ -684,6 +709,7 @@ impl OpenCodeV2Session {
             event_buf: VecDeque::new(),
             tasks,
             bridge,
+            _plugin: plugin,
             child_history: Some(child_history),
         };
         // Until the stream runs, a prompt could end unseen.
@@ -760,8 +786,21 @@ impl OpenCodeV2Session {
     }
 
     pub async fn send_prompt(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        self.send_turn(input, None).await
+    }
+
+    /// `schema` is the JSON schema of the final answer. A server without the plugin takes none.
+    pub(in super::super) async fn send_turn(
+        &mut self,
+        input: ClaudePromptInput,
+        schema: Option<&Value>,
+    ) -> Result<String, ClaudeError> {
         let shared = &self.shared;
         let refused = unsupported("send_prompt");
+        let schema = schema.filter(|_| self.bridge.is_some());
+        if let Some(schema) = schema {
+            structured::check_schema(schema).map_err(&refused)?;
+        }
         let prepared = self.prepare(&input).await;
         if let Some(bridge) = &self.bridge {
             bridge.bind(&shared.session).await.map_err(&refused)?;
@@ -769,6 +808,9 @@ impl OpenCodeV2Session {
         let info = shared.api.data(&shared.path("")).await.map_err(&refused)?;
         let mut turn = Turn::new(info["time"]["idle"].as_f64());
         turn.command = matches!(prepared, Prepared::Command(_));
+        // Commands and compactions answer in their own way.
+        let schema = schema.filter(|_| matches!(prepared, Prepared::Prompt(_)));
+        turn.schema = schema.cloned();
         let id = turn.id.clone();
         {
             let mut state = shared.state();
@@ -783,7 +825,7 @@ impl OpenCodeV2Session {
         let (path, body) = match prepared {
             Prepared::Compact => ("/compact", json!({})),
             Prepared::Command(body) => ("/command", body),
-            Prepared::Prompt(body) => ("/prompt", marked(body)),
+            Prepared::Prompt(body) => ("/prompt", marked(body, schema)),
         };
         let sent = shared.api.post(&shared.path(path), body).await;
         {
@@ -809,14 +851,20 @@ impl OpenCodeV2Session {
     pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
         let prepared = self.prepare(&input).await;
         // The turn can end while the commands are read.
-        let running = self.shared.state().turn.is_some();
-        let (Prepared::Prompt(mut body), true) = (prepared, running) else {
+        let schema = self
+            .shared
+            .state()
+            .turn
+            .as_ref()
+            .map(|turn| turn.schema.clone());
+        let (Prepared::Prompt(mut body), Some(schema)) = (prepared, schema) else {
             return Err(ClaudeError::CannotSteer {
                 reason: "OpenCode runs this in a turn of its own".to_owned(),
             });
         };
         body["delivery"] = json!("steer");
-        let body = marked(body);
+        // The plugin looks at the last prompt only.
+        let body = marked(body, schema.as_ref());
         let path = self.shared.path("/prompt");
         let sent = self.shared.api.post(&path, body).await;
         sent.map_err(unsupported("steer"))?;

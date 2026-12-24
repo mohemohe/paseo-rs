@@ -11,6 +11,7 @@ use super::super::super::common::{
 };
 use super::super::super::stream::assistant_chunk;
 use super::super::todo_list;
+use super::structured;
 use crate::ProviderImageStore;
 use crate::provider_image::Image;
 
@@ -29,6 +30,10 @@ pub(super) struct Timeline {
     streams: HashMap<String, String>,
     /// The last row of each tool call and compaction of an open message.
     rows: HashMap<String, AgentTimelineItem>,
+    /// The last prompt, when it asks for a structured answer.
+    structured: Option<String>,
+    /// The prompts that have their structured answer.
+    answered: HashSet<String>,
 }
 
 /// OpenCode numbers the texts and the thoughts of a message separately.
@@ -115,6 +120,10 @@ impl Timeline {
         let Some(id) = message["id"].as_str() else {
             return Vec::new();
         };
+        if message["type"] == "user" {
+            let asks = message["metadata"].get(structured::SCHEMA).is_some();
+            self.structured = asks.then(|| id.to_owned());
+        }
         if self.settled.contains(id) {
             return Vec::new();
         }
@@ -126,6 +135,11 @@ impl Timeline {
                 for (index, part) in parts.iter().enumerate() {
                     let text = part["text"].as_str().unwrap_or_default();
                     match part["type"].as_str() {
+                        // The answer of the turn comes through the tool.
+                        Some("text") if self.structured.is_some() => texts += 1,
+                        Some("tool") if part["name"] == structured::TOOL => {
+                            items.extend(self.answer(id, part));
+                        }
                         Some("text") => {
                             items.extend(self.text(id, "text", texts, text));
                             texts += 1;
@@ -160,6 +174,15 @@ impl Timeline {
             self.open.insert(id.to_owned());
         }
         items
+    }
+
+    /// The structured answer of the turn, which shows as its text.
+    fn answer(&mut self, message: &str, part: &Value) -> Option<AgentTimelineItem> {
+        let prompt = self.structured.as_ref()?;
+        let answer = structured::answer(part)?;
+        self.answered
+            .insert(prompt.clone())
+            .then(|| assistant_chunk(answer.to_string(), Some(message.to_owned())))
     }
 
     /// Drops what is kept for a message.
