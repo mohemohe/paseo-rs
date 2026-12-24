@@ -5000,6 +5000,7 @@ dependencies = [
  "paseo-daemon",
  "paseo-protocol",
  "paseo-relay",
+ "portable-pty",
  "rcgen",
  "rustls",
  "rustls-pki-types",

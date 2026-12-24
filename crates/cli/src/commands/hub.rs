@@ -2,8 +2,12 @@
 //! one (upstream `packages/cli/src/commands/hub`).
 mod api;
 mod credentials;
+mod deploy;
+mod init;
+mod prompts;
+mod run;
 
-use std::io::{self, BufRead as _, IsTerminal as _};
+use std::io::{self, IsTerminal as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -19,13 +23,19 @@ use crate::client::{ClientError, DaemonClient, new_request_id};
 use crate::home::{GlobalOptions, env_var_raw};
 use crate::output::{CliError, QuietId, print_output, print_table};
 
-use api::Poll;
+use api::{Organization, Poll};
 use credentials::{Credentials, Login, normalize_origin};
+use prompts::{Prompts, can_ask};
 
 const DEFAULT_ORIGIN: &str = "https://hub.paseo.sh";
-const RESOLUTION: &str = "Hub origin precedence: command origin, PASEO_HUB_URL, active stored \
-    login, then https://hub.paseo.sh.\nCredential precedence: --api-key, PASEO_HUB_API_KEY, then \
+const RESOLUTION: &str = "Hub origin precedence: command origin/--hub, PASEO_HUB_URL, active \
+    stored login, then https://hub.paseo.sh.\nCredential precedence: --api-key, PASEO_HUB_API_KEY, then \
     a stored login for the exact resolved origin.";
+
+const RUN_EXAMPLES: &str = "Examples:
+  paseo-rs hub run triage
+  paseo-rs hub run deploy -i environment=staging \"ship the hotfix\"
+  RUN_ID=$(paseo-rs hub run triage --prompt-file report.md --quiet)";
 
 pub fn command() -> Command {
     let origin = || {
@@ -37,6 +47,25 @@ pub fn command() -> Command {
         Arg::new(name)
             .long(name)
             .action(ArgAction::SetTrue)
+            .help(help)
+    };
+    let api_key = || {
+        Arg::new("api-key")
+            .long("api-key")
+            .value_name("secret")
+            .help("Organization API key")
+    };
+    let hub = || {
+        Arg::new("hub")
+            .long("hub")
+            .value_name("origin")
+            .help("Paseo Hub origin")
+    };
+    let project = |help: &'static str| {
+        Arg::new("project")
+            .short('p')
+            .long("project")
+            .value_name("slug")
             .help(help)
     };
     let permission = |name: &'static str| {
@@ -62,12 +91,7 @@ pub fn command() -> Command {
                 .about("Enroll this daemon with a Paseo Hub")
                 .after_help(RESOLUTION)
                 .arg(origin())
-                .arg(
-                    Arg::new("api-key")
-                        .long("api-key")
-                        .value_name("secret")
-                        .help("Organization API key"),
-                )
+                .arg(api_key())
                 .arg(
                     Arg::new("permission")
                         .long("permission")
@@ -77,6 +101,83 @@ pub fn command() -> Command {
                         .value_parser(parse_permission)
                         .help("Grant daemon permission during connection"),
                 ),
+        )
+        .subcommand(
+            Command::new("init").about("Create and optionally deploy a safe starter Hub trigger"),
+        )
+        .subcommand(
+            Command::new("projects")
+                .about("List projects for the authenticated Hub organization")
+                .after_help(RESOLUTION)
+                .args([hub(), api_key()]),
+        )
+        .subcommand(
+            Command::new("export")
+                .about("Export active Hub triggers as one YAML file per trigger")
+                .after_help(RESOLUTION)
+                .arg(
+                    Arg::new("directory")
+                        .value_name("directory")
+                        .default_value(deploy::TRIGGERS)
+                        .help("Destination directory"),
+                )
+                .args([hub(), api_key()])
+                .arg(flag(
+                    "force",
+                    "Replace trigger files with different contents",
+                )),
+        )
+        .subcommand(
+            Command::new("deploy")
+                .about("Deploy .paseo organization triggers or a legacy project bundle")
+                .after_help(RESOLUTION)
+                .arg(project("Deploy a legacy bundle to this project slug"))
+                .args([hub(), api_key()])
+                .arg(flag("dry-run", "Validate without installing or activating")),
+        )
+        .subcommand(
+            Command::new("run")
+                .about("Run a manual trigger")
+                .after_help(format!("{RUN_EXAMPLES}\n\n{RESOLUTION}"))
+                .arg(
+                    Arg::new("trigger")
+                        .value_name("trigger")
+                        .help("Trigger name. Omit in a terminal to pick one"),
+                )
+                .arg(
+                    Arg::new("prompt")
+                        .value_name("prompt")
+                        .help("Text the trigger receives as ${{ paseo.prompt }}"),
+                )
+                .arg(
+                    Arg::new("input")
+                        .short('i')
+                        .long("input")
+                        .value_name("name=value")
+                        .action(ArgAction::Append)
+                        .help("Set a declared input (repeatable)"),
+                )
+                .arg(
+                    Arg::new("prompt-file")
+                        .long("prompt-file")
+                        .value_name("path")
+                        .help("Read the prompt from a UTF-8 text file"),
+                )
+                .arg(
+                    Arg::new("actor")
+                        .long("actor")
+                        .value_name("name")
+                        .default_value(run::DEFAULT_ACTOR)
+                        .help("Name checked against filters.from_users"),
+                )
+                .arg(
+                    Arg::new("delivery-key")
+                        .long("delivery-key")
+                        .value_name("key")
+                        .help("Reuse on retry to avoid starting a second run"),
+                )
+                .arg(project("Run a trigger from a legacy project bundle"))
+                .args([hub(), api_key()]),
         )
         .subcommand(Command::new("status").about("Show the Hub this daemon is connected to"))
         .subcommand(
@@ -190,15 +291,63 @@ fn progress(global: &GlobalOptions, message: &str) {
     }
 }
 
-fn select_origin(args: &ArgMatches, credentials: &Credentials) -> Result<String, CliError> {
-    let named = args.get_one::<String>("origin").cloned();
-    let origin = match named.or_else(|| env_var_raw("PASEO_HUB_URL")) {
-        Some(origin) => origin,
-        None => credentials
-            .active()?
-            .map_or_else(|| DEFAULT_ORIGIN.to_owned(), |login| login.origin),
-    };
-    normalize_origin(&origin)
+/// The Hub a command talks to, and the credential for it.
+struct Authority {
+    origin: String,
+    /// Named for this command rather than stored.
+    api_key: Option<String>,
+    credentials: Credentials,
+}
+
+impl Authority {
+    fn resolve(args: &ArgMatches, global: &GlobalOptions) -> Result<Self, CliError> {
+        let named = |id: &str| args.try_get_one::<String>(id).ok().flatten().cloned();
+        let credentials = Credentials::new(global);
+        let origin = named("origin").or_else(|| named("hub"));
+        let origin = match origin.or_else(|| env_var_raw("PASEO_HUB_URL")) {
+            Some(origin) => origin,
+            None => credentials
+                .active()?
+                .map_or_else(|| DEFAULT_ORIGIN.to_owned(), |login| login.origin),
+        };
+        Ok(Self {
+            api_key: named("api-key"),
+            ..Self::of(normalize_origin(&origin)?, credentials)
+        })
+    }
+
+    fn of(origin: String, credentials: Credentials) -> Self {
+        Self {
+            origin,
+            api_key: None,
+            credentials,
+        }
+    }
+
+    fn credential(&self) -> Result<String, CliError> {
+        let named = self.api_key.clone();
+        if let Some(api_key) = named.or_else(|| env_var_raw("PASEO_HUB_API_KEY")) {
+            return Ok(api_key);
+        }
+        let origin = &self.origin;
+        let login = self.credentials.get(origin)?.ok_or_else(|| {
+            CliError::new(
+                "HUB_API_KEY_REQUIRED",
+                format!(
+                    "No stored Hub login matches {origin}. Run `paseo-rs hub login {origin}`, \
+                     pass --api-key <secret>, or set PASEO_HUB_API_KEY."
+                ),
+            )
+        })?;
+        Ok(login.credential)
+    }
+
+    fn organization<'a>(&'a self, api_key: &'a str) -> Organization<'a> {
+        Organization {
+            origin: &self.origin,
+            api_key,
+        }
+    }
 }
 
 pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -207,6 +356,11 @@ pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cli
         "login" => login(args, global).await,
         "logout" => logout(args, global).await,
         "connect" => connect(args, global).await,
+        "init" => init::init(global).await,
+        "projects" => projects(args, global).await,
+        "export" => deploy::export(args, global).await,
+        "deploy" => deploy::deploy(args, global).await,
+        "run" => run::run(args, global).await,
         _ => {
             let mut daemon = Daemon::connect(global).await?;
             let result = manage(&mut daemon, name, args, global).await;
@@ -220,8 +374,11 @@ pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cli
 }
 
 async fn login(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let credentials = Credentials::new(global);
-    let origin = select_origin(args, &credentials)?;
+    let Authority {
+        origin,
+        credentials,
+        ..
+    } = Authority::resolve(args, global)?;
     progress(global, &format!("Logging in to {origin}"));
     let credential = authorize(&origin).await?;
     credentials.save(Login {
@@ -229,6 +386,9 @@ async fn login(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError
         credential,
     })?;
     progress(global, "Logged in");
+    if can_ask(global) {
+        Box::pin(init::after_login(global, &origin)).await?;
+    }
     let data = json!({"origin": origin, "status": "logged_in"});
     print_output(&data, QuietId::Field("origin"), || {
         let row = vec![origin.clone(), "logged_in".to_owned()];
@@ -273,36 +433,42 @@ async fn authorize(origin: &str) -> Result<String, CliError> {
 }
 
 async fn connect(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let credentials = Credentials::new(global);
-    let origin = select_origin(args, &credentials)?;
+    let authority = Authority::resolve(args, global)?;
+    let permissions = args.get_many::<DaemonPermission>("permission");
+    let permissions = permissions.into_iter().flatten().copied().collect();
+    let status = connect_daemon(global, &authority, permissions).await?;
+    print_status(&status, None)
+}
+
+async fn connect_daemon(
+    global: &GlobalOptions,
+    authority: &Authority,
+    permissions: Vec<DaemonPermission>,
+) -> Result<HubRelationshipStatus, CliError> {
+    let origin = &authority.origin;
     progress(global, &format!("Connecting this daemon to {origin}"));
-    let api_key = args.get_one::<String>("api-key").cloned();
-    let api_key = match api_key.or_else(|| env_var_raw("PASEO_HUB_API_KEY")) {
-        Some(api_key) => api_key,
-        None => {
-            let login = credentials.get(&origin)?.ok_or_else(|| {
-                CliError::new(
-                    "HUB_API_KEY_REQUIRED",
-                    format!(
-                        "No stored Hub login matches {origin}. Run `paseo-rs hub login {origin}`, \
-                         pass --api-key <secret>, or set PASEO_HUB_API_KEY."
-                    ),
-                )
-            })?;
-            login.credential
-        }
-    };
-    let permissions: Vec<_> = args
-        .get_many::<DaemonPermission>("permission")
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect();
-    let token = api::enrollment_token(&origin, &api_key).await?;
+    let api_key = authority.credential()?;
+    let token = authority.organization(&api_key).enrollment_token().await?;
     let mut daemon = Daemon::connect(global).await?;
-    let result = enroll(&mut daemon, origin, token, permissions).await;
+    let result = enroll(&mut daemon, origin.clone(), token, permissions).await;
     daemon.0.close().await;
-    print_status(&result?, None)
+    result
+}
+
+async fn projects(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let authority = Authority::resolve(args, global)?;
+    let origin = &authority.origin;
+    progress(global, &format!("Listing projects from {origin}"));
+    let api_key = authority.credential()?;
+    let projects = authority.organization(&api_key).projects().await?;
+    let data = json!({"origin": origin, "projects": projects});
+    print_output(&data, QuietId::Field("origin"), || {
+        let rows: Vec<_> = projects
+            .into_iter()
+            .map(|project| vec![project.slug, project.name, project.id, origin.clone()])
+            .collect();
+        print_table(&["SLUG", "NAME", "ID", "HUB"].map(|name| (name, 0)), &rows);
+    })
 }
 
 async fn enroll(
@@ -417,7 +583,7 @@ fn print_status(status: &HubRelationshipStatus, warning: Option<&str>) -> Result
         ("ERROR", "error"),
         ("WARNING", "warning"),
     ];
-    print_rows(&json!([row]), &columns)
+    print_rows(&json!([row]), "state", &columns)
 }
 
 fn print_permissions(permissions: &[DaemonPermission]) -> Result<(), CliError> {
@@ -433,12 +599,12 @@ fn print_permissions(permissions: &[DaemonPermission]) -> Result<(), CliError> {
         })
         .collect();
     let columns = [("PERMISSION", "permission"), ("DESCRIPTION", "description")];
-    print_rows(&json!(rows), &columns)
+    print_rows(&json!(rows), "permission", &columns)
 }
 
-/// Prints `rows` with the first of `columns` as their ID.
-fn print_rows(rows: &Value, columns: &[(&str, &str)]) -> Result<(), CliError> {
-    print_output(rows, QuietId::Field(columns[0].1), || {
+/// Prints a row or a list of them. `id` is what `--quiet` prints of each.
+fn print_rows(rows: &Value, id: &str, columns: &[(&str, &str)]) -> Result<(), CliError> {
+    print_output(rows, QuietId::Field(id), || {
         let headers: Vec<_> = columns.iter().map(|(header, _)| (*header, 0)).collect();
         let cell = |value: &Value| match value {
             Value::Null => String::new(),
@@ -446,8 +612,11 @@ fn print_rows(rows: &Value, columns: &[(&str, &str)]) -> Result<(), CliError> {
             other => other.to_string(),
         };
         let cells = |row: &Value| columns.iter().map(|(_, key)| cell(&row[key])).collect();
-        let rows: Vec<_> = rows.as_array().into_iter().flatten().map(cells).collect();
-        print_table(&headers, &rows);
+        let rows = match rows {
+            Value::Array(rows) => rows.as_slice(),
+            row => std::slice::from_ref(row),
+        };
+        print_table(&headers, &rows.iter().map(cells).collect::<Vec<_>>());
     })
 }
 
@@ -458,8 +627,7 @@ async fn logout(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliErro
     };
     progress(global, &format!("Logging out of {origin}"));
     let asked = args.get_flag("disconnect-daemon");
-    let may_ask =
-        !global.output.structured() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let may_ask = can_ask(global);
     let mut left = None;
     if asked || may_ask {
         let mut daemon = Daemon::connect(global).await?;
@@ -485,10 +653,9 @@ async fn logout(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliErro
 }
 
 fn confirm(origin: &str) -> bool {
-    eprint!("Disconnect this daemon from {origin}? [y/N] ");
-    let mut answer = String::new();
-    let read = io::stdin().lock().read_line(&mut answer);
-    read.is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    let question = format!("Disconnect this daemon from {origin}?");
+    let answer = Prompts::terminal().confirm(&question, false);
+    answer.unwrap_or(false)
 }
 
 fn print_logout(

@@ -36,6 +36,7 @@ yaml_serde = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+portable-pty = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

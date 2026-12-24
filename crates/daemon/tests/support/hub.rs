@@ -24,6 +24,12 @@ pub struct Answers {
     pub introduces_itself: bool,
     /// What polling for the CLI login answers, the last one forever.
     pub polls: Vec<Value>,
+    /// The triggers it has: `{id, name, enabled, format, yaml}`.
+    pub triggers: Vec<Value>,
+    /// The problem that it answers to requests for a path, with the status in it.
+    pub problems: Vec<(&'static str, Value)>,
+    /// The daemon that enrolled last.
+    pub daemon_id: Value,
 }
 
 pub struct Opened {
@@ -51,6 +57,9 @@ impl FakeHub {
             connect: 101,
             introduces_itself: true,
             polls: vec![json!({"status": "pending", "interval": 1})],
+            triggers: Vec::new(),
+            problems: Vec::new(),
+            daemon_id: Value::Null,
         }));
         let (request_tx, requests) = mpsc::unbounded_channel();
         let (socket_tx, sockets) = mpsc::unbounded_channel();
@@ -155,8 +164,19 @@ fn answer(
     answers: &mut Answers,
 ) -> (u16, Value) {
     let refused = |status: u16| (status, json!({"title": "Refused", "status": status}));
+    if let Some((_, problem)) = answers.problems.iter().find(|(own, _)| *own == path) {
+        let status = problem["status"].as_u64().unwrap();
+        return (status.try_into().unwrap(), problem.clone());
+    }
+    // The name in a trigger is its first line.
+    let name = || {
+        let yaml = body["yaml"].as_str().unwrap_or_default();
+        let line = yaml.lines().next().unwrap_or_default();
+        line.trim_start_matches("name: ").to_owned()
+    };
     match (method, path) {
         ("POST", "/api/daemons/enroll") if answers.enroll == 201 => {
+            answers.daemon_id = body["daemonId"].clone();
             let enrolled = json!({"daemonId": body["daemonId"],
                 "permissions": body["permissions"], "webSocketUrl": format!("ws://{addr}/ws")});
             (201, enrolled)
@@ -185,6 +205,38 @@ fn answer(
                 answers.polls[0].clone()
             };
             (200, poll)
+        }
+        ("GET", "/api/v1/projects") => {
+            let project = json!({"id": "p1", "slug": "app", "name": "The app"});
+            (200, json!({"projects": [project]}))
+        }
+        ("GET", "/api/v1/triggers") => (200, json!({"triggers": answers.triggers})),
+        ("POST", "/api/v1/triggers/validate") => (200, json!({"name": name(), "valid": true})),
+        ("POST", "/api/v1/triggers/install") => {
+            let installed = json!({"triggerId": "t1", "name": name(), "revisionId": "r1",
+                "version": 3, "active": true});
+            (201, installed)
+        }
+        ("POST", "/api/v1/configurations/validate") => (
+            200,
+            json!({"projectSlug": body["projectSlug"], "valid": true}),
+        ),
+        ("POST", "/api/v1/configurations/install") => {
+            let installed = json!({"projectSlug": body["projectSlug"], "version": 2,
+                "versionId": "v2", "active": true});
+            (201, installed)
+        }
+        ("POST", "/api/v1/manual-runs") => {
+            let started = json!({"deliveryKey": body["deliveryKey"],
+                "providerEventReceiptId": "receipt", "triggerRunId": "run-1",
+                "configuredTriggerName": body["trigger"], "workflowStatus": "queued"});
+            (200, started)
+        }
+        ("GET", "/api/v1/configuration-resources") => {
+            let resources = json!({"daemons": [{"id": answers.daemon_id, "slug": "studio"}],
+                "github": [], "discord": [], "linear": [],
+                "slack": [{"slug": "acme-slack", "teamName": "Acme"}]});
+            (200, resources)
         }
         _ => refused(404),
     }
