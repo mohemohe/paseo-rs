@@ -137,16 +137,16 @@ pub(crate) fn palette(theme: &PluginThemeContribution) -> Palette {
 }
 
 /// The contrast ratios of the steps, for a dark theme and a light one.
-struct Steps {
+pub(crate) struct Steps {
     /// A hovered and a selected row on the sidebar.
-    sidebar: [f32; 2],
+    pub sidebar: [f32; 2],
     /// The same on the page.
-    page: [f32; 2],
+    pub page: [f32; 2],
     /// `surface3` and `surface4` on the page.
     fills: [f32; 2],
 }
 
-const DARK: Steps = Steps {
+pub(crate) const DARK: Steps = Steps {
     sidebar: [1.11, 1.245],
     page: [1.11, 1.245],
     fills: [1.8, 2.5],
@@ -188,6 +188,18 @@ fn build(theme: &PluginThemeContribution) -> Theme {
     };
     let [page_hover, page_selected] = toward(background, steps.page);
     let [sidebar_hover, sidebar_selected] = toward(sidebar, steps.sidebar);
+    let hovered = own(&colors.sidebar_hover).unwrap_or(sidebar_hover);
+    let selected = own(&colors.sidebar_selected).unwrap_or(sidebar_selected);
+    let quiet = own(&colors.foreground_extra_muted);
+    let extra_muted = quiet.unwrap_or_else(|| tertiary(muted, background));
+    // Upstream `deriveSidebarStateText`.
+    let on_row = |row: Color| {
+        if quiet.is_some() || contrast(extra_muted, row) >= TERTIARY_FLOOR {
+            extra_muted
+        } else {
+            step(row, foreground, TERTIARY_FLOOR)
+        }
+    };
     let bound = contrast(background, foreground) / FILL_TEXT_FLOOR;
     let surface3 = steps.fills[0].min(bound).max(FILL_MIN_STEP);
     Theme {
@@ -200,12 +212,13 @@ fn build(theme: &PluginThemeContribution) -> Theme {
         surface_hover: page_hover,
         surface_selected: page_selected,
         surface_sidebar: sidebar,
-        surface_sidebar_hover: own(&colors.sidebar_hover).unwrap_or(sidebar_hover),
-        surface_sidebar_selected: own(&colors.sidebar_selected).unwrap_or(sidebar_selected),
+        surface_sidebar_hover: hovered,
+        surface_sidebar_selected: selected,
         foreground,
         foreground_muted: muted,
-        foreground_extra_muted: own(&colors.foreground_extra_muted)
-            .unwrap_or_else(|| tertiary(muted, background)),
+        foreground_extra_muted: extra_muted,
+        foreground_sidebar_hover: on_row(hovered),
+        foreground_sidebar_selected: on_row(selected),
         border,
         border_accent: border,
         border_focus: border_focus(border, foreground, [background, raised, control]),
@@ -234,7 +247,7 @@ fn rounded(color: Color) -> Color {
 
 /// Upstream `stepContrast`: `from` moved toward `goal` until it has `ratio` contrast to where it
 /// started, blended in linear light.
-fn step(from: Color, goal: Color, ratio: f32) -> Color {
+pub(crate) fn step(from: Color, goal: Color, ratio: f32) -> Color {
     let (start, end) = (luminance(from), luminance(goal));
     if start == end {
         return from;
@@ -301,7 +314,7 @@ fn border_focus(border: Color, foreground: Color, [page, raised, control]: [Colo
 }
 
 /// Upstream `translucentStep`: `ink` with the alpha that gives it `ratio` contrast on `surface`.
-fn translucent(surface: Color, ink: Color, ratio: f32) -> Color {
+pub(crate) fn translucent(surface: Color, ink: Color, ratio: f32) -> Color {
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..8 {
         let middle = (low + high) / 2.0;

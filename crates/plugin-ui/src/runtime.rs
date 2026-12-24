@@ -70,6 +70,9 @@ fn composer_location(surface: &ComposerSurface) -> String {
         ComposerSurface::Item { .. } => "composer-item".to_owned(),
         ComposerSurface::ItemPopover { .. } => "composer-item-popover".to_owned(),
         ComposerSurface::Icon { .. } => "composer-icon".to_owned(),
+        ComposerSurface::MenuIcon { path, .. } => {
+            format!("composer-menu-icon:{}", serde_json::json!(path))
+        }
         ComposerSurface::PillPopover { path, .. } => {
             format!("composer-popover:{}", serde_json::json!(path))
         }
@@ -2276,6 +2279,11 @@ fn composer_component(
             let pill = pill(key)?;
             Some((pill.registration_id, pill.icon.clone()?))
         }
+        ComposerSurface::MenuIcon { key, path } => {
+            let pill = pill(key)?;
+            let icon = pill.behavior.item(path)?.icon.clone()?;
+            Some((pill.registration_id, icon))
+        }
         ComposerSurface::PillPopover { key, path } => {
             let pill = pill(key)?;
             match pill.behavior.at(path)? {
@@ -2640,7 +2648,9 @@ fn create_panel_props(
         }
         if matches!(
             surface,
-            ComposerSurface::Icon { .. } | ComposerSurface::PillPopover { .. }
+            ComposerSurface::Icon { .. }
+                | ComposerSurface::MenuIcon { .. }
+                | ComposerSurface::PillPopover { .. }
         ) {
             let kind = match input.agent_id {
                 Some(_) => js_string!("agent"),
@@ -2649,13 +2659,14 @@ fn create_panel_props(
             props.property(js_string!("context"), kind, Attribute::all());
         }
         match surface {
-            ComposerSurface::Icon { .. } => {
+            ComposerSurface::Icon { .. } | ComposerSurface::MenuIcon { .. } => {
+                let pill = matches!(surface, ComposerSurface::Icon { .. });
                 props
                     .property(
                         js_string!("size"),
                         match input.agent_id {
-                            Some(_) => COMPOSER_PILL_ICON_SIZE,
-                            None => HEADER_BUTTON_ICON_SIZE,
+                            Some(_) if pill => COMPOSER_PILL_ICON_SIZE,
+                            _ => BUTTON_ICON_SIZE,
                         },
                         Attribute::all(),
                     )
@@ -2882,7 +2893,8 @@ fn item_callback(callback: ItemCallback, instance_id: u64) -> NativeFunction {
 
 /// Upstream `PILL_ICON_SIZE`.
 const COMPOSER_PILL_ICON_SIZE: u32 = 14;
-const HEADER_BUTTON_ICON_SIZE: u32 = 16;
+/// In the header and in menus.
+const BUTTON_ICON_SIZE: u32 = 16;
 /// How often effects may ask for another render in a row, as React allows.
 const NESTED_UPDATE_LIMIT: usize = 50;
 

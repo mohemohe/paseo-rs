@@ -12,6 +12,7 @@ use rune::{Env, Runtime};
 use serde_json::json;
 
 use crate::bridge::BridgeCommand;
+use crate::completion::{Row, Source};
 use crate::plugin_composer::{ComposerMount, PluginComposerEvent};
 use crate::state::{PluginRuntimeSnapshot, State};
 
@@ -225,6 +226,7 @@ fn a_menu_pill_runs_items_and_swaps_to_an_items_popover() {
         id: id.into(),
         title: format!("{id} item"),
         icon: None,
+        component_icon: id == "about",
         hidden: false,
         disabled,
         behavior,
@@ -262,10 +264,14 @@ fn a_menu_pill_runs_items_and_swaps_to_an_items_popover() {
     settle(&mut rt);
     assert_eq!(
         mounts(&rx),
-        [Some(ComposerSurface::PillPopover {
-            key: "key-menu".into(),
-            path: vec!["about".into()],
-        })]
+        // The first one is for the icons of the menu.
+        [
+            None,
+            Some(ComposerSurface::PillPopover {
+                key: "key-menu".into(),
+                path: vec!["about".into()],
+            })
+        ]
     );
 }
 
@@ -506,21 +512,41 @@ fn a_plugin_command_is_offered_and_runs_instead_of_being_sent() {
         crate::completion::commands_loaded(state, &id, Some(commands));
         let popup = crate::completion::popup(state).unwrap();
         let rows = popup.rows.iter().rev().map(|row| match row {
-            crate::completion::Row::Command(command, plugin) => {
-                (command.name.as_str(), plugin.as_deref())
-            }
-            crate::completion::Row::File(_) => panic!("a file"),
+            Row::Command(command, source) => (command.name.as_str(), source),
+            Row::File(_) => panic!("a file"),
         });
         // Rune draws the best match at the bottom.
         let rows: Vec<_> = rows.skip(5).collect();
         assert_eq!(
             rows,
             [
-                ("note", Some(PLUGIN)),
-                ("compact", Some(PLUGIN)),
-                ("init", None)
+                ("note", &Source::Plugin(PLUGIN.into())),
+                ("compact", &Source::Plugin(PLUGIN.into())),
+                ("init", &Source::Agent)
             ]
         );
+    });
+
+    // The open list follows the plugins that stop, and keeps the chosen row.
+    rt.update(|state, tx| {
+        let active = |state: &State| {
+            let popup = crate::completion::popup(state).unwrap();
+            match &popup.rows[popup.selected] {
+                Row::Command(command, source) => (command.name.clone(), *source == Source::Agent),
+                Row::File(_) => panic!("a file"),
+            }
+        };
+        let up = rune::KeyEvent::from(rune::Key::Up);
+        while active(state).0 != "compact" {
+            assert!(crate::completion::key(state, &up, tx));
+        }
+        assert!(!crate::completion::refresh(state, tx));
+        let plugins = std::mem::take(&mut state.plugin_runtime_snapshots);
+        assert!(crate::completion::refresh(state, tx));
+        assert_eq!(active(state), ("compact".to_owned(), true));
+        state.plugin_runtime_snapshots = plugins;
+        assert!(crate::completion::refresh(state, tx));
+        assert_eq!(active(state), ("compact".to_owned(), false));
     });
 
     let key = rt.state.selected_composer_key().unwrap();
@@ -605,6 +631,7 @@ fn header_buttons_open_below_and_stay_with_their_workspace() {
         id: id.into(),
         title: format!("{id} item"),
         icon: None,
+        component_icon: id == "about",
         hidden: false,
         disabled: false,
         behavior,
@@ -707,4 +734,66 @@ fn header_buttons_open_below_and_stay_with_their_workspace() {
     settle(&mut rt);
     assert!(rt.find(&button("run")).is_some());
     assert!(rt.find(&button("info")).is_none());
+
+    // A compact one has them all in the workspace's menu.
+    rt.set_viewport((590.0, 800.0), 1.0);
+    settle(&mut rt);
+    assert!(rt.find("header-plugin-buttons").is_none());
+    let menu = "workspace-menu-button";
+    rt.click(menu);
+    settle(&mut rt);
+    rt.click("workspace-menu-cache-run");
+    settle(&mut rt);
+    assert_eq!(presses(&rx), [("key-run".to_owned(), vec![])]);
+    assert_eq!(rt.state.open_menu, None);
+    rt.click(menu);
+    settle(&mut rt);
+    rt.click("workspace-menu-cache-fourth");
+    settle(&mut rt);
+    let fourth = ComposerSurface::PillPopover {
+        key: "key-fourth".into(),
+        path: vec![],
+    };
+    let menus = rx.try_iter().filter_map(|command| match command {
+        BridgeCommand::PluginComposer(mount) => Some(mount.menu),
+        _ => None,
+    });
+    assert_eq!(menus.last(), Some(Some((PLUGIN.to_owned(), fourth))));
+    rt.click("plugin-pill-item-cache-about");
+    settle(&mut rt);
+    assert!(rt.find("workspace-menu-body-canvas").is_some());
+    rt.click(menu);
+    settle(&mut rt);
+    assert_eq!(rt.state.open_menu, None);
+    assert!(rt.state.open_plugin_pill().is_none());
+}
+
+#[test]
+fn a_menu_shows_the_component_icons_of_its_open_levels() {
+    let item = |id: &str, drawn, behavior| ComposerPillMenuEntry::Item {
+        id: id.into(),
+        title: id.into(),
+        icon: None,
+        component_icon: drawn,
+        hidden: id == "hidden",
+        disabled: false,
+        behavior,
+    };
+    let action = ComposerPillBehavior::Action;
+    let below = vec![item("deep", true, action.clone())];
+    let menu = ComposerPillBehavior::Menu {
+        items: vec![
+            item("drawn", true, action.clone()),
+            item("named", false, action.clone()),
+            item("hidden", true, action),
+            item("more", true, ComposerPillBehavior::Menu { items: below }),
+        ],
+    };
+    let icons = |open: &[&str]| {
+        let open: Vec<_> = open.iter().map(|id| (*id).to_owned()).collect();
+        let paths = crate::plugin_composer::menu_icons(&menu, &open).into_iter();
+        paths.map(|path| path.join("/")).collect::<Vec<_>>()
+    };
+    assert_eq!(icons(&[]), ["drawn", "more"]);
+    assert_eq!(icons(&["more"]), ["drawn", "more", "more/deep"]);
 }

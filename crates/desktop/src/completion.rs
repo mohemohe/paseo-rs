@@ -184,8 +184,16 @@ pub(crate) fn run_plugin_command(state: &mut State, owner: &ComposerDraftKey, te
 
 pub(crate) enum Row {
     File(DirectorySuggestionEntry),
-    /// With the name of the plugin that adds it.
-    Command(AgentSlashCommand, Option<String>),
+    Command(AgentSlashCommand, Source),
+}
+
+/// Who runs a command.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Agent,
+    App,
+    /// By its name.
+    Plugin(String),
 }
 
 pub(crate) struct Popup {
@@ -205,6 +213,8 @@ impl Popup {
 
 struct Active {
     search: Search,
+    /// The plugins' commands that the rows were made with.
+    plugins: Vec<(String, AgentSlashCommand)>,
     popup: Popup,
     pending: Option<String>,
     deadline: Option<Instant>,
@@ -259,10 +269,11 @@ fn plugin_rows(state: &State, search: &Search) -> Vec<(String, AgentSlashCommand
 
 fn filter(
     active: &mut Active,
-    plugins: &[(String, AgentSlashCommand)],
+    plugins: Vec<(String, AgentSlashCommand)>,
     commands: &[AgentSlashCommand],
 ) {
-    let query = &active.search;
+    active.plugins = plugins;
+    let (query, plugins) = (&active.search, &active.plugins);
     let plugin = |name: &str| plugins.iter().find(|(_, command)| command.name == name);
     let merged;
     let commands = if query.token.start == 0 {
@@ -296,7 +307,13 @@ fn filter(
     };
     let matches = autocomplete::ranked_commands(commands, &query.token);
     active.popup.fill(matches.into_iter().map(|command| {
-        let source = plugin(&command.name).map(|(source, _)| source.clone());
+        let source = if let Some((name, _)) = plugin(&command.name) {
+            Source::Plugin(name.clone())
+        } else if query.token.start == 0 && client_command(&command.name).is_some() {
+            Source::App
+        } else {
+            Source::Agent
+        };
         Row::Command(command, source)
     }));
     active.visible = true;
@@ -324,7 +341,7 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
     store.dismissed = None;
     if let Some(active) = &mut store.active {
         if active.search == query {
-            return false;
+            return refresh_plugins(state, &query);
         }
         // list_commands has no filter on the wire. Keep one request while typing.
         if query.token.kind == Kind::Command
@@ -344,6 +361,7 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
     let delay = Duration::from_millis(if files { 180 } else { 300 });
     let mut active = Active {
         search: query,
+        plugins: Vec::new(),
         popup: Popup {
             rows: vec![],
             selected: 0,
@@ -361,7 +379,7 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             .get(&q.owner)
             .filter(|c| c.cwd == q.cwd && c.draft == q.draft)
         {
-            filter(&mut active, &plugins, &cached.commands);
+            filter(&mut active, plugins, &cached.commands);
         } else if state.live_mode {
             let request_id = new_request_id();
             let request = ListCommandsRequest {
@@ -380,12 +398,12 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             if send(state, command) {
                 active.pending = Some(request_id);
             } else {
-                filter(&mut active, &plugins, &[]);
+                filter(&mut active, plugins, &[]);
             }
         } else {
             filter(
                 &mut active,
-                &plugins,
+                plugins,
                 &[AgentSlashCommand {
                     name: "compact".into(),
                     description: "Summarize this conversation".into(),
@@ -402,6 +420,32 @@ pub(crate) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(delay);
     }
     state.compose.completion.active = Some(active);
+    true
+}
+
+/// A plugin that started or stopped changes the open list of commands.
+fn refresh_plugins(state: &mut State, query: &Search) -> bool {
+    let plugins = plugin_rows(state, query);
+    let store = &mut state.compose.completion;
+    let Some(active) = &mut store.active else {
+        return false;
+    };
+    if active.popup.files || active.pending.is_some() || active.plugins == plugins {
+        return false;
+    }
+    let row = active.popup.rows.get(active.popup.selected);
+    let selected = match row {
+        Some(Row::Command(command, _)) => Some(command.name.clone()),
+        _ => None,
+    };
+    let cached = store.cache.get(&query.owner);
+    let commands = cached.map_or(&[][..], |cached| &cached.commands);
+    filter(active, plugins, commands);
+    let mut rows = active.popup.rows.iter();
+    let same = |row: &Row| matches!(row, Row::Command(c, _) if Some(&c.name) == selected.as_ref());
+    if let Some(index) = rows.position(same) {
+        active.popup.selected = index;
+    }
     true
 }
 
@@ -495,7 +539,7 @@ pub(crate) fn commands_loaded(
         commands.retain(|cmd| seen.insert(cmd.name.clone()));
         commands
     });
-    filter(active, &plugins, commands.as_deref().unwrap_or_default());
+    filter(active, plugins, commands.as_deref().unwrap_or_default());
     if let Some(commands) = commands {
         let owner = active.search.owner.clone();
         let cached = Cached {

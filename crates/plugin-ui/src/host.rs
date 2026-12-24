@@ -263,19 +263,48 @@ pub(crate) struct ComposerPillRegistration {
 pub(crate) enum PillBehavior {
     Action(JsFunction),
     Popover(JsFunction),
-    Menu(Vec<(String, PillBehavior)>),
+    Menu(Vec<PillMenuItem>),
+}
+
+#[derive(Clone)]
+pub(crate) struct PillMenuItem {
+    id: String,
+    pub icon: Option<JsFunction>,
+    behavior: PillBehavior,
 }
 
 impl PillBehavior {
     /// The behavior of the menu item at `path`; an empty path is this behavior.
     pub fn at(&self, path: &[String]) -> Option<&PillBehavior> {
-        let Some((id, rest)) = path.split_first() else {
-            return Some(self);
-        };
-        match self {
-            Self::Menu(items) => items.iter().find(|(item, _)| item == id)?.1.at(rest),
-            _ => None,
+        if path.is_empty() {
+            Some(self)
+        } else {
+            Some(&self.item(path)?.behavior)
         }
+    }
+
+    pub fn item(&self, path: &[String]) -> Option<&PillMenuItem> {
+        let (id, rest) = path.split_first()?;
+        let Self::Menu(items) = self else {
+            return None;
+        };
+        let item = items.iter().find(|item| item.id == *id)?;
+        if rest.is_empty() {
+            Some(item)
+        } else {
+            item.behavior.item(rest)
+        }
+    }
+
+    /// The component icons of a menu and of those below it.
+    fn icons(&self) -> Vec<&JsFunction> {
+        let Self::Menu(items) = self else {
+            return Vec::new();
+        };
+        let items = items.iter();
+        items
+            .flat_map(|item| item.icon.iter().chain(item.behavior.icons()))
+            .collect()
     }
 }
 
@@ -6821,16 +6850,28 @@ fn validate_pill_behavior(
                         else {
                             continue;
                         };
+                        let icon = parse_component_icon(&item, context)?;
+                        let drawn = if icon.is_none() {
+                            let icon = item.get(js_string!("icon"), context)?;
+                            component_function(&icon, context)?
+                        } else {
+                            None
+                        };
                         items.push(ComposerPillMenuEntry::Item {
                             title: required_plugin_text(&item, "title", context)
                                 .map_err(|_| plugin_error("Plugin button needs menu item title"))?,
-                            icon: parse_component_icon(&item, context)?,
+                            icon,
+                            component_icon: drawn.is_some(),
                             hidden: !optional_button_flag(&item, "visible", true, context)?,
                             disabled: optional_button_flag(&item, "disabled", false, context)?,
                             id: id.clone(),
                             behavior,
                         });
-                        handlers.push((id, handler));
+                        handlers.push(PillMenuItem {
+                            id,
+                            icon: drawn,
+                            behavior: handler,
+                        });
                     }
                     kind => warn_skipped(
                         &format!("plugin button menu entry {id}: unsupported kind {kind:?}"),
@@ -7583,8 +7624,17 @@ fn registration_update(
                     (Some(old), Some(new)) => JsObject::equals(old, new),
                     (old, new) => old.is_none() && new.is_none(),
                 };
+                let old = existing_pill.behavior.icons();
+                let same_menu = !new_behavior || {
+                    let new = pill.behavior.icons();
+                    old.len() == new.len()
+                        && old
+                            .iter()
+                            .zip(new)
+                            .all(|(old, new)| JsObject::equals(old, new))
+                };
                 pill.metadata.icon_revision =
-                    existing_pill.metadata.icon_revision + u64::from(!same_icon);
+                    existing_pill.metadata.icon_revision + u64::from(!same_icon || !same_menu);
                 pill.metadata.pending = existing_pill.metadata.pending;
                 let close = pill.metadata.hidden || pill.metadata.disabled || !same_content;
                 *existing_pill = pill;

@@ -1,5 +1,6 @@
 use crate::{
     State,
+    preferences::ThemeSetting,
     shortcuts::sidebar_workspace_order,
     sidebar_actions,
     state::{ActiveTab, MockOutgoingAction, Page, ShellMenu, ThemePreference, Workspace},
@@ -131,12 +132,9 @@ fn shell_shortcuts_from_composer() {
     );
     press(&mut rt, cmd('F'));
     assert!(rt.state.focus_mode());
-    for expected in [
-        ThemePreference::Light,
-        ThemePreference::Dark,
-        ThemePreference::System,
-    ] {
+    for expected in [ThemeSetting::Zinc, ThemeSetting::Midnight] {
         press(&mut rt, alt('t'));
+        let expected = ThemePreference::Variant(expected);
         assert_eq!(rt.state.theme_preference, expected);
     }
     press(&mut rt, cmd(','));

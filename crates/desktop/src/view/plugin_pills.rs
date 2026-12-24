@@ -102,12 +102,7 @@ fn plugin_pill(key: String, look: Look<'_>, t: &Theme) -> El {
         .role("button")
         .label(look.accessible.to_owned())
         .max_w(160.0)
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .clip_rounded(0.0)
-                .child(look.glyph),
-        );
+        .child(icon_slot(look.glyph));
     if !look.label.is_empty() {
         element.push_child(
             text(look.label.to_owned())
@@ -206,17 +201,14 @@ pub(super) fn component(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Composer,
-    /// The workspace's header, on a window as wide as `compact` tells.
-    Header {
-        compact: bool,
-    },
+    Header,
 }
 
 impl Place {
     fn icon_size(self) -> f32 {
         match self {
             Self::Composer => ICON,
-            Self::Header { .. } => metrics::ICON_MD,
+            Self::Header => metrics::ICON_MD,
         }
     }
 
@@ -224,14 +216,14 @@ impl Place {
     fn panel(self) -> (Placement, f32) {
         match self {
             Self::Composer => (Placement::TopStart, PANEL_GUTTER),
-            Self::Header { .. } => (Placement::BottomEnd, 4.0),
+            Self::Header => (Placement::BottomEnd, 4.0),
         }
     }
 
     fn tooltip(self) -> Placement {
         match self {
             Self::Composer => Placement::Top,
-            Self::Header { .. } => Placement::Bottom,
+            Self::Header => Placement::Bottom,
         }
     }
 }
@@ -244,9 +236,6 @@ fn button_glyph(
     size: f32,
     t: &Theme,
 ) -> El {
-    let drawn = plugin.composer.surfaces.get(&ComposerSurface::Icon {
-        key: contribution.key.clone(),
-    });
     let icon_key = format!("{key}-icon");
     if contribution.pending {
         return spinner(key, state, t);
@@ -255,12 +244,33 @@ fn button_glyph(
         let source = contribution.icon.as_ref();
         return crate::plugin_icons::glyph(state, source, size, t.foreground_muted).key(icon_key);
     }
-    match drawn {
-        Some(Ok(tree)) => component(state, tree, &plugin.plugin_id, &icon_key, t),
+    let surface = ComposerSurface::Icon {
+        key: contribution.key.clone(),
+    };
+    component_glyph(state, plugin, &surface, icon_key, size, t)
+}
+
+fn component_glyph(
+    state: &State,
+    plugin: &PluginRuntimeSnapshot,
+    surface: &ComposerSurface,
+    key: String,
+    size: f32,
+    t: &Theme,
+) -> El {
+    match plugin.composer.surfaces.get(surface) {
+        Some(Ok(tree)) => component(state, tree, &plugin.plugin_id, &key, t),
         Some(Err(_)) => icon(&icons::CIRCLE_ALERT, size).color(t.status_danger),
         None => el().size(size, size),
     }
-    .key(icon_key)
+    .key(key)
+}
+
+fn icon_slot(glyph: El) -> El {
+    el().size(16.0, 16.0)
+        .center()
+        .clip_rounded(0.0)
+        .child(glyph)
 }
 
 /// The panel of the button, when it is the one that is open.
@@ -291,7 +301,7 @@ fn button(
 ) -> El {
     let name = match place {
         Place::Composer => "composer-plugin-pill",
-        Place::Header { .. } => "header-plugin-button",
+        Place::Header => "header-plugin-button",
     };
     let key = format!("{name}-{}-{}", plugin.plugin_id, contribution.id);
     let open = open_button(state, plugin, contribution);
@@ -301,8 +311,7 @@ fn button(
         glyph: button_glyph(state, plugin, contribution, &key, place.icon_size(), t),
         label: match place {
             Place::Composer => contribution.label.as_deref().unwrap_or(&contribution.title),
-            Place::Header { compact: true } => "",
-            Place::Header { compact: false } => contribution.label.as_deref().unwrap_or_default(),
+            Place::Header => contribution.label.as_deref().unwrap_or_default(),
         },
         accessible: &contribution.title,
         disabled,
@@ -311,7 +320,7 @@ fn button(
     };
     let mut trigger = match place {
         Place::Composer => plugin_pill(key.clone(), look, t),
-        Place::Header { compact } => header_button(key.clone(), look, !compact, t),
+        Place::Header => header_button(key.clone(), look, t),
     };
     if !disabled {
         let plugin_id = plugin.plugin_id.clone();
@@ -356,7 +365,7 @@ fn button(
                 .open(open.is_some());
             if open.is_some() {
                 let owner = MenuOwner {
-                    plugin_id: &plugin.plugin_id,
+                    plugin,
                     pill_key: &contribution.key,
                     open: path,
                 };
@@ -382,10 +391,13 @@ fn show_button(state: &mut State, plugin_id: &str, pill_key: &str, path: Vec<Str
     state.show_plugin_pill(plugin_id, surface, None);
 }
 
-/// Closes the menu of a button, also the one of the buttons that do not fit in the header.
-fn close_button_menu(state: &mut State) {
+/// Closes the menu of a button, also the one that lists it for want of room in the header.
+pub(super) fn close_button_menu(state: &mut State) {
     state.close_plugin_pill();
-    if state.open_menu == Some(ShellMenu::PluginHeader) {
+    if matches!(
+        state.open_menu,
+        Some(ShellMenu::PluginHeader | ShellMenu::Workspace)
+    ) {
         set_open_menu(state, None);
     }
 }
@@ -409,17 +421,11 @@ fn header_frame(key: String, label: &str, raised: bool, t: &Theme) -> El {
     }
 }
 
-/// Upstream `ButtonControl` in a header: 26 pt high with a border, its label and chevron only
-/// on a wide window.
-fn header_button(key: String, look: Look<'_>, wide: bool, t: &Theme) -> El {
+/// Upstream `ButtonControl` in a header: 26 pt high with a border.
+fn header_button(key: String, look: Look<'_>, t: &Theme) -> El {
     let mut element = header_frame(key, look.accessible, look.raised, t)
-        .px(if wide { 8.0 } else { 4.0 })
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .clip_rounded(0.0)
-                .child(look.glyph),
-        );
+        .px(8.0)
+        .child(icon_slot(look.glyph));
     if !look.label.is_empty() {
         element.push_child(
             text(look.label.to_owned())
@@ -432,14 +438,36 @@ fn header_button(key: String, look: Look<'_>, wide: bool, t: &Theme) -> El {
     }
     if look.opens {
         element = element.expanded(look.raised);
-        if wide {
-            element.push_child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.foreground_muted));
-        }
+        element.push_child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.foreground_muted));
     }
     if look.disabled {
         return element.disabled(true).opacity(0.5);
     }
     element.focusable(true).hover_fill(t.surface2)
+}
+
+pub(super) type Button<'a> = (&'a PluginRuntimeSnapshot, &'a ComposerPillContribution);
+
+/// The `addHeaderButton` buttons of the workspace on screen.
+fn workspace_buttons(state: &State) -> Vec<Button<'_>> {
+    let plugins = state.plugin_runtime_snapshots.iter();
+    plugins
+        .flat_map(|plugin| plugin.composer_pills.iter().map(move |pill| (plugin, pill)))
+        .filter(|(_, button)| {
+            button.agent().is_none()
+                && !button.hidden
+                && button.workspace_id == state.selected_workspace
+        })
+        .collect()
+}
+
+/// The buttons that a compact header leaves to the workspace's menu.
+pub(super) fn menu_buttons(state: &State, window_width: f32) -> Vec<Button<'_>> {
+    if super::is_compact(window_width) {
+        workspace_buttons(state)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Upstream `PluginHeaderButtons`: the first buttons of the workspace, and the rest in a menu.
@@ -449,25 +477,18 @@ pub(super) fn header(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    let plugins = state.plugin_runtime_snapshots.iter();
-    let buttons: Vec<_> = plugins
-        .flat_map(|plugin| plugin.composer_pills.iter().map(move |pill| (plugin, pill)))
-        .filter(|(_, button)| {
-            button.agent().is_none()
-                && !button.hidden
-                && button.workspace_id == state.selected_workspace
-        })
-        .collect();
-    let compact = super::is_compact(window_width);
+    if super::is_compact(window_width) {
+        return None;
+    }
+    let buttons = workspace_buttons(state);
     let limit = if window_width < 1100.0 { 1 } else { 3 };
     let (shown, rest) = buttons.split_at(limit.min(buttons.len()));
-    let place = Place::Header { compact };
     let mut children: Vec<_> = shown
         .iter()
-        .map(|(plugin, contribution)| button(state, plugin, contribution, place, t, layer))
+        .map(|(plugin, contribution)| button(state, plugin, contribution, Place::Header, t, layer))
         .collect();
     if !rest.is_empty() {
-        children.push(header_more(state, rest, place, t, layer));
+        children.push(header_more(state, rest, t, layer));
     }
     (!children.is_empty()).then(|| {
         row()
@@ -475,26 +496,69 @@ pub(super) fn header(
             .role("toolbar")
             .label(tr(state.settings.lang(), "ワークスペースアクション"))
             .center_y()
-            .gap(if compact { 4.0 } else { 8.0 })
+            .gap(8.0)
             .children(children)
     })
 }
 
-/// The buttons that do not fit. What one of them opens takes the menu's place.
-fn header_more(
-    state: &State,
-    buttons: &[(&PluginRuntimeSnapshot, &ComposerPillContribution)],
-    place: Place,
-    t: &Theme,
-    layer: &mut Vec<El>,
-) -> El {
+/// Whether the `menu` that lists the buttons is open, or something that one of them opened.
+pub(super) fn button_menu_open(state: &State, menu: ShellMenu, buttons: &[Button<'_>]) -> bool {
+    let mut buttons = buttons.iter();
+    state.open_menu == Some(menu)
+        || buttons.any(|(plugin, button)| open_button(state, plugin, button).is_some())
+}
+
+/// A popover that one of the buttons in a menu opened. It takes the menu's place.
+pub(super) struct ButtonPopover<'a> {
+    plugin: &'a PluginRuntimeSnapshot,
+    title: &'a str,
+    open: &'a OpenPill,
+}
+
+pub(super) fn button_popover<'a>(
+    state: &'a State,
+    buttons: &[Button<'a>],
+) -> Option<ButtonPopover<'a>> {
+    buttons.iter().find_map(|&(plugin, button)| {
+        let (open, path) = open_button(state, plugin, button)?;
+        let shown = behavior_at(&button.behavior, path)? == &ComposerPillBehavior::Popover;
+        shown.then_some(ButtonPopover {
+            plugin,
+            title: &button.title,
+            open,
+        })
+    })
+}
+
+impl ButtonPopover<'_> {
+    pub(super) fn build(
+        self,
+        state: &State,
+        key: &str,
+        trigger: El,
+        t: &Theme,
+        layer: &mut Vec<El>,
+    ) -> El {
+        let (open, place) = (Some(self.open), Place::Header);
+        popover(
+            state,
+            self.plugin,
+            open,
+            self.title,
+            key,
+            trigger,
+            place,
+            t,
+            layer,
+        )
+    }
+}
+
+/// The buttons that do not fit.
+fn header_more(state: &State, buttons: &[Button<'_>], t: &Theme, layer: &mut Vec<El>) -> El {
     let key = "header-plugin-more";
     let label = tr(state.settings.lang(), "その他のアクション");
-    let active = buttons.iter().find_map(|(plugin, button)| {
-        let (open, path) = open_button(state, plugin, button)?;
-        Some((plugin, button, open, path))
-    });
-    let open = state.open_menu == Some(ShellMenu::PluginHeader) || active.is_some();
+    let open = button_menu_open(state, ShellMenu::PluginHeader, buttons);
     let trigger = header_frame(key.into(), label, open, t)
         .focusable(true)
         .expanded(open)
@@ -508,23 +572,10 @@ fn header_more(
                 set_open_menu(state, Some(ShellMenu::PluginHeader));
             }
         });
-    if let Some((plugin, button, shown, path)) = active
-        && behavior_at(&button.behavior, path) == Some(&ComposerPillBehavior::Popover)
-    {
-        let title = &button.title;
-        return popover(
-            state,
-            plugin,
-            Some(shown),
-            title,
-            key,
-            trigger,
-            place,
-            t,
-            layer,
-        );
+    if let Some(popover) = button_popover(state, buttons) {
+        return popover.build(state, key, trigger, t, layer);
     }
-    let (placement, gutter) = place.panel();
+    let (placement, gutter) = Place::Header.panel();
     let mut menu = Menu::new(format!("{key}-menu"))
         .label(label)
         .placement(placement)
@@ -533,17 +584,31 @@ fn header_more(
         .max_width(POPOVER_WIDTH.1)
         .trigger(trigger)
         .open(open);
+    for item in button_rows(state, buttons, key, ShellMenu::PluginHeader, t) {
+        menu = menu.item(item);
+    }
+    menu.on_close(close_button_menu)
+        .build(&theme::kit(t.dark), layer)
+}
+
+/// A row of `menu` for each button.
+pub(super) fn button_rows(
+    state: &State,
+    buttons: &[Button<'_>],
+    key: &str,
+    menu: ShellMenu,
+    t: &Theme,
+) -> Vec<MenuItem> {
+    let mut rows = Vec::new();
     for (plugin, button) in buttons {
         let row_key = format!("{key}-{}-{}", plugin.plugin_id, button.id);
-        let glyph = button_glyph(state, plugin, button, &row_key, place.icon_size(), t);
-        let mut item = MenuItem::new(button.title.clone()).key(row_key).lead(
-            el().size(16.0, 16.0)
-                .center()
-                .clip_rounded(0.0)
-                .child(glyph),
-        );
+        let size = Place::Header.icon_size();
+        let glyph = button_glyph(state, plugin, button, &row_key, size, t);
+        let mut item = MenuItem::new(button.title.clone())
+            .key(row_key)
+            .lead(icon_slot(glyph));
         if button.disabled || button.pending {
-            menu = menu.item(item.disabled(true));
+            rows.push(item.disabled(true));
             continue;
         }
         let (plugin_id, pill_key) = (plugin.plugin_id.clone(), button.key.clone());
@@ -558,7 +623,7 @@ fn header_more(
             ComposerPillBehavior::Menu { items } => {
                 let path = open_button(state, plugin, button).map(|(_, path)| path);
                 let owner = MenuOwner {
-                    plugin_id: &plugin.plugin_id,
+                    plugin,
                     pill_key: &button.key,
                     open: path.unwrap_or_default(),
                 };
@@ -576,19 +641,18 @@ fn header_more(
                             show_button(state, &plugin_id, &pill_key, Vec::new());
                         } else if state.open_plugin_pill().is_some() {
                             state.close_plugin_pill();
-                            set_open_menu(state, Some(ShellMenu::PluginHeader));
+                            set_open_menu(state, Some(menu));
                         }
                     })
             }
         };
-        menu = menu.item(item);
+        rows.push(item);
     }
-    menu.on_close(close_button_menu)
-        .build(&theme::kit(t.dark), layer)
+    rows
 }
 
 struct MenuOwner<'a> {
-    plugin_id: &'a str,
+    plugin: &'a PluginRuntimeSnapshot,
     pill_key: &'a str,
     /// The path of the open submenu.
     open: &'a [String],
@@ -605,11 +669,13 @@ fn menu_entries(
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     let mut separate = false;
+    let plugin_id = &owner.plugin.plugin_id;
     for entry in items {
         let ComposerPillMenuEntry::Item {
             id,
             title,
             icon: glyph,
+            component_icon,
             hidden: false,
             disabled,
             behavior,
@@ -623,19 +689,24 @@ fn menu_entries(
         }
         let mut path = parent.to_vec();
         path.push(id.clone());
-        let mut item = MenuItem::new(title.clone()).key(format!(
-            "plugin-pill-item-{}-{}",
-            owner.plugin_id,
-            path.join("/")
-        ));
+        let mut item = MenuItem::new(title.clone())
+            .key(format!("plugin-pill-item-{plugin_id}-{}", path.join("/")));
         if let Some(glyph) = glyph {
             item = item.lead(menu_icon(state, glyph, t));
+        } else if *component_icon {
+            let surface = ComposerSurface::MenuIcon {
+                key: owner.pill_key.to_owned(),
+                path: path.clone(),
+            };
+            let key = format!("plugin-pill-item-icon-{plugin_id}-{}", path.join("/"));
+            let glyph = component_glyph(state, owner.plugin, &surface, key, metrics::ICON_MD, t);
+            item = item.lead(icon_slot(glyph));
         }
         if *disabled {
             entries.push(MenuEntry::item(item.disabled(true)));
             continue;
         }
-        let plugin_id = owner.plugin_id.to_owned();
+        let plugin_id = plugin_id.clone();
         let pill_key = owner.pill_key.to_owned();
         item = match behavior {
             ComposerPillBehavior::Action => item.on_select(move |state: &mut State| {

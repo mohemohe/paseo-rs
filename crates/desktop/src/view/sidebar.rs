@@ -1961,11 +1961,15 @@ fn workspace_row(
                         text(age)
                             .font(type_scale::sm())
                             .color(if selected {
-                                t.foreground
+                                t.foreground_sidebar_selected
                             } else {
                                 t.foreground_extra_muted
                             })
-                            .group_color(t.foreground),
+                            .group_color(if selected {
+                                t.foreground_sidebar_selected
+                            } else {
+                                t.foreground_sidebar_hover
+                            }),
                     )
                     .opacity(if busy { 0.0 } else { 1.0 }),
             );

@@ -28,7 +28,7 @@ pub struct Appearance {
     pub code_font_size: f32,
     pub content_max_width: Option<f32>,
     pub syntax_theme: SyntaxThemeId,
-    /// A plugin's theme, in place of the built-in one.
+    /// Another theme, in place of the two default ones.
     pub palette: Option<Palette>,
 }
 
@@ -46,7 +46,7 @@ impl Appearance {
             code_font_size: settings.code_font_size,
             content_max_width: settings.content_width.max_width(),
             syntax_theme: settings.syntax_theme,
-            palette: settings.plugin_palette,
+            palette: settings.palette,
         }
     }
 
@@ -189,6 +189,9 @@ pub struct Theme {
     pub foreground: Color,
     pub foreground_muted: Color,
     pub foreground_extra_muted: Color,
+    /// The tertiary text on a hovered and on a selected row of the sidebar.
+    pub foreground_sidebar_hover: Color,
+    pub foreground_sidebar_selected: Color,
     /// Rules: the sidebar edge, the header and tab rail bottoms, tables.
     pub border: Color,
     /// Framed controls: the composer, pills, split buttons.
@@ -246,6 +249,8 @@ fn build_light() -> Theme {
         foreground: color("#1a1a1e"),
         foreground_muted: color("#71717a"),
         foreground_extra_muted: color("#a1a1aa"),
+        foreground_sidebar_hover: color("#a1a1aa"),
+        foreground_sidebar_selected: color("#a1a1aa"),
         border: color("#e4e4e7"),
         border_accent: color("#ececf1"),
         border_focus: color("#d0d0d5"),
@@ -291,6 +296,8 @@ fn build_dark() -> Theme {
         foreground: color("#fafafa"),
         foreground_muted: color("#A1A5A4"),
         foreground_extra_muted: color("#717574"),
+        foreground_sidebar_hover: color("#717574"),
+        foreground_sidebar_selected: color("#717574"),
         border: color("#252B2A"),
         border_accent: color("#2F3534"),
         border_focus: color("#424645"),
@@ -317,7 +324,7 @@ fn build_dark() -> Theme {
     }
 }
 
-/// The palette to draw with: the plugin theme in use, else the built-in one for `dark`.
+/// The palette to draw with: the chosen theme's, else the default one for `dark`.
 pub fn theme(dark: bool) -> &'static Theme {
     pick(appearance().palette, dark)
 }

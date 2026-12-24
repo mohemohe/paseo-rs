@@ -7399,7 +7399,7 @@ fn client_slash_commands_submit_locally_and_seed_a_clean_draft() {
 
 #[test]
 fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
-    use crate::completion::{Row, accept, commands_loaded, popup};
+    use crate::completion::{Row, Source, accept, commands_loaded, popup};
     let (mut state, received) = live_state();
     let mut tx = Tx::default();
     state.composer.replace_text("/");
@@ -7418,10 +7418,9 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
     let rows = &popup(&state).unwrap().rows;
     assert_eq!(rows.len(), names.len());
     for name in names {
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, Row::Command(c, _) if c.name == name && c.kind.is_none()))
-        );
+        assert!(rows.iter().any(
+            |row| matches!(row, Row::Command(c, Source::App) if c.name == name && c.kind.is_none())
+        ));
     }
     state.composer.replace_text("use /quit");
     state.composer_changed(&mut tx);

@@ -15,7 +15,7 @@ use rune::{Color, El, Icon, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, t
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
 use super::plugin_controls;
-use crate::completion::{self, Popup, Row};
+use crate::completion::{self, ClientCommand, Popup, Row, Source};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
     UploadStatus,
@@ -539,11 +539,16 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
             };
             (glyph, file.path.clone(), String::new(), String::new(), None)
         }
-        Row::Command(command, plugin) => {
+        Row::Command(command, source) => {
             let skill = command.kind == Some(SlashCommandKind::Skill);
             (
-                if plugin.is_some() {
+                if matches!(source, Source::Plugin(_)) {
                     &icons::PUZZLE
+                } else if *source == Source::App {
+                    match completion::client_command(&command.name) {
+                        Some(ClientCommand::Exit) => &icons::ARCHIVE,
+                        _ => &icons::SQUARE_PEN,
+                    }
                 } else if skill {
                     &icons::SPARKLES
                 } else {
@@ -552,9 +557,10 @@ fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Them
                 format!("/{}", clean(&command.name)),
                 clean(&command.argument_hint),
                 clean(&command.description),
-                match plugin {
-                    Some(plugin) => Some(plugin.as_str()),
-                    None => skill.then(|| tr(lang, "スキル")),
+                match source {
+                    Source::Plugin(plugin) => Some(plugin.as_str()),
+                    Source::App => Some("Paseo"),
+                    Source::Agent => skill.then(|| tr(lang, "スキル")),
                 },
             )
         }

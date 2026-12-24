@@ -192,7 +192,8 @@ pub struct ComposerPillContribution {
     /// The icon is a component, drawn as [`ComposerSurface::Icon`].
     #[serde(default)]
     pub component_icon: bool,
-    /// Counts the updates that gave the icon another component, which is mounted afresh.
+    /// Counts the updates that gave the icon, or one in the menu, another component, which is
+    /// mounted afresh.
     #[serde(default)]
     pub icon_revision: u64,
     pub label: Option<String>,
@@ -229,6 +230,9 @@ pub enum ComposerPillMenuEntry {
         id: String,
         title: String,
         icon: Option<PluginIcon>,
+        /// The icon is a component, drawn as [`ComposerSurface::MenuIcon`].
+        #[serde(default)]
+        component_icon: bool,
         hidden: bool,
         disabled: bool,
         behavior: ComposerPillBehavior,
@@ -245,6 +249,8 @@ pub enum ComposerSurface {
     ItemPopover { id: String },
     /// A pill's component icon, by pill key.
     Icon { key: String },
+    /// The component icon of the menu item at `path`.
+    MenuIcon { key: String, path: Vec<String> },
     /// A pill's popover, or that of the menu item at `path`.
     PillPopover { key: String, path: Vec<String> },
     /// An `addComposerItem` component on the toolbar of a composer of [`PluginComposers`].

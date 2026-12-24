@@ -1550,7 +1550,7 @@ fn color_to_hex(color: Color) -> HexColor {
 /// Derives the terminal's OSC 10/11/12 palette from the active desktop theme.
 pub(crate) fn theme_colors(state: &State) -> TerminalDefaultColors {
     let dark = state.theme_preference.is_dark(true);
-    let t = crate::theme::pick(state.settings.plugin_palette, dark);
+    let t = crate::theme::pick(state.settings.palette, dark);
     let fg = color_to_hex(t.foreground);
     TerminalDefaultColors {
         background: color_to_hex(t.surface0),

@@ -27,6 +27,8 @@ fn a_palette_derives_the_steps_like_upstream() {
             t.foreground_extra_muted,
             t.border_focus,
             t.terminal_black,
+            t.foreground_sidebar_hover,
+            t.foreground_sidebar_selected,
         ]
         .map(|color| color.hex()[..7].to_owned())
     };
@@ -34,14 +36,14 @@ fn a_palette_derives_the_steps_like_upstream() {
         derived(&mocha()),
         [
             "#454857", "#595d6e", "#1e1e2e", "#262736", "#2e2f3e", "#262736", "#2e2f3e", "#767b92",
-            "#55586b", "#45475a",
+            "#55586b", "#45475a", "#767b92", "#767b92",
         ]
     );
     assert_eq!(
         derived(&latte()),
         [
             "#d5d7dd", "#c6c8cf", "#dce0e8", "#ced2da", "#bec2cb", "#e3e5ea", "#dadce2", "#9597a5",
-            "#b3b7c2", "#4c4f69",
+            "#b3b7c2", "#4c4f69", "#7e8191", "#727586",
         ]
     );
     let mut glass = mocha();
@@ -84,7 +86,7 @@ fn a_selected_theme_follows_its_plugin_and_outlives_a_restart() {
     let mut brighter = mocha();
     brighter.colors.accent = Some("#f5c2e7".into());
     running(&mut state, Some(vec![brighter.clone()]));
-    assert_eq!(state.settings.plugin_palette, Some(palette(&brighter)));
+    assert_eq!(state.settings.palette, Some(palette(&brighter)));
 
     // Without the theme the system decides, until the plugin has it again.
     running(&mut state, Some(vec![latte()]));

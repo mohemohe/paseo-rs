@@ -2,6 +2,7 @@
 use super::*;
 use crate::browser::{BrowserState, DEFAULT_PROFILE, normalize_profile};
 use crate::preferences::PullRequestLocation;
+use crate::theme_variants::VARIANTS;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -825,14 +826,15 @@ impl State {
     }
 
     pub(crate) fn cycle_theme_preference(&mut self) {
-        set_theme_preference(
-            self,
-            match self.theme_preference {
-                ThemePreference::Light => ThemePreference::Dark,
-                ThemePreference::Dark => ThemePreference::System,
-                ThemePreference::System | ThemePreference::Plugin { .. } => ThemePreference::Light,
-            },
-        );
+        let first = [
+            ThemePreference::Light,
+            ThemePreference::Dark,
+            ThemePreference::System,
+        ];
+        let variants = VARIANTS.iter().map(|v| ThemePreference::Variant(v.setting));
+        let mut themes = first.into_iter().chain(variants);
+        themes.find(|theme| *theme == self.theme_preference);
+        set_theme_preference(self, themes.next().unwrap_or(ThemePreference::Light));
     }
 
     pub(crate) fn focus_mode(&self) -> bool {
@@ -971,11 +973,14 @@ mod tests {
         for theme in [
             ThemePreference::Dark,
             ThemePreference::System,
-            ThemePreference::Light,
+            ThemePreference::Variant(ThemeSetting::Zinc),
         ] {
             s.cycle_theme_preference();
             assert_eq!(s.theme_preference, theme);
         }
+        set_theme_preference(&mut s, ThemePreference::Variant(ThemeSetting::PureBlack));
+        s.cycle_theme_preference();
+        assert_eq!(s.theme_preference, ThemePreference::Light);
     }
 
     fn seed(path: &Path) {

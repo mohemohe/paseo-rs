@@ -1093,6 +1093,7 @@ static EN: &[(&str, &str)] = &[
     ("パッケージをダウンロード中...", "Downloading packages..."),
     ("パネルはワークスペースの入力を待っています", "Panel is waiting for workspace input"),
     ("ビュー", "View"),
+    ("ピュアブラック", "Pure black"),
     ("ピンク", "Pink"),
     ("ピン留め", "Pin"),
     ("ピン留めした期間をサイドバーの下部に表示します", "Show pinned periods at the bottom of the sidebar"),

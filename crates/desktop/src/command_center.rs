@@ -6,10 +6,12 @@
 use crate::i18n::{Lang, tr, trf};
 use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_themes;
+use crate::preferences::ThemeSetting;
 use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
 use crate::state::{HistoryEntry, Page, State, Workspace, select_agent};
+use crate::theme_variants::VARIANTS;
 use crate::{composer, plugin_shortcuts, sidebar_actions};
 use rune::{TextEdit, Tx};
 use std::cmp::Reverse;
@@ -613,6 +615,10 @@ fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
             (ThemePreference::System, tr(lang, "システム"), "system"),
         ]
         .into_iter()
+        .chain(VARIANTS.iter().map(|variant| {
+            let theme = ThemePreference::Variant(variant.setting);
+            (theme, tr(lang, variant.label), variant.setting.as_str())
+        }))
         .map(|(theme, label, id)| CommandAction {
             id: format!("theme-{id}"),
             label: label.into(),
@@ -620,6 +626,8 @@ fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
                 ThemePreference::Light => &["light"],
                 ThemePreference::Dark => &["dark"],
                 ThemePreference::System => &["system", "auto"],
+                ThemePreference::Variant(ThemeSetting::PureBlack) => &["pureBlack", "dark"],
+                ThemePreference::Variant(_) => &["dark"],
                 ThemePreference::Plugin { .. } => &[],
             },
             always_visible: true,
@@ -1682,7 +1690,7 @@ mod tests {
                 && action.kind == ActionKind::Theme(state.theme_preference)
         )));
         state.command_center.as_mut().unwrap().query = TextEdit::new("dark");
-        assert_eq!(command_results(&state).len(), 1);
+        assert_eq!(command_results(&state).len(), 1 + VARIANTS.len());
         choose(&mut state, "theme-dark");
         assert_eq!(state.theme_preference, ThemePreference::Dark);
         assert!(state.command_center.is_none());

@@ -413,6 +413,8 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
+    /// One of `theme_variants::VARIANTS`, all of them dark.
+    Variant(ThemeSetting),
     /// The palette is the one in the settings.
     Plugin {
         dark: bool,
@@ -425,7 +427,7 @@ impl ThemePreference {
         match self {
             Self::System => system_dark,
             Self::Light => false,
-            Self::Dark => true,
+            Self::Dark | Self::Variant(_) => true,
             Self::Plugin { dark } => dark,
         }
     }
@@ -9014,6 +9016,7 @@ pub(crate) fn set_theme_preference(state: &mut State, preference: ThemePreferenc
             ThemePreference::System => ThemeSetting::Auto,
             ThemePreference::Light => ThemeSetting::Light,
             ThemePreference::Dark => ThemeSetting::Dark,
+            ThemePreference::Variant(variant) => variant,
             ThemePreference::Plugin { .. } => ThemeSetting::Plugin,
         };
     });
@@ -9025,10 +9028,11 @@ fn sync_theme(state: &mut State) {
         ThemeSetting::Light => ThemePreference::Light,
         ThemeSetting::Dark => ThemePreference::Dark,
         // Without the theme the system decides, and the setting stays for when it is back.
-        ThemeSetting::Plugin => match state.settings.plugin_palette {
+        ThemeSetting::Plugin => match state.settings.palette {
             Some(palette) => ThemePreference::Plugin { dark: palette.dark },
             None => ThemePreference::System,
         },
+        variant => ThemePreference::Variant(variant),
     };
 }
 

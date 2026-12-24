@@ -735,7 +735,7 @@ macro_rules! setting_enum {
                 }
             }
 
-            fn as_str(self) -> &'static str {
+            pub(crate) fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $wire),+ }
             }
         }
@@ -776,7 +776,7 @@ impl SidebarRowItems {
     }
 }
 
-setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark", Plugin => "plugin");
+setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark", Zinc => "zinc", Midnight => "midnight", Claude => "claude", Ghostty => "ghostty", Nikus => "nikus", PureBlack => "pureBlack", Plugin => "plugin");
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External => "external");
@@ -1086,8 +1086,8 @@ pub struct AppSettings {
     pub(crate) plugin_theme_id: Option<String>,
     /// It as it was last applied.
     pub(crate) plugin_theme_snapshot: Option<PluginThemeSnapshot>,
-    /// Its palette, which `sanitize` builds.
-    pub(crate) plugin_palette: Option<Palette>,
+    /// The palette in place of the two default ones, which `sanitize` builds.
+    pub(crate) palette: Option<Palette>,
     pub ui_base_font_size: f32,
     pub content_font_size: f32,
     pub code_font_size: f32,
@@ -1145,7 +1145,7 @@ impl AppSettings {
             theme: ThemeSetting::parse(&v["theme"]),
             plugin_theme_id: v["pluginThemeId"].as_str().map(str::to_owned),
             plugin_theme_snapshot: PluginThemeSnapshot::deserialize(&v["pluginThemeSnapshot"]).ok(),
-            plugin_palette: None,
+            palette: None,
             ui_base_font_size: v["uiBaseFontSize"].as_f64().unwrap_or(14.) as f32,
             content_font_size: v["contentFontSize"].as_f64().unwrap_or(15.) as f32,
             code_font_size: v["codeFontSize"].as_f64().unwrap_or(12.) as f32,
@@ -1276,7 +1276,9 @@ impl AppSettings {
             self.plugin_theme_snapshot = None;
         }
         let theme = self.plugin_theme_snapshot.as_ref();
-        self.plugin_palette = theme.map(|theme| plugin_themes::palette(&theme.contribution));
+        self.palette = theme
+            .map(|theme| plugin_themes::palette(&theme.contribution))
+            .or_else(|| crate::theme_variants::palette(self.theme));
     }
 
     /// Stores the shown rows' order. Rows that are not available now, such as those of a plugin

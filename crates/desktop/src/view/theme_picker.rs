@@ -7,6 +7,7 @@ use crate::i18n::tr;
 use crate::plugin_themes;
 use crate::state::{State, ThemePreference, set_theme_preference};
 use crate::theme::{Theme, built_in, type_scale};
+use crate::theme_variants::{self, VARIANTS};
 
 const GAP: f32 = 8.0;
 
@@ -18,9 +19,18 @@ pub(super) fn theme_picker(state: &State, key: &'static str, compact: bool, t: &
         (ThemePreference::Dark, "dark", "ダーク"),
     ]
     .into_iter()
+    .chain(VARIANTS.iter().map(|variant| {
+        let choice = ThemePreference::Variant(variant.setting);
+        (choice, variant.setting.as_str(), variant.label)
+    }))
     .map(|(choice, slug, label)| {
         let preview = match choice {
             ThemePreference::System => system_preview(),
+            ThemePreference::Variant(variant) => {
+                let palette = theme_variants::palette(variant);
+                let t = palette.as_deref().unwrap_or(built_in(true));
+                frame().child(preview(t))
+            }
             choice => frame().child(preview(built_in(choice.is_dark(true)))),
         };
         let selected = state.theme_preference == choice;

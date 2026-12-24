@@ -23,6 +23,8 @@ pub struct ComposerMount {
     pub agent_id: Option<String>,
     /// The plugin and its open [`ComposerSurface::ItemPopover`] or `PillPopover`.
     pub popover: Option<(String, ComposerSurface)>,
+    /// The plugin and its open menu, as the `PillPopover` at the path of its open submenu.
+    pub menu: Option<(String, ComposerSurface)>,
     /// The composer whose toolbar shows the plugins' items, by its id.
     pub toolbar: Option<String>,
     /// The New workspace screen that shows the plugins' items, by its target.
@@ -129,6 +131,38 @@ pub(crate) fn behavior_at<'a>(
     })
 }
 
+/// The paths of the items with a component icon that a menu shows while its submenu at `open` is
+/// open.
+pub(crate) fn menu_icons(behavior: &ComposerPillBehavior, open: &[String]) -> Vec<Vec<String>> {
+    let ComposerPillBehavior::Menu { items } = behavior else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in items {
+        if let ComposerPillMenuEntry::Item {
+            id,
+            component_icon,
+            hidden: false,
+            behavior,
+            ..
+        } = entry
+        {
+            paths.extend(component_icon.then(|| vec![id.clone()]));
+            if open.first() == Some(id) {
+                paths.extend(
+                    menu_icons(behavior, &open[1..])
+                        .into_iter()
+                        .map(|mut path| {
+                            path.insert(0, id.clone());
+                            path
+                        }),
+                );
+            }
+        }
+    }
+    paths
+}
+
 impl State {
     /// The open plugin pill, while its workspace and agent are still the visible ones.
     pub(crate) fn open_plugin_pill(&self) -> Option<&OpenPill> {
@@ -208,10 +242,14 @@ impl State {
         {
             mount.workspace_id.clone_from(&workspace.id);
             mount.agent_id = self.selected_agent().map(|agent| agent.id.clone());
-            mount.popover = self
-                .open_plugin_pill()
-                .filter(|open| self.open_pill_popover(open) == Some(true))
-                .map(|open| (open.plugin_id.clone(), open.surface.clone()));
+            if let Some(open) = self.open_plugin_pill() {
+                let surface = Some((open.plugin_id.clone(), open.surface.clone()));
+                match self.open_pill_popover(open) {
+                    Some(true) => mount.popover = surface,
+                    Some(false) => mount.menu = surface,
+                    None => {}
+                }
+            }
         }
         let mut sent = self.plugin_pills.sent.borrow_mut();
         if *sent != mount

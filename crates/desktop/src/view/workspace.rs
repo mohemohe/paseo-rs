@@ -1609,7 +1609,8 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
                     .truncate(),
             );
         }
-        bar.push_child(workspace_menu(state, workspace, t, kit, layer));
+        let buttons = super::plugin_pills::menu_buttons(state, chrome.window_width);
+        bar.push_child(workspace_menu(state, workspace, &buttons, t, kit, layer));
         bar.push_child(spacer());
         if let Some(plugins) = super::plugin_pills::header(state, chrome.window_width, t, layer) {
             bar.push_child(plugins);
@@ -1649,11 +1650,13 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
 fn workspace_menu(
     state: &State,
     workspace: &Workspace,
+    buttons: &[super::plugin_pills::Button<'_>],
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
+    use super::plugin_pills::{button_menu_open, button_popover, button_rows, close_button_menu};
     use crate::sidebar_actions::{archived_menu, open_history_entry};
     use crate::state::HistoryState;
     let workspace_id = workspace.id.clone();
@@ -1685,7 +1688,7 @@ fn workspace_menu(
         HistoryState::Failed(message) => disabled(message),
         _ => disabled(tr(lang, "読み込み中...")),
     };
-    let open = state.open_menu == Some(ShellMenu::Workspace);
+    let open = button_menu_open(state, ShellMenu::Workspace, buttons);
     let path = workspace.path.clone();
     let trigger = icon_button(
         "workspace-menu-button",
@@ -1699,22 +1702,35 @@ fn workspace_menu(
     .expanded(open)
     .on_press(move |state: &mut State| {
         state.history_controls.archived_workspace = None;
-        toggle_menu(state, ShellMenu::Workspace);
+        if open {
+            close_button_menu(state);
+        } else {
+            set_open_menu(state, Some(ShellMenu::Workspace));
+        }
     });
+    if let Some(popover) = button_popover(state, buttons) {
+        return popover.build(state, "workspace-menu", trigger, t, layer);
+    }
     let mut menu = Menu::new("workspace-menu")
         .label(tr(lang, "ワークスペースアクション"))
         .trigger(trigger)
         .open(open)
-        .min_width(220.0)
-        .item(
-            MenuItem::new(tr(lang, "ワークスペースパスをコピー"))
-                .key("workspace-menu-copy-path")
-                .icon(&icons::COPY)
-                .on_select_tx(move |state: &mut State, tx: &mut Tx| {
-                    tx.copy(path.clone());
-                    set_open_menu(state, None);
-                }),
-        );
+        .min_width(220.0);
+    for item in button_rows(state, buttons, "workspace-menu", ShellMenu::Workspace, t) {
+        menu = menu.item(item);
+    }
+    if !buttons.is_empty() {
+        menu = menu.separator();
+    }
+    menu = menu.item(
+        MenuItem::new(tr(lang, "ワークスペースパスをコピー"))
+            .key("workspace-menu-copy-path")
+            .icon(&icons::COPY)
+            .on_select_tx(move |state: &mut State, tx: &mut Tx| {
+                tx.copy(path.clone());
+                set_open_menu(state, None);
+            }),
+    );
     if let Some(branch) = crate::sidebar_rows::copyable_branch(workspace).map(str::to_owned) {
         menu = menu.item(
             MenuItem::new(tr(lang, "ブランチ名をコピー"))
@@ -1766,7 +1782,7 @@ fn workspace_menu(
                 s.toggle_focus_mode();
             }),
     )
-    .on_close(|state: &mut State| set_open_menu(state, None))
+    .on_close(close_button_menu)
     .build(kit, layer)
 }
 

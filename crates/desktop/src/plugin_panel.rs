@@ -26,7 +26,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::file_panels::{FilePanelMount, FilePanelMounts, FilePanelsSnapshot, FileTabUpdate};
 use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
-use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
+use crate::plugin_composer::{self, ComposerMount, ComposerSnapshot, PluginComposerEvent};
 use crate::plugin_composers::PluginComposerCall;
 use crate::plugin_shortcuts::PluginShortcuts;
 use crate::plugin_sidebar_view::{self, SidebarViewEvent, SidebarViewMount};
@@ -1013,6 +1013,7 @@ impl SupervisorState {
                                 .collect();
                             entry.unmount_composer(|surface| match surface {
                                 ComposerSurface::Icon { key }
+                                | ComposerSurface::MenuIcon { key, .. }
                                 | ComposerSurface::PillPopover { key, .. } => kept.contains(key),
                                 _ => false,
                             });
@@ -1599,6 +1600,16 @@ impl SupervisorState {
                     key: pill.key.clone(),
                 }),
         );
+        if let Some((plugin, ComposerSurface::PillPopover { key, path })) = &mount.menu
+            && plugin == plugin_id
+            && let Some(pill) = pills.iter().find(|pill| pill.key == *key && !pill.hidden)
+        {
+            let icons = plugin_composer::menu_icons(&pill.behavior, path);
+            wanted.extend(icons.into_iter().map(|path| ComposerSurface::MenuIcon {
+                key: key.clone(),
+                path,
+            }));
+        }
         wanted.extend(
             mount
                 .popover
@@ -1621,7 +1632,7 @@ impl SupervisorState {
             .collect();
         changed |= entry.unmount_composer(|surface| {
             let replaced =
-                matches!(surface, ComposerSurface::Icon { key } if new_icons.contains(key));
+                matches!(surface, ComposerSurface::Icon { key } | ComposerSurface::MenuIcon { key, .. } if new_icons.contains(key));
             wanted.contains(surface) && !replaced
         });
         let Some(runtime) = entry.runtime.as_ref() else {
@@ -1632,8 +1643,9 @@ impl SupervisorState {
                 continue;
             }
             let mut input = input.clone();
-            if let ComposerSurface::Icon { key } | ComposerSurface::PillPopover { key, .. } =
-                &surface
+            if let ComposerSurface::Icon { key }
+            | ComposerSurface::MenuIcon { key, .. }
+            | ComposerSurface::PillPopover { key, .. } = &surface
                 && headers.contains(key)
             {
                 input.agent_id = None;

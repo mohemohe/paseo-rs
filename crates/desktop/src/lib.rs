@@ -94,6 +94,7 @@ mod terminal_links;
 #[doc(hidden)]
 pub mod test_support;
 pub mod theme;
+mod theme_variants;
 pub mod timeline;
 pub mod timeline_cache;
 mod timeline_images;

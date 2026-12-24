@@ -626,3 +626,64 @@ fn header_buttons_belong_to_a_workspace() {
     };
     assert!(runtime.drain_events().contains(&closed));
 }
+
+#[test]
+fn menu_items_draw_component_icons() {
+    let runtime = start(
+        r#"import { createElement } from "react";
+        const icon = (name) => ({ context, agentId, size, color }) =>
+            [name, context, agentId, size, typeof color].join(" ");
+        const press = { kind: "action", onPress() {} };
+        const menu = (drawn) => ({ kind: "menu", items: [
+            { kind: "item", id: "named", title: "Named", icon: "Check", behavior: press },
+            { kind: "item", id: "more", title: "More", behavior: { kind: "menu", items: [
+                { kind: "item", id: "drawn", title: "Drawn", icon: drawn, behavior: press },
+            ] } },
+        ] });
+        export default client => {
+            const registration = client.addComposerPill({
+                id: "pill", agentId: "agent-1", workspaceId: "workspace-1",
+                button: { title: "Pill", icon: "Clock", behavior: menu(icon("first")) },
+            });
+            const item = (id, patch) => client.addCommandCenterItem({ id, title: id,
+                onSelect: () => registration.update(patch) });
+            item("label", { label: "x" });
+            item("menu", { behavior: menu(icon("second")) });
+            return () => {};
+        }"#,
+    );
+    let first = pill(&runtime);
+    let surface = |path: &[&str]| ComposerSurface::MenuIcon {
+        key: first.key.clone(),
+        path: path.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let ComposerPillBehavior::Menu { items } = &first.behavior else {
+        panic!("menu")
+    };
+    assert!(matches!(
+        &items[0],
+        ComposerPillMenuEntry::Item {
+            icon: Some(_),
+            component_icon: false,
+            ..
+        }
+    ));
+    let drawn = surface(&["more", "drawn"]);
+    let shown = || text(&runtime.render_composer_surface(&drawn, input()).unwrap());
+    assert_eq!(shown(), "first agent agent-1 16 string");
+    for path in [&["named"][..], &["more"], &["gone"]] {
+        assert!(
+            runtime
+                .render_composer_surface(&surface(path), input())
+                .is_err()
+        );
+    }
+    let update = |id: &str| {
+        runtime
+            .select_command_center_item(id, &Default::default())
+            .unwrap();
+        pill(&runtime).icon_revision
+    };
+    assert_eq!(update("label"), first.icon_revision);
+    assert_eq!(update("menu"), first.icon_revision + 1);
+}
