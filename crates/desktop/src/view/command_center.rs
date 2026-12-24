@@ -274,9 +274,9 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                 ActionKind::Settings => builtin(&icons::SETTINGS),
                 ActionKind::Sidebar => builtin(&icons::PANEL_LEFT),
                 ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => builtin(&icons::BOT),
-                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => {
-                    builtin(&icons::SETTINGS_2)
-                }
+                ActionKind::Sublist(Sublist::Themes)
+                | ActionKind::Theme(_)
+                | ActionKind::PluginTheme(_) => builtin(&icons::SETTINGS_2),
                 ActionKind::Sublist(Sublist::Files) => builtin(&icons::SEARCH),
                 ActionKind::File(_) => builtin(&icons::FILE),
                 ActionKind::Workspace(kind) => match kind {

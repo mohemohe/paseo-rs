@@ -5,6 +5,7 @@
 
 use crate::i18n::{Lang, tr, trf};
 use crate::import_session::{self, ImportSessionSource};
+use crate::plugin_themes;
 use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
@@ -298,6 +299,8 @@ pub(crate) enum ActionKind {
     Sidebar,
     Sublist(Sublist),
     Theme(ThemePreference),
+    /// A plugin's, by its id.
+    PluginTheme(String),
     Model(String),
     File(String),
     Workspace(WorkspaceAction),
@@ -617,11 +620,24 @@ fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
                 ThemePreference::Light => &["light"],
                 ThemePreference::Dark => &["dark"],
                 ThemePreference::System => &["system", "auto"],
+                ThemePreference::Plugin { .. } => &[],
             },
             always_visible: true,
             checked: Some(state.theme_preference == theme),
             kind: ActionKind::Theme(theme),
         })
+        .chain(
+            plugin_themes::options(state)
+                .into_iter()
+                .map(|theme| CommandAction {
+                    id: format!("theme-{}", theme.id),
+                    label: theme.contribution.name,
+                    keywords: &[],
+                    always_visible: true,
+                    checked: Some(plugin_themes::selected(state) == Some(theme.id.as_str())),
+                    kind: ActionKind::PluginTheme(theme.id),
+                }),
+        )
         .collect(),
         Sublist::Models => {
             let Some(view) = selectable_models(state) else {
@@ -798,6 +814,7 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
             ActionKind::Sidebar => crate::state::toggle_sidebar(state),
             ActionKind::Workspace(kind) => run_workspace_action(state, kind, tx),
             ActionKind::Theme(theme) => crate::state::set_theme_preference(state, *theme),
+            ActionKind::PluginTheme(id) => plugin_themes::select(state, id),
             ActionKind::Model(id) => {
                 composer::apply_change(state, composer::ConfigChange::Model(Some(id.clone())))
             }
@@ -1402,15 +1419,7 @@ mod tests {
         state
             .plugin_runtime_snapshots
             .push(crate::state::PluginRuntimeSnapshot {
-                sidebar_items: Vec::new(),
-                row_badges: Vec::new(),
                 plugin_id: plugin_id.clone(),
-                error: None,
-                last_shutdown_cleanup_invoked: false,
-                timeline_transformers: Vec::new(),
-                timeline_renderers: Vec::new(),
-                panels: vec![],
-                diagnostics: vec![],
                 command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {
                     id: "inspect".into(),
                     title: "Inspect counter".into(),
@@ -1419,12 +1428,7 @@ mod tests {
                     action: None,
                     keywords: Vec::new(),
                 }],
-                attachment_sources: vec![],
-                composer_pills: vec![],
-                composer: Default::default(),
-                file_panels: Default::default(),
-                timeline: Default::default(),
-                shortcuts: Default::default(),
+                ..Default::default()
             });
         toggle_command_center(&mut state);
         let listed = |state: &State| {

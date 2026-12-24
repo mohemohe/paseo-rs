@@ -1023,24 +1023,11 @@ pub(crate) fn scene(state: &mut State) {
     let key = (panel.id.clone(), tab.tab_id());
     state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
         plugin_id: "markdown-panel".into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: BTreeMap::new(),
-        panels: Vec::new(),
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
         file_panels: FilePanelsSnapshot {
             panels: vec![panel],
             trees: BTreeMap::from([(key, Ok(Arc::new(tree)))]),
         },
+        ..Default::default()
     }];
 }
 

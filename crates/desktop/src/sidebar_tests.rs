@@ -300,7 +300,6 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
         shortcuts: Default::default(),
     });
     state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
         row_badges: vec![PluginRowBadgeSnapshot {
             item: PluginWorkspaceRowBadgeItem {
                 id: "state".into(),
@@ -314,19 +313,7 @@ fn plugin_row_badges_follow_their_host_and_their_toggle() {
             .into(),
         }],
         plugin_id: "status".into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: Default::default(),
-        panels: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
     let mut rt = runtime(state);
     let key = "workspace-ws-paseo-plugin-status-state-0";

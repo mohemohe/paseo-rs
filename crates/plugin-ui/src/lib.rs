@@ -39,6 +39,7 @@ mod shortcuts;
 mod shortcuts_tests;
 #[cfg(test)]
 mod tests;
+mod themes;
 mod timeline_transform;
 mod timers;
 mod translations;
@@ -47,6 +48,7 @@ mod types;
 pub use bundle::ClientPluginBundle;
 pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
 pub use schema::PluginSchemaShape;
+pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};
 pub use timeline_transform::{
     TimelineTransformInput, TimelineTransformerContribution, TransformedTimelineItem,
 };

@@ -305,21 +305,8 @@ fn plugin(state: &State, tree: Arc<NeutralUiTree>) -> PluginRuntimeSnapshot {
     }
     PluginRuntimeSnapshot {
         plugin_id: PLUGIN.into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: BTreeMap::new(),
-        panels: Vec::new(),
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        composer_pills: Vec::new(),
         composer,
-        file_panels: Default::default(),
+        ..Default::default()
     }
 }
 

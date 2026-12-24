@@ -435,6 +435,8 @@ pub struct PluginContributions {
     pub timeline_renderers: Vec<TimelineRendererRegistration>,
     #[serde(default)]
     pub timeline_transformers: Vec<crate::TimelineTransformerContribution>,
+    #[serde(default)]
+    pub themes: Vec<crate::PluginThemeContribution>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     #[serde(default)]

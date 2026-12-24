@@ -1,9 +1,7 @@
 use super::{card, page, section, setting_row};
 use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{AppSettings, ContentWidth, SyntaxThemeId, sanitize_font_family};
-use crate::state::{
-    AppearanceDrafts, State, ThemePreference, set_theme_preference, update_settings,
-};
+use crate::state::{AppearanceDrafts, State, update_settings};
 use crate::theme::{self, Theme, type_scale};
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{
@@ -64,32 +62,12 @@ fn segments<T: Copy + Eq + 'static>(
 pub(super) fn appearance_page(
     state: &State,
     t: &Theme,
-    system_dark: bool,
+    compact: bool,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
-    let effective = if state.theme_preference.is_dark(system_dark) {
-        tr(lang, "ダーク")
-    } else {
-        tr(lang, "ライト")
-    };
-    let hint = match state.theme_preference {
-        ThemePreference::System => trf(lang, "システムの外観に従います（現在: {0}）", &[effective]),
-        _ => trf(lang, "{0}テーマで表示します", &[effective]),
-    };
-    let themes = segments(
-        "settings-theme",
-        tr(lang, "テーマ"),
-        state.theme_preference,
-        [
-            (ThemePreference::System, "system", tr(lang, "システム")),
-            (ThemePreference::Light, "light", tr(lang, "ライト")),
-            (ThemePreference::Dark, "dark", tr(lang, "ダーク")),
-        ],
-        set_theme_preference,
-        t,
-    );
+    let themes = super::super::theme_picker::theme_picker(state, "settings-theme", compact, t);
     let widths = segments(
         "settings-content-width",
         tr(lang, "コンテンツ幅"),
@@ -113,7 +91,7 @@ pub(super) fn appearance_page(
         .child(group(
             "theme",
             tr(lang, "テーマ"),
-            vec![setting_row(tr(lang, "テーマ"), Some(hint), Some(themes), t)],
+            vec![el().w_full().padding(8.0).child(themes)],
         ))
         .child(group(
             "fonts",

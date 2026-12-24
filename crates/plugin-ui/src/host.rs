@@ -124,6 +124,7 @@ pub(crate) enum RegistrationKind {
     NewWorkspaceItem,
     ChatFooterItem,
     FilePanel,
+    Theme,
     Action,
     Keybinding,
     Generic,
@@ -150,6 +151,7 @@ impl RegistrationKind {
             Self::NewWorkspaceItem => "New workspace item",
             Self::ChatFooterItem => "chat footer item",
             Self::FilePanel => "file panel",
+            Self::Theme => "theme",
             Self::Action => "action",
             Self::Keybinding => "keybinding",
             Self::Generic => "contribution",
@@ -453,6 +455,7 @@ pub(crate) struct PluginClientHostState {
     pub slash_commands: BTreeMap<u64, SlashCommandRegistration>,
     pub timeline_transformers: BTreeMap<u64, crate::timeline_transform::TimelineTransformer>,
     pub timeline_projector: Option<JsObject>,
+    pub themes: BTreeMap<u64, crate::PluginThemeContribution>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
     pub composer_pills: BTreeMap<String, ComposerPillRegistration>,
     pub composer_pill_items: BTreeMap<u64, ComponentRegistration<crate::PluginComposerPillItem>>,
@@ -541,6 +544,7 @@ impl PluginClientHostState {
             slash_commands: BTreeMap::new(),
             timeline_transformers: BTreeMap::new(),
             timeline_projector: None,
+            themes: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
             composer_pills: BTreeMap::new(),
             composer_pill_items: BTreeMap::new(),
@@ -634,6 +638,7 @@ impl PluginClientHostState {
                 .values()
                 .map(|transformer| transformer.metadata.clone())
                 .collect(),
+            themes: self.themes.values().cloned().collect(),
             workspace_panels: self
                 .workspace_panels
                 .values()
@@ -805,6 +810,7 @@ impl PluginClientHostState {
         self.keybindings.clear();
         self.slash_commands.clear();
         self.timeline_transformers.clear();
+        self.themes.clear();
         self.attachment_sources.clear();
         self.composer_pills.clear();
         self.composer_pill_items.clear();
@@ -5214,15 +5220,6 @@ fn add_header_button(
     Ok(registration_object(registration_id, context).into())
 }
 
-fn add_theme(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let source = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("addTheme expects a registration object"))?;
-    let _ = required_string(&source, "id", context)?;
-    register_generic_contribution(_this, args, context)
-}
-
 fn workspace_layout_state(context: &mut Context) -> JsResult<JsValue> {
     let panes = JsArray::new(context)?;
     let tabs = JsArray::new(context)?;
@@ -5733,7 +5730,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         ("addSurface", add_surface),
         ("addSidebarItem", add_sidebar_item),
         ("addHeaderButton", add_header_button),
-        ("addTheme", add_theme),
+        ("addTheme", crate::themes::add_theme),
         ("addKeybinding", crate::shortcuts::add_keybinding),
         (
             "addTimelineTransformer",
@@ -5972,6 +5969,15 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             }
             continue;
         }
+        if kind == RegistrationKind::Theme {
+            let theme = handle.0.borrow().themes.get(&id).cloned();
+            let Some(mut theme) = theme else {
+                continue;
+            };
+            relabel(&source, "name", &mut theme.name, context)?;
+            handle.0.borrow_mut().themes.insert(id, theme);
+            continue;
+        }
         let mut texts = Vec::new();
         for field in ["title", "pickerTitle", "searchPlaceholder"] {
             let mut text = String::new();
@@ -6054,6 +6060,7 @@ pub(crate) fn relabel_contributions(context: &mut Context) -> JsResult<()> {
             | RegistrationKind::Keybinding
             | RegistrationKind::SlashCommand
             | RegistrationKind::TimelineTransformer
+            | RegistrationKind::Theme
             | RegistrationKind::Generic => None,
         };
         if let (Some(title), Some(text)) = (title, texts.next().filter(|text| !text.is_empty())) {
@@ -6951,6 +6958,7 @@ pub(crate) fn ensure_unique_contribution(
             let mut transformers = state.timeline_transformers.values();
             transformers.any(|transformer| transformer.id == id)
         }
+        RegistrationKind::Theme => state.themes.values().any(|theme| theme.id == id),
         RegistrationKind::ComposerPill
         | RegistrationKind::Action
         | RegistrationKind::Keybinding
@@ -7335,6 +7343,9 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         RegistrationKind::TimelineTransformer => {
             state.timeline_transformers.remove(&id);
         }
+        RegistrationKind::Theme => {
+            state.themes.remove(&id);
+        }
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.remove(&id);
         }
@@ -7490,6 +7501,7 @@ fn registration_update(
         | RegistrationKind::Keybinding
         | RegistrationKind::SlashCommand
         | RegistrationKind::TimelineTransformer
+        | RegistrationKind::Theme
         | RegistrationKind::FilePanel => {
             return Err(type_error("surface registrations only support removal"));
         }

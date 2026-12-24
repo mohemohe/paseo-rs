@@ -28,6 +28,8 @@ pub struct Appearance {
     pub code_font_size: f32,
     pub content_max_width: Option<f32>,
     pub syntax_theme: SyntaxThemeId,
+    /// A plugin's theme, in place of the built-in one.
+    pub palette: Option<Palette>,
 }
 
 impl Default for Appearance {
@@ -44,6 +46,7 @@ impl Appearance {
             code_font_size: settings.code_font_size,
             content_max_width: settings.content_width.max_width(),
             syntax_theme: settings.syntax_theme,
+            palette: settings.plugin_palette,
         }
     }
 
@@ -54,7 +57,34 @@ impl Appearance {
         self.code_font_size.to_bits().hash(&mut hash);
         self.content_max_width.map(f32::to_bits).hash(&mut hash);
         (self.syntax_theme as u8).hash(&mut hash);
+        self.palette.hash(&mut hash);
         hash.finish()
+    }
+}
+
+/// A palette built at run time, which is the same one only while it is the same place in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette(pub(crate) &'static Theme);
+
+impl PartialEq for Palette {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Palette {}
+
+impl Hash for Palette {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
+
+impl std::ops::Deref for Palette {
+    type Target = Theme;
+
+    fn deref(&self) -> &Theme {
+        self.0
     }
 }
 
@@ -81,6 +111,7 @@ pub fn appearance_revision() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginTheme {
     dark: bool,
+    palette: Option<Palette>,
     base: u32,
     content: u32,
     code: u32,
@@ -96,6 +127,7 @@ impl PluginTheme {
     pub(crate) fn new(dark: bool, a: Appearance) -> Self {
         Self {
             dark,
+            palette: a.palette,
             base: a.ui_base_font_size.round() as u32,
             content: a.content_font_size.round() as u32,
             code: a.code_font_size.round() as u32,
@@ -103,7 +135,7 @@ impl PluginTheme {
     }
 
     pub(crate) fn panel_theme(self) -> paseo_plugin_ui::PanelTheme {
-        let t = theme(self.dark);
+        let t = pick(self.palette, self.dark);
         let colors = [
             ("surface0", t.surface0),
             ("surface1", t.surface1),
@@ -186,6 +218,9 @@ pub struct Theme {
     pub diff_deletion: Color,
     /// Icon-button hover highlight.
     pub interaction_highlight: Color,
+    /// The terminal's black and bright black.
+    pub terminal_black: Color,
+    pub terminal_bright_black: Color,
 }
 
 fn color(value: &str) -> Color {
@@ -232,6 +267,8 @@ fn build_light() -> Theme {
         diff_addition: color("#15803d"),
         diff_deletion: color("#b91c1c"),
         interaction_highlight: Color::BLACK.alpha(0.06),
+        terminal_black: color("#1a1a1e"),
+        terminal_bright_black: color("#3f3f46"),
     }
 }
 
@@ -275,11 +312,24 @@ fn build_dark() -> Theme {
         diff_addition: color("#4ade80"),
         diff_deletion: color("#ef4444"),
         interaction_highlight: Color::WHITE.alpha(0.08),
+        terminal_black: color("#141716"),
+        terminal_bright_black: color("#434645"),
     }
 }
 
-/// The palette for the system appearance.
+/// The palette to draw with: the plugin theme in use, else the built-in one for `dark`.
 pub fn theme(dark: bool) -> &'static Theme {
+    pick(appearance().palette, dark)
+}
+
+pub(crate) fn pick(palette: Option<Palette>, dark: bool) -> &'static Theme {
+    match palette {
+        Some(Palette(theme)) if theme.dark == dark => theme,
+        _ => built_in(dark),
+    }
+}
+
+pub(crate) fn built_in(dark: bool) -> &'static Theme {
     static LIGHT: OnceLock<Theme> = OnceLock::new();
     static DARK: OnceLock<Theme> = OnceLock::new();
     if dark {

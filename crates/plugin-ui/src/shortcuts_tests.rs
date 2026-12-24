@@ -397,3 +397,57 @@ fn timeline_transformers_replace_items_and_skip_what_fails() {
     );
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn themes_are_checked_like_upstream() {
+    let runtime = start_synthetic(
+        r##"import { defineTranslations } from "@getpaseo/plugin/client";
+        function throws(add, text) {
+            try { add(); } catch (error) {
+                if (error.message === text) return;
+                throw error;
+            }
+            throw new Error("accepted: " + text);
+        }
+        const translations = defineTranslations({resources: {en: {name: "Night"}, ja: {name: "夜"}}});
+        export default function contribute(client) {
+            const colors = {background: "#1e1e2e", foreground: "#cdd6f4", raised: "#313244",
+                control: "#45475a", border: "#45475a", mutedForeground: "#a6adc8", ring: "#6c7086"};
+            const theme = {id: "mocha", name: " Mocha ", appearance: "dark", colors};
+            client.addTheme(theme);
+            client.addTheme({...theme, id: "night", name: translations.message("name"), extra: 1,
+                colors: {...colors, sidebar: "#111", glow: "#222"}});
+            client.addTheme({...theme, id: "gone"})();
+            client.addTheme({...theme, id: "later", appearance: "sepia"})();
+            client.addTheme({...theme, id: "later", colors: {...colors, sidebar: "red"}})();
+            client.addTheme({...theme, id: "later", colors: {...colors, border: undefined}})();
+            client.addTheme({...theme, id: "later", name: "x".repeat(61)})();
+            throws(() => client.addTheme({...theme, id: "No Way"}), "Invalid theme id: No Way");
+            throws(() => client.addTheme(theme), "Duplicate theme: mocha");
+            return () => {};
+        }"##,
+    )
+    .unwrap();
+    let themes = runtime.contributions().themes;
+    let names: Vec<_> = themes.iter().map(|theme| theme.name.as_str()).collect();
+    assert_eq!(names, ["Mocha", "Night"]);
+    assert_eq!(themes[1].colors.sidebar.as_deref(), Some("#111"));
+    let warnings: Vec<_> = log(&runtime)
+        .into_iter()
+        .map(|line| line.split_once("[Plugins] ").unwrap().1.to_owned())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "Theme night ignored unknown fields: extra",
+            "Theme night colors ignored unknown fields: glow",
+            "Skipping unsupported theme later: appearance must be \"light\" or \"dark\"",
+            "Skipping unsupported theme later: sidebar must be a hex color",
+            "Skipping unsupported theme later: missing field `border`",
+            "Skipping unsupported theme later: invalid name",
+        ]
+    );
+    runtime.set_locale("ja").unwrap();
+    assert_eq!(runtime.contributions().themes[1].name, "夜");
+    runtime.shutdown().unwrap();
+}

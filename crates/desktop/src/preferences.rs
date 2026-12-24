@@ -1,5 +1,8 @@
 //! Desktop preferences share the upstream AsyncStorage keys and JSON value shapes.
+use crate::plugin_themes::{self, PluginThemeSnapshot};
 use crate::sidebar_layout::{Collapsed, Grouping, SidebarLayout, Sort, preferred_width};
+use crate::theme::Palette;
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -701,7 +704,7 @@ fn merge(target: &mut Value, source: Value) {
     match (target, source) {
         (Value::Object(old), Value::Object(new)) => {
             for (key, value) in new {
-                if key == "cardVisibility" {
+                if matches!(key.as_str(), "cardVisibility" | "pluginThemeSnapshot") {
                     old.insert(key, value);
                 } else {
                     merge(old.entry(key).or_insert(Value::Null), value);
@@ -773,7 +776,7 @@ impl SidebarRowItems {
     }
 }
 
-setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark");
+setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark", Plugin => "plugin");
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
 setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External => "external");
@@ -1079,6 +1082,12 @@ pub struct AppSettings {
     pub language: String,
     language_explicit: bool,
     pub theme: ThemeSetting,
+    /// The theme `ThemeSetting::Plugin` selects.
+    pub(crate) plugin_theme_id: Option<String>,
+    /// It as it was last applied.
+    pub(crate) plugin_theme_snapshot: Option<PluginThemeSnapshot>,
+    /// Its palette, which `sanitize` builds.
+    pub(crate) plugin_palette: Option<Palette>,
     pub ui_base_font_size: f32,
     pub content_font_size: f32,
     pub code_font_size: f32,
@@ -1132,6 +1141,9 @@ impl AppSettings {
             language_explicit: v["language"].is_string(),
             language: v["language"].as_str().unwrap_or("system").to_owned(),
             theme: ThemeSetting::parse(&v["theme"]),
+            plugin_theme_id: v["pluginThemeId"].as_str().map(str::to_owned),
+            plugin_theme_snapshot: PluginThemeSnapshot::deserialize(&v["pluginThemeSnapshot"]).ok(),
+            plugin_palette: None,
             ui_base_font_size: v["uiBaseFontSize"].as_f64().unwrap_or(14.) as f32,
             content_font_size: v["contentFontSize"].as_f64().unwrap_or(15.) as f32,
             code_font_size: v["codeFontSize"].as_f64().unwrap_or(12.) as f32,
@@ -1188,6 +1200,8 @@ impl AppSettings {
         json!({
             "language": self.language,
             "theme": self.theme.as_str(),
+            "pluginThemeId": self.plugin_theme_id,
+            "pluginThemeSnapshot": self.plugin_theme_snapshot,
             "uiBaseFontSize": self.ui_base_font_size as u32,
             "contentFontSize": self.content_font_size as u32,
             "codeFontSize": self.code_font_size as u32,
@@ -1254,7 +1268,13 @@ impl AppSettings {
         self.content_font_size = size(self.content_font_size, 15., 10., 21.);
         self.code_font_size = size(self.code_font_size, 12., 9., 22.);
         self.mono_font_family = sanitize_font_family(&self.mono_font_family).unwrap_or_default();
+        if self.theme != ThemeSetting::Plugin {
+            self.plugin_theme_snapshot = None;
+        }
+        let theme = self.plugin_theme_snapshot.as_ref();
+        self.plugin_palette = theme.map(|theme| plugin_themes::palette(&theme.contribution));
     }
+
     /// Stores the shown rows' order. Rows that are not available now, such as those of a plugin
     /// that is not running, keep their places (upstream `toPreferences`).
     pub(crate) fn set_sidebar_nav_items(&mut self, items: Vec<SidebarFooterItem>) {

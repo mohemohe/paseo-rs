@@ -22,6 +22,7 @@ use crate::state::{
     finish_workspace_tab_close, open_workspace_tab,
 };
 use crate::terminal_links::{self, Hovered, Hyperlink, Hyperlinks, Links, LogicalLine, Target};
+use crate::theme::Theme;
 
 /// Lines of history kept by the emulator (upstream restores up to as many).
 const SCROLLBACK_LINES: usize = 10_000;
@@ -1068,7 +1069,7 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
-    pub(crate) fn new(background: Color, foreground: Color, dark: bool) -> Self {
+    pub(crate) fn new(t: &Theme) -> Self {
         let light = [
             "#1a1a1e", "#dc2626", "#16a34a", "#ca8a04", "#2563eb", "#9333ea", "#0891b2", "#ffffff",
             "#3f3f46", "#ef4444", "#22c55e", "#f59e0b", "#3b82f6", "#a855f7", "#06b6d4", "#fafafa",
@@ -1077,16 +1078,19 @@ impl Palette {
             "#141716", "#e07070", "#5dba80", "#d4a44a", "#6a9de0", "#b07ad0", "#4aabb8", "#d4d4d8",
             "#434645", "#e89090", "#7ecf9a", "#e0be6e", "#8ab4e8", "#c49ae0", "#6ec2cc", "#f0f0f2",
         ];
-        let names = if dark { dark_colors } else { light };
+        let mut ansi = if t.dark { dark_colors } else { light }
+            .map(|hex| rune::color::hex(hex).unwrap_or(t.foreground));
+        ansi[0] = t.terminal_black;
+        ansi[8] = t.terminal_bright_black;
         Self {
-            background,
-            foreground,
-            selection: if dark {
+            background: t.surface0,
+            foreground: t.foreground,
+            selection: if t.dark {
                 Color::WHITE.alpha(0.2)
             } else {
                 Color::BLACK.alpha(0.15)
             },
-            ansi: names.map(|hex| rune::color::hex(hex).unwrap_or(foreground)),
+            ansi,
         }
     }
 
@@ -1540,19 +1544,13 @@ pub(crate) fn edit_profiles(state: &mut State) {
 }
 
 fn color_to_hex(color: Color) -> HexColor {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    HexColor::new(format!(
-        "#{:02x}{:02x}{:02x}",
-        byte(color.r),
-        byte(color.g),
-        byte(color.b)
-    ))
-    .expect("valid #rrggbb hex color")
+    HexColor::new(&color.hex()[..7]).expect("valid #rrggbb hex color")
 }
 
 /// Derives the terminal's OSC 10/11/12 palette from the active desktop theme.
 pub(crate) fn theme_colors(state: &State) -> TerminalDefaultColors {
-    let t = crate::theme::theme(state.theme_preference.is_dark(true));
+    let dark = state.theme_preference.is_dark(true);
+    let t = crate::theme::pick(state.settings.plugin_palette, dark);
     let fg = color_to_hex(t.foreground);
     TerminalDefaultColors {
         background: color_to_hex(t.surface0),
@@ -3695,7 +3693,7 @@ mod tests {
 
     #[test]
     fn screen_renders_colors_attributes_and_cursor() {
-        let palette = Palette::new(Color::BLACK, Color::WHITE, true);
+        let palette = Palette::new(crate::theme::built_in(true));
         let mut screen = Screen::new((3, 10));
         screen.apply(TerminalStreamEvent::Output(
             b"\x1b[1;31mred\x1b[0m ok\r\n\x1b[7minv\x1b[0m\r\n\x1b[38;2;1;2;3m\xe6\x97\xa5x"
@@ -3708,12 +3706,12 @@ mod tests {
         assert!(first[0].bold);
         assert_eq!(first[0].fg, palette.ansi[1]);
         assert_eq!((first[1].col, first[1].text.as_str()), (3, " ok"));
-        assert_eq!(first[1].fg, Color::WHITE);
+        assert_eq!(first[1].fg, palette.foreground);
         // Inverse swaps the default colours.
         let second = &grid.lines[1];
         assert_eq!(second[0].text, "inv");
-        assert_eq!(second[0].bg, Some(Color::WHITE));
-        assert_eq!(second[0].fg, Color::BLACK);
+        assert_eq!(second[0].bg, Some(palette.foreground));
+        assert_eq!(second[0].fg, palette.background);
         // A wide character is a run of two columns; truecolor resolves.
         let third = &grid.lines[2];
         assert_eq!((third[0].col, third[0].width), (0, 2));

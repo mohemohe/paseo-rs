@@ -12,7 +12,7 @@ use rune::{Env, Runtime};
 use serde_json::json;
 
 use crate::bridge::BridgeCommand;
-use crate::plugin_composer::{ComposerMount, ComposerSnapshot, PluginComposerEvent};
+use crate::plugin_composer::{ComposerMount, PluginComposerEvent};
 use crate::state::{PluginRuntimeSnapshot, State};
 
 const WORKSPACE: &str = "ws-paseo";
@@ -71,21 +71,8 @@ fn contribution(id: &str, behavior: ComposerPillBehavior) -> ComposerPillContrib
 fn snapshot(pills: Vec<ComposerPillContribution>) -> PluginRuntimeSnapshot {
     PluginRuntimeSnapshot {
         plugin_id: PLUGIN.into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: BTreeMap::new(),
-        panels: Vec::new(),
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
         composer_pills: pills,
-        composer: ComposerSnapshot::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }
 }
 

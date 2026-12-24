@@ -38,7 +38,7 @@ pub(crate) fn metrics() -> terminal::Metrics {
 pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
     let style = type_scale::code();
     let (cell_w, cell_h) = cell_size();
-    let palette = Palette::new(t.surface0, t.foreground, t.dark);
+    let palette = Palette::new(t);
     let focused = state.terminals.keyboard.as_deref() == Some(terminal_id);
     let mut screen = el().w_full().h_full();
     match state.terminals.views.get(terminal_id) {

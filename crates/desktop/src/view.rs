@@ -27,6 +27,7 @@ pub(crate) mod settings;
 mod setup;
 mod sidebar;
 pub(crate) mod terminal;
+mod theme_picker;
 mod tracks;
 mod update;
 mod workspace;
@@ -237,8 +238,7 @@ pub(crate) fn is_compact(width: f32) -> bool {
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_rows.borrow_mut().clear();
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
-    let system_dark = cx.system_dark();
-    let t = theme::theme(state.theme_preference.is_dark(system_dark));
+    let t = theme::theme(state.theme_preference.is_dark(cx.system_dark()));
     state.sync_plugin_layout(cx.window_size().0);
     state.sync_plugin_composer();
     state.sync_file_panels();
@@ -309,7 +309,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .children(sidebar)
                 .child(content)
         }
-        Page::Settings => settings::settings_page(state, t, chrome, system_dark, &kit, &mut layer),
+        Page::Settings => settings::settings_page(state, t, chrome, &kit, &mut layer),
     };
     if state.page == Page::Workspace
         && state.open_menu.is_none()
@@ -337,7 +337,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
     crate::external_links::dialog(state, t, &kit, &mut layer);
     layer.extend(crate::workspace_switcher::hud(state, t));
-    onboarding::overlay(state, t, &kit, &mut layer);
+    let compact = is_compact(chrome.window_width);
+    onboarding::overlay(state, compact, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {
         composer::lightbox(
             state.settings.lang(),

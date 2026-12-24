@@ -53,7 +53,6 @@ pub(super) fn settings_page(
     state: &State,
     t: &Theme,
     chrome: Chrome,
-    system_dark: bool,
     kit: &rune_kit::Kit,
     layer: &mut Vec<El>,
 ) -> El {
@@ -76,9 +75,7 @@ pub(super) fn settings_page(
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(state, t),
-        SettingsSection::Appearance => {
-            appearance::appearance_page(state, t, system_dark, kit, layer)
-        }
+        SettingsSection::Appearance => appearance::appearance_page(state, t, compact, kit, layer),
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         _ if state.managed_host.is_some() && !state.settings_online() => page(
             "settings-host-offline",

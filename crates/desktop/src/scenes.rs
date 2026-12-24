@@ -199,21 +199,7 @@ fn composer_tracks_scene(state: &mut State) {
         "Release notes",
     ];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: "checks".to_owned(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        timeline: Default::default(),
-        composer: Default::default(),
-        file_panels: Default::default(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -228,6 +214,7 @@ fn composer_tracks_scene(state: &mut State) {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     }];
 }
 
@@ -404,6 +391,59 @@ fn connected_hosts_scene(state: &mut State) {
     );
     state.connected_hosts = crate::state::sample_connected_hosts();
     select_settings_section(state, SettingsSection::Daemon);
+}
+
+/// A dark and a light plugin theme.
+pub(crate) fn sample_themes() -> [paseo_plugin_ui::PluginThemeContribution; 2] {
+    let theme = |name: &str, appearance: &str, colors: [&str; 8]| {
+        let names = [
+            "background",
+            "foreground",
+            "raised",
+            "control",
+            "border",
+            "accent",
+            "mutedForeground",
+            "ring",
+        ];
+        let colors: BTreeMap<_, _> = names.into_iter().zip(colors).collect();
+        let theme = json!({
+            "id": name.to_lowercase(),
+            "name": name,
+            "appearance": appearance,
+            "colors": colors,
+        });
+        serde_json::from_value(theme).expect("a whole theme")
+    };
+    [
+        theme(
+            "Mocha",
+            "dark",
+            [
+                "#1e1e2e", "#cdd6f4", "#313244", "#45475a", "#45475a", "#cba6f7", "#a6adc8",
+                "#6c7086",
+            ],
+        ),
+        theme(
+            "Latte",
+            "light",
+            [
+                "#eff1f5", "#4c4f69", "#e6e9ef", "#dce0e8", "#ccd0da", "#8839ef", "#6c6f85",
+                "#9ca0b0",
+            ],
+        ),
+    ]
+}
+
+pub(crate) fn plugin_theme_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: "catppuccin".into(),
+        themes: Some(sample_themes().into()),
+        ..Default::default()
+    }];
+    crate::plugin_themes::select(state, "catppuccin/theme/mocha");
+    select_settings_section(state, SettingsSection::Appearance);
 }
 
 fn remote_settings_scene(state: &mut State, section: SettingsSection) {
@@ -848,13 +888,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     state.set_plugin_approval(MOCK_COUNTER_PLUGIN_ID, true);
     let workspace_id = state.selected_workspace.clone();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
         panels: vec![PluginWorkspacePanelSnapshot {
             modified: false,
             min_width: None,
@@ -869,14 +903,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
             tree: Some(live_counter_tree(1, 0, 1)),
             error: None,
         }],
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        timeline: Default::default(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
 }
@@ -1064,22 +1091,8 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
     };
     state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: plugin_id.into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: vec![],
-        diagnostics: vec![],
-        command_center_items: vec![],
-        shortcuts: Default::default(),
-        attachment_sources: vec![],
-        timeline: Default::default(),
-        composer_pills: vec![],
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
 }
 
@@ -1357,15 +1370,7 @@ fn command_center_plugins(state: &mut State) {
     state.command_center.as_mut().unwrap().query.text = "新しい".into();
     state.plugins[0].title = "Scratch Notes".into();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: state.plugins[0].id.clone(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: vec![],
-        diagnostics: vec![],
         command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {
             id: "new-note".into(),
             title: "新しいノート".into(),
@@ -1374,12 +1379,7 @@ fn command_center_plugins(state: &mut State) {
             action: None,
             keywords: Vec::new(),
         }],
-        attachment_sources: vec![],
-        composer_pills: vec![],
-        composer: Default::default(),
-        file_panels: Default::default(),
-        timeline: Default::default(),
-        shortcuts: Default::default(),
+        ..Default::default()
     }];
 }
 
@@ -1693,7 +1693,6 @@ fn sidebar_badges(state: &mut State) {
         shortcuts: Default::default(),
     };
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
         row_badges: vec![crate::state::PluginRowBadgeSnapshot {
             item: paseo_plugin_ui::PluginWorkspaceRowBadgeItem {
                 id: "inbox".into(),
@@ -1703,19 +1702,7 @@ fn sidebar_badges(state: &mut State) {
             trees: [("ws-paseo".to_owned(), tree.into())].into(),
         }],
         plugin_id: "local-example".to_owned(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        timeline: Default::default(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
 }
 
@@ -1992,22 +1979,9 @@ fn new_workspace_form_plugin_items(state: &mut State) {
     composer.new_workspace_items = ["draft", "issue"].map(str::to_owned).to_vec();
     composer.toolbar_items = ["draft", "issue", "template"].map(str::to_owned).to_vec();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: "issues".into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: vec![],
-        diagnostics: vec![],
-        command_center_items: vec![],
-        shortcuts: Default::default(),
-        attachment_sources: vec![],
-        timeline: Default::default(),
-        composer_pills: vec![],
         composer,
-        file_panels: Default::default(),
+        ..Default::default()
     }];
     state.open_menu = Some(ShellMenu::PluginControl);
     state.plugin_controls.open = Some(crate::plugin_composer::OpenControl {
@@ -2462,6 +2436,7 @@ pub(crate) static SCENES: SceneTable = &[
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
     ("settings", settings_scene),
+    ("settings-plugin-theme", plugin_theme_scene),
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
     ("settings-devices", settings_devices_scene),

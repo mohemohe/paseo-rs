@@ -23,24 +23,11 @@ fn panel(id: &str, extensions: &[&str], filenames: &[&str]) -> PluginFilePanel {
 fn snapshot(panels: Vec<PluginFilePanel>) -> PluginRuntimeSnapshot {
     PluginRuntimeSnapshot {
         plugin_id: PLUGIN.into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: BTreeMap::new(),
-        panels: Vec::new(),
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
         file_panels: FilePanelsSnapshot {
             panels,
             trees: BTreeMap::new(),
         },
+        ..Default::default()
     }
 }
 

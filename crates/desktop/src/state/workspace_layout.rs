@@ -830,7 +830,7 @@ impl State {
             match self.theme_preference {
                 ThemePreference::Light => ThemePreference::Dark,
                 ThemePreference::Dark => ThemePreference::System,
-                ThemePreference::System => ThemePreference::Light,
+                ThemePreference::System | ThemePreference::Plugin { .. } => ThemePreference::Light,
             },
         );
     }

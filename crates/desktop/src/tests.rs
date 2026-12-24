@@ -17,7 +17,7 @@ use crate::{spec, view};
 #[path = "../tests/support/rune_gpu.rs"]
 mod rune_gpu;
 
-fn runtime(state: State) -> Runtime<State> {
+pub(crate) fn runtime(state: State) -> Runtime<State> {
     Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0))
 }
 
@@ -1460,6 +1460,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "visible-error",
             "onboarding",
             "settings",
+            "settings-plugin-theme",
             "settings-host-picker",
             "settings-connected-hosts",
             "settings-devices",
@@ -1552,6 +1553,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert!(rt.find("plugin-chevron-local-example").is_some());
             } else {
                 let expected = match name {
+                    "settings-plugin-theme" => "settings-theme-catppuccin/theme/latte",
                     "settings-host-picker" => "settings-host-option-self",
                     "provider-detail" => "provider-detail",
                     "provider-account" => "provider-sign-in-answer",
@@ -6071,7 +6073,7 @@ fn approval_plugin(id: &str, title: &str) -> crate::state::PluginInstallation {
     }
 }
 
-fn plugin_approval_live_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+pub(crate) fn plugin_approval_live_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
     use crate::state::{ConnectionStatus, ServerInfoView};
 
     let mut state = State::default();
@@ -6730,14 +6732,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
         .plugin_registry_details
         .insert(entry.id.clone(), Ok(detail));
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: "local-example".into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: Default::default(),
         panels: vec![PluginWorkspacePanelSnapshot {
             modified: false,
             min_width: None,
@@ -6752,13 +6747,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
             tree: None,
             error: None,
         }],
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        composer_pills: Vec::new(),
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);

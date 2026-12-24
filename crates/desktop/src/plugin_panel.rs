@@ -464,6 +464,8 @@ struct RuntimeEntry {
     host: Option<Arc<DesktopPluginHost>>,
     runtime: Option<PluginUiRuntime>,
     pending_start: Option<ClientPluginBundle>,
+    /// The host's catalog told what its client is.
+    known: bool,
     timeline: BTreeMap<PluginRowKey, PluginRowSnapshot>,
     panels: BTreeMap<(PluginPanelTarget, String), PluginWorkspacePanelSnapshot>,
     active_panel_instances: BTreeMap<(PluginPanelTarget, String), ActivePanelInstance>,
@@ -577,6 +579,7 @@ impl RuntimeEntry {
             host: None,
             runtime: None,
             pending_start: None,
+            known: false,
             timeline: BTreeMap::new(),
             panels: BTreeMap::new(),
             active_panel_instances: BTreeMap::new(),
@@ -1147,6 +1150,9 @@ impl SupervisorState {
                 continue;
             };
             self.reconcile_catalog_entry(&plugin_id, catalog_entry);
+            if let Some(entry) = self.entries.get_mut(&plugin_id) {
+                entry.known = true;
+            }
         }
         self.emit_snapshot();
     }
@@ -2440,6 +2446,8 @@ impl SupervisorState {
                     last_shutdown_cleanup_invoked: entry.last_shutdown_cleanup_invoked,
                     timeline_transformers: contributions.timeline_transformers,
                     timeline_renderers: contributions.timeline_renderers,
+                    themes: (entry.known && entry.pending_start.is_none())
+                        .then_some(contributions.themes),
                     timeline: entry.timeline.clone(),
                     // Keep settings tabs and sidebar items in registration order.
                     panels: entry
@@ -4532,6 +4540,12 @@ mod tests {
             state.entries[ID].error.as_deref().unwrap()
         ));
         assert!(state.entries[ID].runtime.is_none());
+        let snapshots = updates.try_iter().filter_map(|event| match event {
+            BridgeEvent::PluginPanelsUpdated { plugins } => Some(plugins),
+            _ => None,
+        });
+        // Not even a theme of an earlier version stays.
+        assert_eq!(snapshots.last().unwrap()[0].themes, Some(Vec::new()));
 
         // A compatible update still waits for approval.
         state.catalog_loaded(vec![catalog_entry("compatible")]);

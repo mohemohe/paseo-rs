@@ -4038,22 +4038,8 @@ mod tests {
             ..Default::default()
         });
         state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
-            sidebar_items: Vec::new(),
-            row_badges: Vec::new(),
             plugin_id: "local-example".into(),
-            error: None,
-            last_shutdown_cleanup_invoked: false,
-            timeline_transformers: Vec::new(),
-            timeline_renderers: Vec::new(),
-            timeline: Default::default(),
-            panels: Vec::new(),
-            diagnostics: Vec::new(),
-            command_center_items: Vec::new(),
-            shortcuts: Default::default(),
-            attachment_sources: Vec::new(),
-            composer_pills: Vec::new(),
-            composer: Default::default(),
-            file_panels: Default::default(),
+            ..Default::default()
         }];
         let entry = TimelineEntry {
             id: "p1".into(),

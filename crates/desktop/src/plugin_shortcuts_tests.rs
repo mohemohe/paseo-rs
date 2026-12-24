@@ -48,21 +48,8 @@ fn runtime(
     };
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
         plugin_id: PLUGIN.into(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        timeline: Default::default(),
-        panels: vec![],
-        sidebar_items: vec![],
-        row_badges: vec![],
-        diagnostics: vec![],
-        command_center_items: vec![],
         shortcuts,
-        attachment_sources: vec![],
-        composer_pills: vec![],
-        composer: Default::default(),
-        file_panels: Default::default(),
+        ..Default::default()
     }];
     let mut rt = Runtime::new(state, crate::view, (1280., HEIGHT), Env::new(true, 1.));
     rt.on_key = crate::spec().on_key;

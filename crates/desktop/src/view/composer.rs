@@ -2468,22 +2468,9 @@ mod tests {
         state
             .plugin_runtime_snapshots
             .push(crate::state::PluginRuntimeSnapshot {
-                sidebar_items: Vec::new(),
-                row_badges: Vec::new(),
                 plugin_id: "tracker".into(),
-                error: None,
-                last_shutdown_cleanup_invoked: false,
-                timeline_transformers: Vec::new(),
-                timeline_renderers: Vec::new(),
-                timeline: Default::default(),
-                panels: vec![],
-                diagnostics: vec![],
-                command_center_items: vec![],
-                shortcuts: Default::default(),
                 attachment_sources: vec![source.clone()],
-                composer_pills: vec![],
-                composer: Default::default(),
-                file_panels: Default::default(),
+                ..Default::default()
             });
         let lookup =
             |state: &State, id| super::attachment_icon(state, "tracker", id, "Tasks").cloned();

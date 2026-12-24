@@ -28,7 +28,7 @@ fn providers(state: &mut State) {
     request_host_providers(state);
 }
 
-pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     use Onboarding::*;
     let lang = state.settings.lang();
     let step = state.onboarding;
@@ -37,7 +37,7 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         Appearance => (
             tr(lang, "Paseo へようこそ"),
             tr(lang, "まずは外観を選びましょう"),
-            theme_picker(state, t),
+            super::theme_picker::theme_picker(state, "onboarding-theme", compact, t),
         ),
         Providers => (
             tr(lang, "プロバイダー"),
@@ -186,51 +186,6 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .footer(footer)
         .on_close(complete)
         .build(kit, layer);
-}
-
-fn theme_picker(state: &State, t: &Theme) -> El {
-    let lang = state.settings.lang();
-    use crate::state::{ThemePreference::*, set_theme_preference};
-    row()
-        .key("onboarding-theme")
-        .role("radiogroup")
-        .label(tr(lang, "テーマ"))
-        .padding(2.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(t.surface2)
-        .children(
-            [
-                (System, "system", tr(lang, "システム")),
-                (Light, "light", tr(lang, "ライト")),
-                (Dark, "dark", tr(lang, "ダーク")),
-            ]
-            .into_iter()
-            .map(|(choice, key, label)| {
-                let active = state.theme_preference == choice;
-                el().key(format!("onboarding-theme-{key}"))
-                    .role("radio")
-                    .label(label)
-                    .checked(active)
-                    .focusable(true)
-                    .min_h(28.0)
-                    .px(12.0)
-                    .center()
-                    .radius(6.0)
-                    .fill(if active {
-                        t.surface3
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(t.surface_hover)
-                    .child(
-                        text(label)
-                            .font(type_scale::sm_medium())
-                            .color(t.foreground),
-                    )
-                    .on_press(move |state: &mut State| set_theme_preference(state, choice))
-            }),
-        )
 }
 
 fn entry(label: &str, detail: &str, t: &Theme) -> El {

@@ -405,13 +405,17 @@ impl SettingsSection {
 }
 
 /// Which palette the shell draws with. Upstream follows the system appearance by default
-/// (`auto`), and its appearance settings can pin light or dark.
+/// (`auto`), and its appearance settings can pin light, dark or a plugin's theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemePreference {
     #[default]
     System,
     Light,
     Dark,
+    /// The palette is the one in the settings.
+    Plugin {
+        dark: bool,
+    },
 }
 
 impl ThemePreference {
@@ -421,6 +425,7 @@ impl ThemePreference {
             Self::System => system_dark,
             Self::Light => false,
             Self::Dark => true,
+            Self::Plugin { dark } => dark,
         }
     }
 }
@@ -1714,13 +1719,15 @@ pub struct PluginRowBadgeSnapshot {
 }
 
 /// Latest owned projection for one live plugin client runtime.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginRuntimeSnapshot {
     pub plugin_id: String,
     pub error: Option<String>,
     pub last_shutdown_cleanup_invoked: bool,
     pub timeline_transformers: Vec<paseo_plugin_ui::TimelineTransformerContribution>,
     pub timeline_renderers: Vec<paseo_plugin_ui::TimelineRendererRegistration>,
+    /// None until the plugin's client has started, or cannot.
+    pub themes: Option<Vec<paseo_plugin_ui::PluginThemeContribution>>,
     pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
     /// The pre-0.11 `addSidebarItem` rows, which the sidebar draws itself.
@@ -4100,6 +4107,7 @@ impl State {
                 self.plugin_approval_completed = 0;
             }
         }
+        crate::plugin_themes::reconcile(self, true);
         self.reconcile_plugin_approvals();
         if self
             .pending_plugin_removal
@@ -4273,6 +4281,7 @@ impl State {
                     }));
             }
             self.plugin_runtime_snapshots = snapshots;
+            crate::plugin_themes::reconcile(self, false);
             self.reconcile_plugin_pill();
             self.reconcile_file_panels();
             self.publish_unsaved();
@@ -8972,6 +8981,7 @@ pub(crate) fn set_theme_preference(state: &mut State, preference: ThemePreferenc
             ThemePreference::System => ThemeSetting::Auto,
             ThemePreference::Light => ThemeSetting::Light,
             ThemePreference::Dark => ThemeSetting::Dark,
+            ThemePreference::Plugin { .. } => ThemeSetting::Plugin,
         };
     });
 }
@@ -8981,6 +8991,11 @@ fn sync_theme(state: &mut State) {
         ThemeSetting::Auto => ThemePreference::System,
         ThemeSetting::Light => ThemePreference::Light,
         ThemeSetting::Dark => ThemePreference::Dark,
+        // Without the theme the system decides, and the setting stays for when it is back.
+        ThemeSetting::Plugin => match state.settings.plugin_palette {
+            Some(palette) => ThemePreference::Plugin { dark: palette.dark },
+            None => ThemePreference::System,
+        },
     };
 }
 

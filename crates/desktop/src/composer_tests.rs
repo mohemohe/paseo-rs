@@ -4088,21 +4088,7 @@ fn pasting_an_image_or_files_into_the_composer_attaches_them() {
 fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
     let (mut state, received) = live_state();
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
-        sidebar_items: Vec::new(),
-        row_badges: Vec::new(),
         plugin_id: "local-example".to_owned(),
-        error: None,
-        last_shutdown_cleanup_invoked: false,
-        timeline_transformers: Vec::new(),
-        timeline_renderers: Vec::new(),
-        panels: Vec::new(),
-        diagnostics: Vec::new(),
-        command_center_items: Vec::new(),
-        shortcuts: Default::default(),
-        attachment_sources: Vec::new(),
-        timeline: Default::default(),
-        composer: Default::default(),
-        file_panels: Default::default(),
         composer_pills: vec![ComposerPillContribution {
             key: "pill-1".to_owned(),
             id: "counter-pill".to_owned(),
@@ -4113,6 +4099,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             label: Some("Count".to_owned()),
             ..Default::default()
         }],
+        ..Default::default()
     }];
     let mut rt = runtime(state);
     rt.frame(0.0);

@@ -62,6 +62,7 @@ mod plugin_funding;
 mod plugin_icons;
 mod plugin_panel;
 mod plugin_shortcuts;
+mod plugin_themes;
 mod plugin_view;
 mod preferences;
 mod project_icons;
