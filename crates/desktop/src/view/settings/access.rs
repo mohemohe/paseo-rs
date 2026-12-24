@@ -1,12 +1,14 @@
 //! The Devices page of a host with accounts (upstream `devices/access`).
 use super::devices::{client_row, copy_row, password_rows, qr_tile, ways_to_connect};
 use super::*;
+use crate::accounts::AVATAR_POINTS;
 use crate::agent_usage::ago;
 use crate::state::host_access::{
     AccessChange, AccessConfirm, AccessScreen, AccountView, DeviceView, InvitationView,
     InviteConnection, InviteForm, InviteTarget, access_impact, access_screen, expiry_text,
 };
-use crate::view::action_button;
+use crate::state::{ProfileField, ProfileForm};
+use crate::view::{accounts, action_button};
 use paseo_protocol::{DaemonPermission, DaemonSessionSummary};
 use rune::spacer;
 use rune_kit::{Dialog, Kit, SegmentedControl, TextInput};
@@ -98,18 +100,14 @@ fn status_text(value: String, t: &Theme) -> El {
     text(value).font(type_scale::sm()).color(t.foreground_muted)
 }
 
-fn avatar(label: &str, t: &Theme) -> El {
-    let initial: String = label
-        .trim()
-        .chars()
-        .take(1)
-        .flat_map(char::to_uppercase)
-        .collect();
-    el().size(LEADING, LEADING)
-        .radius(LEADING / 2.)
-        .fill(t.surface3)
-        .center()
-        .child(text(initial).font(type_scale::sm()).color(t.foreground))
+fn avatar(state: &State, account: &AccountView) -> El {
+    accounts::avatar(
+        state,
+        state.settings_target_server_id().unwrap_or_default(),
+        (&account.id, &account.label),
+        account.avatar_revision.as_deref(),
+        LEADING,
+    )
 }
 
 fn role_name(owner: bool, lang: Lang) -> &'static str {
@@ -158,6 +156,9 @@ pub(super) fn accounts_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec
     }
     if let Some(form) = &devices.access.invite {
         invite_dialog(state, form, t, kit, layer);
+    }
+    if let Some(form) = &devices.access.profile {
+        profile_dialog(state, form, t, kit, layer);
     }
     let connectivity = access
         .may(DaemonPermission::DaemonManage)
@@ -347,16 +348,25 @@ fn account_rows(state: &State, account: &AccountView, yours: bool, t: &Theme) ->
         &crate::icons::CHEVRON_RIGHT
     };
     let toggled = id.clone();
+    let edit = yours.then(|| {
+        button(
+            "devices-edit-profile".into(),
+            tr(lang, "編集"),
+            state.settings_online(),
+            t,
+            State::edit_profile,
+        )
+    });
     let mut rows = vec![
         entry_row(
-            avatar(&account.label, t),
+            avatar(state, account),
             &account.label,
             Some(role_name(account.owner, lang)),
             None,
-            [
+            edit.into_iter().chain([
                 status_text(summary, t),
                 icon(chevron, 16.).color(t.foreground_muted),
-            ],
+            ]),
             t,
         )
         .key(format!("devices-account-{id}"))
@@ -892,10 +902,21 @@ fn form_step(
             .fit()
             .label(label)
             .on_pick(move |s: &mut State, i, _| {
-                edit_invite(s, |form| form.choice = choices.get(i).copied())
+                edit_invite(s, |form| {
+                    form.choice = choices.get(i).copied();
+                    form.shown = form.choice;
+                })
             })
             .build(kit)
             .key("invite-connection");
+        body.extend(form.lost(ways).map(|lost| {
+            let message = trf(
+                lang,
+                "{0}は利用できなくなりました。別の接続を選んでください。",
+                &[way_name(lost, lang)],
+            );
+            note("invite-connection-lost", &message, t.status_warning)
+        }));
         body.push(field(label, control, t));
     }
     if settings
@@ -946,6 +967,97 @@ fn form_step(
             .map(|error| note("invite-error", error, t.status_danger).role("alert")),
     );
     body
+}
+
+/// Upstream `EditAccountSheet`: the name and the image, decided together and saved once.
+fn profile_dialog(state: &State, form: &ProfileForm, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let error = |field: ProfileField| {
+        form.error
+            .as_ref()
+            .filter(|(own, _)| *own == field)
+            .map(|(_, error)| note("profile-error", error, t.status_danger).role("alert"))
+    };
+    let label = tr(lang, "名前");
+    let name = TextInput::new(&form.name)
+        .label(label)
+        .width(None)
+        .text_style(type_scale::base())
+        .read_only(form.saving)
+        .on_edit(|s: &mut State| {
+            let access = &mut s.remote_settings.devices.access;
+            let form = access.profile.get_or_insert_default();
+            form.error = None;
+            &mut form.name
+        })
+        .on_submit(|s: &mut State, _| s.save_profile())
+        .build(kit)
+        .key("profile-name")
+        .w_full();
+    let mark = match form.preview() {
+        Some(image) => accounts::mark(&form.account_id, form.label(), image, AVATAR_POINTS),
+        None => accounts::avatar(
+            state,
+            state.settings_target_server_id().unwrap_or_default(),
+            (&form.account_id, form.label()),
+            form.revision.as_deref(),
+            AVATAR_POINTS,
+        ),
+    };
+    let idle = !form.saving && !form.picking();
+    let mut image = row().w_full().gap(8.).center_y().child(mark);
+    #[cfg(target_os = "macos")]
+    image.push_child(button(
+        "profile-choose-image".into(),
+        tr(lang, "画像を選択"),
+        idle,
+        t,
+        State::pick_profile_image,
+    ));
+    if form.has_image() {
+        image.push_child(button(
+            "profile-use-initials".into(),
+            tr(lang, "イニシャルを使用"),
+            idle,
+            t,
+            State::use_profile_initials,
+        ));
+    }
+    let save = tr(lang, "変更を保存");
+    let footer = row()
+        .gap(8.)
+        .child(button(
+            "profile-cancel".into(),
+            tr(lang, "キャンセル"),
+            !form.saving,
+            t,
+            State::close_profile,
+        ))
+        .child(action_button(
+            "profile-save",
+            if form.saving {
+                tr(lang, "保存中...")
+            } else {
+                save
+            },
+            save,
+            form.can_save() && !form.picking() && state.settings_online(),
+            t.accent,
+            t.accent_foreground,
+            |s, _| s.save_profile(),
+        ));
+    let body = [
+        field(label, name, t).children(error(ProfileField::Name)),
+        field(tr(lang, "アバター"), image, t).children(error(ProfileField::Avatar)),
+    ];
+    Dialog::new("profile-dialog", tr(lang, "プロフィールを編集"))
+        .open(true)
+        .width(440.)
+        .fit()
+        .child(col().w_full().padding(20.).gap(16.).children(body))
+        .footer(footer)
+        .on_close(State::close_profile)
+        .build(kit, layer);
 }
 
 fn share_step(state: &State, form: &InviteForm, t: &Theme) -> Vec<El> {

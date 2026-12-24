@@ -1526,6 +1526,8 @@ pub enum AgentTimelineItem {
         message_id: Option<String>,
         client_message_id: Option<String>,
         images: Option<Vec<UploadedImage>>,
+        /// The person who wrote it, on a daemon with accounts.
+        author: Option<UserMessageAuthor>,
     },
     AssistantMessage {
         text: String,
@@ -1625,6 +1627,12 @@ enum AgentTimelineItemWire {
             skip_serializing_if = "Option::is_none"
         )]
         images: Option<Vec<UploadedImage>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        author: Option<UserMessageAuthor>,
     },
     #[serde(rename = "assistant_message")]
     AssistantMessage {
@@ -1724,11 +1732,13 @@ impl From<AgentTimelineItem> for AgentTimelineItemWire {
                 message_id,
                 client_message_id,
                 images,
+                author,
             } => Self::UserMessage {
                 text,
                 message_id,
                 client_message_id,
                 images,
+                author,
             },
             AgentTimelineItem::AssistantMessage { text, message_id } => {
                 Self::AssistantMessage { text, message_id }
@@ -1821,11 +1831,13 @@ impl<'de> Deserialize<'de> for AgentTimelineItem {
                 message_id,
                 client_message_id,
                 images,
+                author,
             } => Ok(Self::UserMessage {
                 text,
                 message_id,
                 client_message_id,
                 images,
+                author,
             }),
             AgentTimelineItemWire::AssistantMessage { text, message_id } => {
                 Ok(Self::AssistantMessage { text, message_id })
@@ -1926,6 +1938,16 @@ impl<'de> Deserialize<'de> for ToolCallStatus {
             )),
         }
     }
+}
+
+/// The account that wrote a prompt, as it looked then.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessageAuthor {
+    pub account_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub avatar_revision: OptionalNullable<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

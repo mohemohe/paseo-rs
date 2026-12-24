@@ -579,6 +579,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HostDevices { server_id, part } => {
                 state.apply_device_part(server_id, part)
             }
+            BridgeEvent::HostAccounts {
+                server_id,
+                accounts,
+            } => {
+                state.accounts.insert(server_id, accounts);
+            }
+            BridgeEvent::AccountAvatar {
+                server_id,
+                account_id,
+                revision,
+                data,
+            } => {
+                let images = &state.compose.image_cache;
+                let key = (server_id, account_id, revision);
+                state.avatars.get_mut().received(key, data, images);
+            }
             BridgeEvent::HostPluginUpdatePreview { server_id, result } => {
                 if state.managed_host.as_ref() == Some(&server_id) {
                     state.remote_settings.plugin_preview_pending = false;
@@ -859,6 +875,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
                 if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
                     state.refusal = None;
+                    state.avatars.get_mut().reconnected();
                     if let Some(info) = &state.server_info {
                         state
                             .peer_senders

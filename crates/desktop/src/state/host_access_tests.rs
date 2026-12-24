@@ -434,3 +434,117 @@ fn a_device_of_an_account_is_invited_over_the_first_connection() {
     deliver(&mut rt, created(&request.request_id));
     assert!(shows(&rt, "tcp://192.168.1.4:6767?invite=paseo_inv_x"));
 }
+
+#[test]
+fn a_connection_that_goes_away_is_not_replaced_silently() {
+    let (mut rt, _rx) = page("protected");
+    rt.click("devices-pair-button");
+    deliver(&mut rt, DevicePart::Pairing(Ok(None)));
+    assert!(rt.find("invite-connection-lost").is_none());
+    deliver(
+        &mut rt,
+        DevicePart::Status(Ok(HostReach {
+            tailscale: serde_json::from_value(
+                json!({"state":"on","address":"100.90.0.2:6767","ip":"100.90.0.2"}),
+            )
+            .unwrap(),
+            extra_listeners: Vec::new(),
+            listen: Some("127.0.0.1:6767".into()),
+        })),
+    );
+    assert!(shows(
+        &rt,
+        "直接は利用できなくなりました。別の接続を選んでください。"
+    ));
+    let form = |rt: &rune::Runtime<State>| {
+        let devices = &rt.state.remote_settings.devices;
+        let form = devices.access.invite.as_ref().unwrap();
+        form.connection(&devices.invite_ways())
+    };
+    assert_eq!(form(&rt), None);
+    rt.update(|state, _| {
+        let form = state.remote_settings.devices.access.invite.as_mut();
+        form.unwrap().choice = Some(InviteConnection::Tailscale);
+    });
+    assert_eq!(form(&rt), Some(InviteConnection::Tailscale));
+}
+
+#[test]
+fn a_profile_is_edited_and_saved_once() {
+    use crate::state::{ProfileField, ProfileSaved};
+    use paseo_protocol::AccessAvatarSource;
+    let (mut rt, rx) = page("protected");
+    rt.click("devices-edit-profile");
+    rt.frame(0.);
+    // Nothing changed yet, and the account has no image to drop.
+    rt.click("profile-save");
+    assert!(rx.try_iter().next().is_none());
+    assert!(rt.find("profile-use-initials").is_none());
+    rt.update(|state, _| {
+        let form = state.remote_settings.devices.access.profile.as_mut();
+        form.unwrap().name = TextEdit::new(" Aki ");
+        state.take_profile_image(vec![0; 512 * 1024 + 1]);
+    });
+    rt.frame(0.);
+    assert!(shows(&rt, "画像が大きすぎます"));
+    rt.update(|state, _| state.take_profile_image(vec![1, 2, 3]));
+    rt.frame(0.);
+    assert!(rt.find("profile-use-initials").is_some());
+    rt.click("profile-save");
+    let upload = || {
+        Some(AccessAvatarSource::Upload {
+            data: "AQID".into(),
+        })
+    };
+    let save = |label: Option<&str>, avatar| BridgeCommand::SaveHostProfile {
+        server_id: "host".into(),
+        label: label.map(str::to_owned),
+        avatar,
+    };
+    assert!(sent(&rx) == save(Some("Aki"), upload()));
+    // The name stays saved when the host refuses the image.
+    deliver(
+        &mut rt,
+        DevicePart::Profile(ProfileSaved {
+            label: Some("Aki".into()),
+            result: Err((ProfileField::Avatar, "not an image".into())),
+        }),
+    );
+    assert!(shows(&rt, "not an image"));
+    rt.click("profile-save");
+    assert!(sent(&rx) == save(None, upload()));
+    deliver(
+        &mut rt,
+        DevicePart::Profile(ProfileSaved {
+            label: None,
+            result: Ok(()),
+        }),
+    );
+    assert!(rt.state.remote_settings.devices.access.profile.is_none());
+}
+
+#[test]
+fn the_host_is_watched_while_the_page_is_shown() {
+    let (mut rt, rx) = page("protected");
+    let tick = |rt: &mut rune::Runtime<State>| {
+        rt.update(|state, tx| {
+            state.tick_access(tx);
+        });
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    rt.update(|state, _| {
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        };
+    });
+    let watch = || BridgeCommand::FetchHostDevices {
+        server_id: "host".into(),
+    };
+    assert!(tick(&mut rt) == [watch()]);
+    assert!(tick(&mut rt).is_empty());
+    deliver(&mut rt, DevicePart::Unwatched);
+    assert!(tick(&mut rt) == [watch()]);
+    rt.update(|state, _| state.settings_section = SettingsSection::General);
+    assert!(tick(&mut rt) == [BridgeCommand::LeaveHostDevices]);
+    assert!(tick(&mut rt).is_empty());
+}

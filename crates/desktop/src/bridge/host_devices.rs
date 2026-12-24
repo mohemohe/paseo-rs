@@ -1,15 +1,18 @@
-//! Host device RPCs share one short-lived session so the list includes only
-//! one additional current session. Publish each result as soon as it arrives.
+//! What the Devices page shows. One session reads it all and then reports the changes, so that
+//! the list includes only one additional current session. Each result is published as it arrives.
 use super::*;
-use crate::state::{AccessChange, AccessSnapshot, DevicePart, HostReach};
+use crate::state::{
+    AccessChange, AccessSnapshot, DevicePart, HostReach, ProfileField, ProfileSaved,
+};
 use paseo_client::{ClientError, Entered};
 use paseo_core::device_key::{CLIENT_KEYPAIR_FILENAME, DeviceKey};
 use paseo_protocol::{
-    AccessAccountRevokeRequest, AccessAccountsListRequest, AccessCredentialRevokeRequest,
-    AccessInvitationCreateRequest, AccessInvitationRevokeRequest, AccessMode,
-    AccessPolicySetRequest, AccessStatusGetRequest, DaemonGetPairingOfferResponsePayload,
-    DaemonGetStatusResponsePayload, SessionInboundMessage as Request,
-    SessionOutboundMessage as Response,
+    AccessAccountAvatarGetRequest, AccessAccountAvatarSetRequest, AccessAccountRevokeRequest,
+    AccessAccountUpdateRequest, AccessAccountsListRequest, AccessAvatarSource,
+    AccessCredentialRevokeRequest, AccessInvitationCreateRequest, AccessInvitationRevokeRequest,
+    AccessMode, AccessPolicySetRequest, AccessStatusGetRequest, DaemonClientsListRequest,
+    DaemonGetPairingOfferResponsePayload, DaemonGetStatusResponsePayload, DaemonSessionSummary,
+    SessionInboundMessage as Request, SessionOutboundMessage as Response,
 };
 
 fn event(server_id: &str, part: DevicePart) -> BridgeEvent {
@@ -75,25 +78,34 @@ fn unexpected() -> String {
     "unexpected response from daemon".to_owned()
 }
 
+fn status_request(request_id: &str) -> Request {
+    Request::AccessStatusGet(Box::new(AccessStatusGetRequest {
+        request_id: request_id.to_owned(),
+    }))
+}
+
+/// Lists the accounts, and every change to them from then on.
+pub(super) fn accounts_request(request_id: &str) -> Request {
+    Request::AccessAccountsList(Box::new(AccessAccountsListRequest {
+        request_id: request_id.to_owned(),
+        observe: Some(true),
+    }))
+}
+
 async fn access(
     connector: &ComposerConnector,
     client: &mut DaemonClient,
 ) -> Result<AccessSnapshot, String> {
     let lang = &connector.lang;
     let request_id = new_request_id();
-    let request = Request::AccessStatusGet(Box::new(AccessStatusGetRequest {
-        request_id: request_id.clone(),
-    }));
+    let request = status_request(&request_id);
     let Response::AccessStatusGetResponse { payload: status } =
         ask(lang, client, &request_id, request).await?
     else {
         return Err(unexpected());
     };
     let request_id = new_request_id();
-    let request = Request::AccessAccountsList(Box::new(AccessAccountsListRequest {
-        request_id: request_id.clone(),
-        observe: None,
-    }));
+    let request = accounts_request(&request_id);
     let Response::AccessAccountsListResponse { payload: listed } =
         ask(lang, client, &request_id, request).await?
     else {
@@ -250,15 +262,37 @@ async fn pairing(
     }
 }
 
-pub(super) async fn fetch(
+async fn clients(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<Vec<DaemonSessionSummary>, String> {
+    let request_id = new_request_id();
+    let request = Request::DaemonClientsListRequest(Box::new(DaemonClientsListRequest {
+        request_id: request_id.clone(),
+        observe: Some(true),
+        include_internal: Some(false),
+    }));
+    match ask(lang, client, &request_id, request).await? {
+        Response::DaemonClientsListResponse { payload } => Ok(payload.sessions),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Reads the page, then reports its changes until the task is aborted or the host is gone.
+pub(super) async fn watch(
     connector: &ComposerConnector,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
     server_id: String,
-) -> BridgeEvent {
-    let mut client = match host_client(connector, &server_id).await {
+) {
+    let publish = |part| emit(events, waker, event(&server_id, part));
+    let mut client = match host_dedicated_client(connector, &server_id).await {
         Ok(client) => client,
-        Err(message) => return failed(events, waker, server_id, message),
+        Err(message) => {
+            let last = failed(events, waker, server_id.clone(), message);
+            emit(events, waker, last);
+            return;
+        }
     };
     let info = client.server_info();
     let supported = info
@@ -276,31 +310,137 @@ pub(super) async fn fetch(
         },
     );
     let status = host_settings::status(&connector.lang, &mut client).await;
-    emit(
-        events,
-        waker,
-        event(&server_id, DevicePart::Status(status.and_then(listeners))),
-    );
+    publish(DevicePart::Status(status.and_then(listeners)));
 
+    let mut snapshot = None;
     if setup::supports(&client, "daemonAccounts") {
         let access = access(connector, &mut client).await;
-        emit(events, waker, event(&server_id, DevicePart::Access(access)));
+        snapshot = access.as_ref().ok().cloned();
+        publish(DevicePart::Access(access));
     }
-
-    let sessions = client
-        .list_daemon_clients(false)
-        .await
-        .map(|response| response.sessions)
-        .map_err(|e| connected_host_error(connector.lang.get(), e));
-    emit(
-        events,
-        waker,
-        event(&server_id, DevicePart::Clients(sessions)),
-    );
-
+    let sessions = clients(&connector.lang, &mut client).await;
+    publish(DevicePart::Clients(sessions));
     let pairing = pairing(&connector.lang, &mut client).await;
+    publish(DevicePart::Pairing(pairing));
+
+    // The policy and the own account say nothing when they change.
+    let mut asked: Option<String> = None;
+    loop {
+        let part = match client.next_session_message().await {
+            Ok(Response::DaemonClientsChanged { payload }) => {
+                DevicePart::Clients(Ok(payload.sessions))
+            }
+            Ok(Response::AccessAccountsChanged { payload }) => {
+                let Some(snapshot) = &mut snapshot else {
+                    continue;
+                };
+                snapshot.accounts = payload.accounts;
+                snapshot.invitations = payload.invitations.unwrap_or_default();
+                let request_id = new_request_id();
+                if client.send(status_request(&request_id)).await.is_err() {
+                    break;
+                }
+                asked = Some(request_id);
+                DevicePart::Access(Ok(snapshot.clone()))
+            }
+            Ok(Response::AccessStatusGetResponse { payload })
+                if asked.as_ref() == Some(&payload.request_id) =>
+            {
+                let Some(snapshot) = &mut snapshot else {
+                    continue;
+                };
+                snapshot.permissions = client.server_info().permissions.clone();
+                snapshot.policy = payload.policy;
+                snapshot.current_account = payload.current_account;
+                DevicePart::Access(Ok(snapshot.clone()))
+            }
+            Ok(_) | Err(ClientError::Rpc { .. } | ClientError::InvalidResponse { .. }) => continue,
+            Err(_) => break,
+        };
+        if !publish(part) {
+            return;
+        }
+    }
+    // The page reads everything again, which a host that keeps hanging up must not see at once.
+    time::sleep(Duration::from_secs(1)).await;
+    publish(DevicePart::Unwatched);
+}
+
+pub(super) fn profile_failed(server_id: String, message: String) -> BridgeEvent {
+    let saved = ProfileSaved {
+        label: None,
+        result: Err((ProfileField::Name, message)),
+    };
+    event(&server_id, DevicePart::Profile(saved))
+}
+
+/// Sends what changed, name first. A refusal belongs to the field it concerns.
+pub(super) async fn save_profile(
+    connector: &ComposerConnector,
+    server_id: String,
+    label: Option<String>,
+    avatar: Option<AccessAvatarSource>,
+) -> BridgeEvent {
+    let lang = &connector.lang;
+    let mut client = match host_client(connector, &server_id).await {
+        Ok(client) => client,
+        Err(message) => return profile_failed(server_id, message),
+    };
+    let mut saved = ProfileSaved {
+        label: None,
+        result: Ok(()),
+    };
+    if let Some(label) = label {
+        let request_id = new_request_id();
+        let request = Request::AccessAccountUpdate(Box::new(AccessAccountUpdateRequest {
+            request_id: request_id.clone(),
+            account_id: None,
+            label: Some(label.clone()),
+            permissions: None,
+            metadata: None,
+        }));
+        match ask(lang, &mut client, &request_id, request).await {
+            Ok(_) => saved.label = Some(label),
+            Err(message) => saved.result = Err((ProfileField::Name, message)),
+        }
+    }
+    if saved.result.is_ok()
+        && let Some(source) = avatar
+    {
+        let request_id = new_request_id();
+        let request = Request::AccessAccountAvatarSet(Box::new(AccessAccountAvatarSetRequest {
+            request_id: request_id.clone(),
+            account_id: None,
+            source,
+        }));
+        if let Err(message) = ask(lang, &mut client, &request_id, request).await {
+            saved.result = Err((ProfileField::Avatar, message));
+        }
+    }
     client.completed();
-    event(&server_id, DevicePart::Pairing(pairing))
+    event(&server_id, DevicePart::Profile(saved))
+}
+
+/// The image of an account as base64.
+pub(super) async fn avatar(
+    connector: &ComposerConnector,
+    server_id: &str,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let mut client = host_client(connector, server_id).await?;
+    let request_id = new_request_id();
+    let request = Request::AccessAccountAvatarGet(Box::new(AccessAccountAvatarGetRequest {
+        request_id: request_id.clone(),
+        account_id: account_id.to_owned(),
+    }));
+    let result = ask(&connector.lang, &mut client, &request_id, request).await;
+    client.completed();
+    match result? {
+        Response::AccessAccountAvatarGetResponse { payload } => {
+            Ok(payload.avatar.0.map(|avatar| avatar.data))
+        }
+        _ => Err(unexpected()),
+    }
 }
 
 pub(super) async fn set_tailscale(

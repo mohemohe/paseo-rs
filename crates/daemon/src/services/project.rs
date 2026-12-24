@@ -14,7 +14,7 @@ use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::DaemonServices;
 
 #[path = "project_icon.rs"]
-mod icon;
+pub(crate) mod icon;
 
 pub(super) fn icon_revision(home: &Path, project: &ProjectRecord) -> String {
     match icon::resolve(home, project) {

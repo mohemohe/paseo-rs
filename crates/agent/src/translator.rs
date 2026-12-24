@@ -1663,6 +1663,7 @@ impl ClaudeEventTranslator {
                                 message_id: user.uuid.clone(),
                                 client_message_id: None,
                                 images: None,
+                                author: None,
                             },
                             None,
                         ));

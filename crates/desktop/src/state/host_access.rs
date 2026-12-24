@@ -14,7 +14,7 @@ const BUILT_IN_OWNER: &str = "owner";
 /// Short on purpose: the link is a credential that goes through a chat or a QR code.
 const INVITE_EXPIRES_IN_MS: u64 = 10 * 60_000;
 /// The daemon refuses a longer account label.
-const MAX_ACCOUNT_LABEL: usize = 128;
+pub(super) const MAX_ACCOUNT_LABEL: usize = 128;
 
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)]
@@ -74,6 +74,7 @@ pub struct HostAccess {
     pub(crate) saving: bool,
     pub(crate) change_error: Option<String>,
     pub(crate) invite: Option<InviteForm>,
+    pub(crate) profile: Option<ProfileForm>,
     /// When the remaining times were last drawn.
     drawn_at: i64,
 }
@@ -93,6 +94,7 @@ pub(crate) struct DeviceView {
 pub(crate) struct AccountView {
     pub id: String,
     pub label: String,
+    pub avatar_revision: Option<String>,
     pub owner: bool,
     pub devices: Vec<DeviceView>,
     pub can_add_device: bool,
@@ -186,6 +188,7 @@ impl Context<'_> {
         AccountView {
             id: entry.id.clone(),
             label: entry.label.clone(),
+            avatar_revision: entry.avatar_revision.0.clone(),
             owner: entry.id == BUILT_IN_OWNER || grants_access(permissions),
             devices,
             can_add_device: may_change && holds_all,
@@ -364,6 +367,8 @@ pub(crate) struct InviteForm {
     pub name: TextEdit,
     pub owner: bool,
     pub choice: Option<InviteConnection>,
+    /// The way last shown as chosen, so that its disappearance is not silent.
+    pub shown: Option<InviteConnection>,
     pub creating: Option<String>,
     pub name_error: Option<String>,
     pub error: Option<String>,
@@ -381,10 +386,21 @@ impl InviteForm {
         }
     }
 
-    /// The chosen way in, else the first one that works.
+    /// The way that was shown as chosen and is gone while others remain.
+    pub(crate) fn lost(&self, ways: &[(InviteConnection, bool)]) -> Option<InviteConnection> {
+        self.shown
+            .filter(|shown| !ways.is_empty() && !ways.iter().any(|(way, _)| way == shown))
+    }
+
+    /// The chosen way in, else the first one that works. Nothing once the one shown is gone, so
+    /// that no invitation goes out over a way the user did not pick.
     pub(crate) fn connection(&self, ways: &[(InviteConnection, bool)]) -> Option<InviteConnection> {
-        if let Some(choice) = self.choice {
-            return ways.iter().any(|(way, _)| *way == choice).then_some(choice);
+        let offered = |choice: &InviteConnection| ways.iter().any(|(way, _)| way == choice);
+        if let Some(choice) = self.choice.filter(offered) {
+            return Some(choice);
+        }
+        if self.lost(ways).is_some() {
+            return None;
         }
         ways.iter()
             .find(|(_, ready)| *ready)
@@ -398,6 +414,19 @@ impl HostDevices {
     pub(crate) fn invite_ready(&self) -> bool {
         self.access.snapshot.is_some()
             && (self.pairing.is_some() || self.unsupported || self.pairing_error.is_some())
+    }
+
+    /// Remembers which way in the invite form shows as chosen.
+    pub(super) fn note_invite_way(&mut self) {
+        if !self.invite_ready() {
+            return;
+        }
+        let ways = self.invite_ways();
+        if let Some(form) = &mut self.access.invite
+            && let Some(way) = form.connection(&ways)
+        {
+            form.shown = Some(way);
+        }
     }
 
     fn tailscale_address(&self) -> Option<&str> {
@@ -536,7 +565,7 @@ impl State {
         access.change_error = (!sent).then(|| tr(lang, "ホストが利用できません").to_owned());
     }
 
-    fn send_access(&mut self, command: impl FnOnce(String) -> BridgeCommand) -> bool {
+    pub(super) fn send_access(&mut self, command: impl FnOnce(String) -> BridgeCommand) -> bool {
         let target = self.settings_target_server_id().map(str::to_owned);
         self.settings_online() && target.is_some_and(|id| send_host_command(self, command(id)))
     }
@@ -589,6 +618,7 @@ impl State {
             return;
         }
         form.choice = way;
+        form.shown = way;
         let request_id = paseo_client::new_request_id();
         let request = AccessInvitationCreateRequest {
             request_id: request_id.clone(),
@@ -677,10 +707,27 @@ impl State {
         }
     }
 
-    /// Keeps the remaining times of the invitations current.
+    /// Watches the host while the page is shown.
+    fn watch_devices(&mut self, shown: bool) {
+        let watching = self.remote_settings.devices.watching;
+        if shown && !watching && self.bridge_commands.is_some() && self.settings_online() {
+            self.fetch_host_devices();
+        } else if !shown && watching {
+            self.remote_settings.devices.watching = false;
+            send_host_command(self, BridgeCommand::LeaveHostDevices);
+        }
+    }
+
+    /// Keeps the page current: what the host reports, and the remaining times of the invitations.
     pub(crate) fn tick_access(&mut self, tx: &mut rune::Tx) -> bool {
         let shown =
             self.page == Page::Settings && self.settings_section == SettingsSection::Devices;
+        self.watch_devices(shown);
+        let changed = self.avatars.get_mut().poll() | self.tick_profile(tx);
+        changed | self.tick_invitations(shown, tx)
+    }
+
+    fn tick_invitations(&mut self, shown: bool, tx: &mut rune::Tx) -> bool {
         let now = self.access_now_ms();
         let access = &mut self.remote_settings.devices.access;
         let pending = access

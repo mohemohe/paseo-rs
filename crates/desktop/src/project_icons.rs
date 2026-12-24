@@ -121,26 +121,43 @@ fn upload(bytes: &[u8]) -> Result<ProjectIconSource, String> {
 
 pub(crate) type Picker = Receiver<Result<Option<ProjectIconSource>, String>>;
 
+/// The bytes of the image the user picked, cut off just past the size a host accepts.
+pub(crate) type ImagePicker = Receiver<Result<Option<Vec<u8>>, String>>;
+
+#[cfg(target_os = "macos")]
+fn choose(title: &str) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let selected = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "ico"])
+        .pick_file();
+    selected
+        .map(|path| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(512 * 1024 + 1).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn pick() -> Picker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let selected = rfd::FileDialog::new()
-            .set_title("Change icon")
-            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "ico"])
-            .pick_file();
-        let _ = tx.send(
-            selected
-                .map(|path| {
-                    use std::io::Read;
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(path)
-                        .and_then(|file| file.take(512 * 1024 + 1).read_to_end(&mut bytes))
-                        .map_err(|e| e.to_string())?;
-                    upload(&bytes)
-                })
-                .transpose(),
-        );
+        let picked =
+            choose("Change icon").and_then(|bytes| bytes.map(|bytes| upload(&bytes)).transpose());
+        let _ = tx.send(picked);
+    });
+    rx
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_image(title: &'static str) -> ImagePicker {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(choose(title));
     });
     rx
 }

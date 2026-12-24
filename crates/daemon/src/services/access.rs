@@ -3,19 +3,20 @@
 //! The daemon is either open, where everyone who reaches it is its owner, or protected, where a
 //! client proves itself with the key of an enrolled device, an invitation or the password. A
 //! process with the local credential is always the owner.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use paseo_core::database::DatabaseError;
 use paseo_protocol::{
-    AccessAccountEntry, AccessAccountUpdateRequest, AccessAccountUpsertExternalRequest,
-    AccessCredentialSummary, AccessCurrentAccount, AccessInvitationCreateRequest,
-    AccessInvitationSummary, AccessInvitationTargetKind, AccessMode, AccessPolicy,
-    AccessPolicySetRequest, DaemonPermission,
+    AccessAccountAvatarSetRequest, AccessAccountEntry, AccessAccountUpdateRequest,
+    AccessAccountUpsertExternalRequest, AccessAvatarPayload, AccessCredentialSummary,
+    AccessCurrentAccount, AccessInvitationCreateRequest, AccessInvitationSummary,
+    AccessInvitationTargetKind, AccessMode, AccessPolicy, AccessPolicySetRequest, DaemonPermission,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+mod avatars;
 pub(crate) mod session;
 mod store;
 
@@ -131,6 +132,18 @@ impl Actor {
     }
 
     /// Managers administer the other accounts, but the owner is the root of trust.
+    /// The account a request edits: the actor's own unless it names one.
+    fn edits(&self, account_id: Option<String>) -> Result<String> {
+        let id = account_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.account_id.clone());
+        if id != self.account_id {
+            self.require_manage()?;
+            self.require_owner_for(&id)?;
+        }
+        Ok(id)
+    }
+
     fn require_owner_for(&self, account_id: &str) -> Result<()> {
         if account_id == OWNER && self.account_id != OWNER {
             return Err(AccessError::denied(
@@ -217,6 +230,7 @@ struct Mirror {
 }
 
 pub(crate) struct Access {
+    home: PathBuf,
     store: Mutex<Store>,
     mirror: RwLock<Mirror>,
     changes: watch::Sender<()>,
@@ -229,6 +243,7 @@ impl Access {
         let load = || -> Result<Self, DatabaseError> {
             let store = Store::open(home)?;
             Ok(Self {
+                home: home.to_owned(),
                 mirror: RwLock::new(Mirror {
                     policy: store.policy()?,
                     accounts: store.accounts()?,
@@ -514,15 +529,7 @@ impl Access {
         actor: &Actor,
         mut request: AccessAccountUpdateRequest,
     ) -> Result<(AccessAccountEntry, Vec<Change>)> {
-        let id = request
-            .account_id
-            .take()
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| actor.account_id.clone());
-        if id != actor.account_id {
-            actor.require_manage()?;
-            actor.require_owner_for(&id)?;
-        }
+        let id = actor.edits(request.account_id.take())?;
         // Both decide how an account is treated, so nobody edits their own.
         if request.permissions.is_some() || request.metadata.is_some() {
             actor.require_manage()?;
@@ -538,6 +545,43 @@ impl Access {
         }
         let updated = self.change(|store| store.update_account(&id, request)?)?;
         Ok(self.updated(actor, updated))
+    }
+
+    /// The account and the revision of its new image.
+    pub(crate) fn set_avatar(
+        &self,
+        actor: &Actor,
+        request: AccessAccountAvatarSetRequest,
+    ) -> Result<(String, Option<String>, Change)> {
+        let id = actor.edits(request.account_id)?;
+        let revision = self.change(|store| {
+            store.live_account(&id)??;
+            avatars::replace(&self.home, &id, &request.source, |revision| {
+                Ok(store.set_avatar_revision(&id, revision)?)
+            })
+        })?;
+        let change = Change::AccountUpdated {
+            id: id.clone(),
+            label_changed: false,
+            permissions_changed: false,
+        };
+        Ok((id, revision, change))
+    }
+
+    /// The image of an account and its revision, unless it has none.
+    pub(crate) fn avatar(&self, id: &str) -> Result<Option<(String, AccessAvatarPayload)>> {
+        // Changes hold the store, so the image belongs to the revision.
+        let _store = self.store.lock().expect("access store poisoned");
+        let mirror = self.mirror();
+        let account = mirror
+            .accounts
+            .iter()
+            .find(|account| account.id == id)
+            .ok_or_else(|| AccessError::new("account_not_found", "Account not found"))?;
+        Ok(account
+            .avatar_revision
+            .clone()
+            .and_then(|revision| Some((revision, avatars::read(&self.home, id)?))))
     }
 
     pub(crate) fn upsert_external(
@@ -582,7 +626,13 @@ impl Access {
                 "Built-in owner account cannot be revoked",
             ));
         }
-        let revoked = self.change(|store| Ok(store.revoke_account(id)?))?;
+        let revoked = self.change(|store| {
+            let revoked = store.revoke_account(id)?;
+            if revoked && let Err(error) = avatars::remove(&self.home, id) {
+                tracing::warn!(%error, "Cannot remove the image of a revoked account");
+            }
+            Ok(revoked)
+        })?;
         Ok(revoked
             .then(|| Change::AccountRevoked(id.to_owned()))
             .into_iter()

@@ -1,6 +1,6 @@
 use super::*;
 use DaemonPermission::{AccessManage, WorkspaceRead, WorkspaceWrite};
-use paseo_protocol::RequiredNullable;
+use paseo_protocol::{AccessAvatarSource, RequiredNullable};
 
 const NO_PASSWORD: PasswordStatus = PasswordStatus {
     configured: false,
@@ -235,4 +235,55 @@ fn a_password_turns_access_control_on_for_good() {
             .unwrap()
             .is_protected()
     );
+}
+
+#[test]
+fn an_account_has_the_image_it_uploads() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let home = tempfile::tempdir().unwrap();
+    let access = Access::open(home.path(), NO_PASSWORD).unwrap();
+    let owner = Actor::owner();
+    let (_, token, _) = access
+        .create_invitation(&owner, invite("Kim", &[WorkspaceRead]))
+        .unwrap();
+    let (id, _) = access.redeem(&token, &device("laptop")).unwrap();
+    let kim = remote(&access, &id, None);
+    let set = |actor: &Actor, id: Option<&str>, source| {
+        let request = AccessAccountAvatarSetRequest {
+            request_id: String::new(),
+            account_id: id.map(str::to_owned),
+            source,
+        };
+        access.set_avatar(actor, request)
+    };
+    let upload = |data: &str| AccessAvatarSource::Upload { data: data.into() };
+    assert_eq!(access.avatar(&id).unwrap(), None);
+
+    for data in ["", "YmFk", "Ym Fk", "YmF", "iVBORw0KGgo_"] {
+        let error = set(&kim, None, upload(data)).unwrap_err();
+        assert_eq!(error.code, "invalid_avatar", "{data}");
+    }
+    let (changed, revision, _) = set(&kim, None, upload(PNG)).unwrap();
+    assert_eq!(changed, id);
+    assert!(revision.as_ref().unwrap().starts_with("custom:"));
+    assert_eq!(access.account(&id).unwrap().avatar_revision, revision);
+    let (shown, image) = access.avatar(&id).unwrap().unwrap();
+    assert_eq!(Some(shown), revision);
+    assert_eq!(
+        (image.mime_type.as_str(), image.data.as_str()),
+        ("image/png", PNG)
+    );
+
+    let error = set(&kim, Some(OWNER), upload(PNG)).unwrap_err();
+    assert_eq!(error.code, "permission_denied");
+    let (_, revision, _) = set(&owner, Some(&id), AccessAvatarSource::Default).unwrap();
+    assert_eq!(revision, None);
+    assert_eq!(access.avatar(&id).unwrap(), None);
+
+    set(&kim, None, upload(PNG)).unwrap();
+    access.revoke_account(&owner, &id).unwrap();
+    let images = std::fs::read_dir(home.path().join("accounts/avatars")).unwrap();
+    assert_eq!(images.count(), 0);
+    let error = set(&owner, Some(&id), upload(PNG)).unwrap_err();
+    assert_eq!(error.code, "account_revoked");
 }

@@ -47,6 +47,8 @@ pub(super) struct Source {
     plugins: RefCell<HashMap<String, rune::Live<[f32; 4]>>>,
     /// The body key of each prompt built so far, by its row's id.
     prompts: RefCell<BTreeMap<String, String>>,
+    /// Who to name above a prompt, by its row's id.
+    pub authors: RefCell<HashMap<String, paseo_protocol::UserMessageAuthor>>,
 }
 
 impl Source {
@@ -79,6 +81,7 @@ impl Source {
             },
             plugins: RefCell::default(),
             prompts: RefCell::default(),
+            authors: RefCell::default(),
         })
     }
 

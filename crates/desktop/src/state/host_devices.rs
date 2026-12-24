@@ -16,6 +16,8 @@ pub struct HostDevices {
     /// The host has listed its sessions at least once.
     pub clients_known: bool,
     pub access: HostAccess,
+    /// The host reports changes while the page is shown.
+    pub watching: bool,
     pub pairing: Option<DaemonGetPairingOfferResponsePayload>,
     pub unsupported: bool,
     pub status_error: Option<String>,
@@ -40,6 +42,7 @@ pub enum DevicePart {
     Status(Result<HostReach, String>),
     Access(Result<AccessSnapshot, String>),
     AccessChanged(Result<(), String>),
+    Profile(ProfileSaved),
     Invited {
         request_id: String,
         result: Result<Box<AccessInvitationCreateResponsePayload>, String>,
@@ -47,6 +50,8 @@ pub enum DevicePart {
     Clients(Result<Vec<DaemonSessionSummary>, String>),
     Pairing(Result<Option<DaemonGetPairingOfferResponsePayload>, String>),
     Changed(bool, Result<DaemonTailscaleSetResponsePayload, String>),
+    /// The host no longer reports changes.
+    Unwatched,
 }
 
 impl State {
@@ -63,6 +68,7 @@ impl State {
         let error = (!sent)
             .then(|| crate::i18n::tr(self.settings.lang(), "ホストが利用できません").to_owned());
         let devices = &mut self.remote_settings.devices;
+        devices.watching = sent;
         devices.status_error = error.clone();
         devices.clients_error = error.clone();
         devices.pairing_error = error.clone();
@@ -114,6 +120,8 @@ impl State {
                 }
             }
             DevicePart::AccessChanged(result) => self.apply_access_change(result),
+            DevicePart::Profile(saved) => self.apply_profile(saved),
+            DevicePart::Unwatched => devices.watching = false,
             DevicePart::Invited { request_id, result } => {
                 self.apply_invitation(&request_id, result.map(|created| *created));
             }
@@ -142,5 +150,6 @@ impl State {
                 }
             }
         }
+        self.remote_settings.devices.note_invite_way();
     }
 }

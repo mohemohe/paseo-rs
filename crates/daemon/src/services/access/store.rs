@@ -618,6 +618,25 @@ impl Store {
         })
     }
 
+    /// The account, unless it is revoked.
+    pub(super) fn live_account(&self, id: &str) -> Outcome<Account> {
+        self.0.write(|sql| live_account(sql, id))
+    }
+
+    pub(super) fn set_avatar_revision(
+        &self,
+        id: &str,
+        revision: Option<&str>,
+    ) -> DatabaseResult<()> {
+        self.0.write(|sql| {
+            sql.execute(
+                "UPDATE accounts SET avatar_revision = ? WHERE id = ? AND revoked_at IS NULL",
+                params![revision, id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub(super) fn upsert_external(
         &self,
         input: AccessAccountUpsertExternalRequest,

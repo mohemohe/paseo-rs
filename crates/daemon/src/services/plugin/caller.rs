@@ -6,7 +6,7 @@ use std::future::Future;
 
 use futures_util::future::Either;
 use paseo_core::LosslessJson;
-use paseo_protocol::DaemonPermission;
+use paseo_protocol::{DaemonPermission, OptionalNullable, UserMessageAuthor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
@@ -34,6 +34,8 @@ struct Account {
     label: String,
     permissions: Vec<DaemonPermission>,
     metadata: Metadata,
+    #[serde(skip)]
+    avatar_revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +62,7 @@ impl Caller {
                 label: label.to_owned(),
                 permissions: Vec::new(),
                 metadata: Metadata::new(),
+                avatar_revision: None,
             },
             origin: Origin::default(),
         }
@@ -90,6 +93,9 @@ impl Caller {
         let mut sender = json!({"accountId": self.account.id});
         if self.account.service {
             sender["service"] = json!(true);
+        } else {
+            sender["label"] = json!(self.account.label);
+            sender["avatarRevision"] = json!(self.account.avatar_revision);
         }
         if self.origin != Origin::default() {
             sender["origin"] = json!(self.origin);
@@ -143,6 +149,7 @@ impl Caller {
             label: account.label,
             permissions: account.permissions,
             metadata: account.metadata.into_iter().collect(),
+            avatar_revision: account.avatar_revision,
         };
         caller
     }
@@ -155,6 +162,7 @@ impl Caller {
                 label: "Owner".to_owned(),
                 permissions: permissions.to_vec(),
                 metadata: Metadata::new(),
+                avatar_revision: None,
             },
             origin: Origin {
                 session_id,
@@ -234,6 +242,29 @@ impl Caller {
         shared.account.permissions = permissions;
         shared
     }
+}
+
+/// The person behind the running task, as the chat names whoever wrote a prompt.
+pub(crate) fn current_author() -> Option<UserMessageAuthor> {
+    author(&current()?.to_sender())
+}
+
+/// The person a queued message is from (upstream `toUserMessageAuthor`). Software is not named.
+pub(crate) fn author(sender: &Value) -> Option<UserMessageAuthor> {
+    let label = sender["label"].as_str().filter(|label| !label.is_empty())?;
+    if sender["service"] == true || sender["origin"]["agentId"].is_string() {
+        return None;
+    }
+    Some(UserMessageAuthor {
+        account_id: sender["accountId"].as_str()?.to_owned(),
+        label: label.to_owned(),
+        avatar_revision: match sender.get("avatarRevision") {
+            None => OptionalNullable::Missing,
+            Some(revision) => revision.as_str().map_or(OptionalNullable::Null, |own| {
+                OptionalNullable::Value(own.to_owned())
+            }),
+        },
+    })
 }
 
 /// Who the running task works for. `None` is the daemon itself.
@@ -341,7 +372,18 @@ mod tests {
             Caller::from_sender(&widened, known),
             Caller::owner(&[DaemonPermission::WorkspaceRead], None)
         );
+        // The chat names people, also those whose account is gone.
         let stranger = json!({"accountId": "acc_1", "label": "Someone"});
+        let named = author(&stranger).unwrap();
+        assert_eq!((&*named.account_id, &*named.label), ("acc_1", "Someone"));
+        assert_eq!(author(&widened).unwrap().account_id, "owner");
+        for software in [
+            Caller::system(),
+            Caller::plugin("tools"),
+            Caller::owner(&[], None).with_agent("a1"),
+        ] {
+            assert_eq!(author(&software.to_sender()), None);
+        }
         assert_eq!(Caller::from_sender(&stranger, known), Caller::system());
     }
 

@@ -915,8 +915,20 @@ pub enum BridgeCommand {
         password: Option<String>,
         current_password: Option<String>,
     },
+    /// Reads the devices of a host, and reports their changes until the next read.
     FetchHostDevices {
         server_id: String,
+    },
+    LeaveHostDevices,
+    SaveHostProfile {
+        server_id: String,
+        label: Option<String>,
+        avatar: Option<paseo_protocol::AccessAvatarSource>,
+    },
+    FetchAccountAvatar {
+        server_id: String,
+        account_id: String,
+        revision: String,
     },
     SetHostTailscale {
         server_id: String,
@@ -1542,6 +1554,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::InviteToHost { .. } => formatter.write_str("InviteToHost"),
             Self::SignIn(_) => formatter.write_str("SignIn"),
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
+            Self::LeaveHostDevices => formatter.write_str("LeaveHostDevices"),
+            Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
+            Self::FetchAccountAvatar { .. } => formatter.write_str("FetchAccountAvatar"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
             Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
             Self::HostProjectInspect { .. } => formatter.write_str("HostProjectInspect"),
@@ -3075,6 +3090,18 @@ pub enum BridgeEvent {
     HostDevices {
         server_id: String,
         part: crate::state::DevicePart,
+    },
+    /// The accounts of a host that is shown, whenever they change.
+    HostAccounts {
+        server_id: String,
+        accounts: Vec<paseo_protocol::AccessAccountEntry>,
+    },
+    /// The image of an account as base64, if it has one.
+    AccountAvatar {
+        server_id: String,
+        account_id: String,
+        revision: String,
+        data: Option<String>,
     },
     ManagerConfigChanged {
         server_id: String,
@@ -5638,6 +5665,8 @@ struct ReconnectState {
     /// The managing daemon's id, learned from its own session handshake.
     manager_id: Option<String>,
     host_tasks: JoinSet<()>,
+    /// Reports the devices of the host the settings page shows.
+    device_watch: Option<tokio::task::AbortHandle>,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
     projects: BTreeMap<String, project_sync::Replica>,
@@ -6445,6 +6474,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ChangeHostAccess { .. }
                 | BridgeCommand::InviteToHost { .. }
                 | BridgeCommand::FetchHostDevices { .. }
+                | BridgeCommand::SaveHostProfile { .. }
                 | BridgeCommand::SetHostTailscale { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
@@ -6482,6 +6512,9 @@ fn drain_disconnected_commands(
                         server_id,
                         part: crate::state::DevicePart::AccessChanged(Err(message)),
                     },
+                    BridgeCommand::SaveHostProfile { server_id, .. } => {
+                        host_devices::profile_failed(server_id, message)
+                    }
                     BridgeCommand::InviteToHost { server_id, request } => {
                         BridgeEvent::HostDevices {
                             server_id,
@@ -6761,6 +6794,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
             | Ok(BridgeCommand::FetchPeer { .. })
+            | Ok(BridgeCommand::FetchAccountAvatar { .. })
+            | Ok(BridgeCommand::LeaveHostDevices)
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
@@ -7151,6 +7186,11 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::InviteToHost { server_id, request } => {
             host_devices::invite(connector, server_id, request).await
         }
+        BridgeCommand::SaveHostProfile {
+            server_id,
+            label,
+            avatar,
+        } => host_devices::save_profile(connector, server_id, label, avatar).await,
         BridgeCommand::SetHostTailscale {
             server_id,
             enabled,
@@ -7892,6 +7932,7 @@ async fn run_connected(
     // Send on the events socket without request(), which could consume unrelated directory replies.
     // Connected hosts belong to the manager, so a routed session reads them on its own manager connection.
     let hosts_request = (!routed && supports("connectedHosts")).then(new_request_id);
+    let accounts_request = supports("daemonAccounts").then(new_request_id);
     let known_hosts = std::sync::Arc::new(std::sync::Mutex::new(
         None::<Vec<paseo_protocol::ConnectedHost>>,
     ));
@@ -7993,6 +8034,9 @@ async fn run_connected(
         hosts_request
             .as_deref()
             .map(|id| paseo_client::hosts_list_request(id, true)),
+        accounts_request
+            .as_deref()
+            .map(host_devices::accounts_request),
         live.events_request(&events_client),
         plugin_notifications,
         viewed
@@ -8200,6 +8244,22 @@ async fn run_connected(
                                     server_id: directory.server_id.clone(), result: Ok(payload.directory),
                                 });
                             }
+                            Ok(SessionOutboundMessage::AccessAccountsListResponse { payload })
+                                if accounts_request.as_deref() == Some(&payload.request_id) => {
+                                emit(events, waker, BridgeEvent::HostAccounts {
+                                    server_id: directory.server_id.clone(), accounts: payload.accounts,
+                                });
+                            }
+                            Ok(SessionOutboundMessage::AccessAccountsChanged { payload }) if accounts_request.is_some() => {
+                                emit(events, waker, BridgeEvent::HostAccounts {
+                                    server_id: directory.server_id.clone(), accounts: payload.accounts,
+                                });
+                            }
+                            // Without the list, prompts name the authors they recorded.
+                            Err(error) if matches!(&error,
+                                paseo_client::ClientError::Rpc { request_id, .. }
+                                | paseo_client::ClientError::InvalidResponse { request_id, .. }
+                                if accounts_request.as_deref() == Some(request_id)) => {}
                             Err(error) if matches!(&error,
                                 paseo_client::ClientError::Rpc { request_id, .. }
                                 | paseo_client::ClientError::InvalidResponse { request_id, .. }
@@ -9101,7 +9161,7 @@ async fn run_connected(
                                     | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
@@ -9129,8 +9189,6 @@ async fn run_connected(
                                                 }).await;
                                                 BridgeEvent::DaemonUpdate { server_id, result }
                                             }
-                                            BridgeCommand::FetchHostDevices { server_id } =>
-                                                host_devices::fetch(&connector, &events, &waker, server_id).await,
                                             command => settings_command(&connector, command).await,
                                         };
                                         emit(&events, &waker, event);
@@ -10197,6 +10255,33 @@ async fn run_connected(
                                                 result,
                                             },
                                         );
+                                    });
+                                }
+                                Ok(BridgeCommand::FetchHostDevices { server_id }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    let watch = cache.host_tasks.spawn(async move {
+                                        host_devices::watch(&connector, &events, &waker, server_id).await;
+                                    });
+                                    if let Some(previous) = cache.device_watch.replace(watch) {
+                                        previous.abort();
+                                    }
+                                }
+                                Ok(BridgeCommand::LeaveHostDevices) => {
+                                    if let Some(watch) = cache.device_watch.take() {
+                                        watch.abort();
+                                    }
+                                }
+                                Ok(BridgeCommand::FetchAccountAvatar { server_id, account_id, revision }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let data = host_devices::avatar(&connector, &server_id, &account_id).await;
+                                        emit(&events, &waker, BridgeEvent::AccountAvatar {
+                                            server_id, account_id, revision, data: data.unwrap_or_default(),
+                                        });
                                     });
                                 }
                                 Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
@@ -16088,7 +16173,9 @@ fn timeline_entry(
             message_id,
             client_message_id,
             images,
+            author,
         } => {
+            entry.author = author.clone();
             entry.message_id = message_id.clone();
             entry.client_message_id = client_message_id.clone().or_else(|| message_id.clone());
             entry.images = images

@@ -196,6 +196,35 @@ pub fn devices(state: &State) -> &state::HostDevices {
     &state.remote_settings.devices
 }
 
+/// Rename the signed-in account of the host on the Devices page, and give it an image.
+pub fn save_profile(state: &mut State, name: &str, image: Vec<u8>) {
+    state.edit_profile();
+    if let Some(form) = &mut state.remote_settings.devices.access.profile {
+        form.name = rune::TextEdit::new(name);
+    }
+    state.take_profile_image(image);
+    state.save_profile();
+}
+
+/// The name of the signed-in account on the Devices page once its image can be drawn. The
+/// connection of the workspace must agree about the name.
+pub fn drawn_profile(state: &State) -> Option<&str> {
+    let server_id = state.settings_target_server_id()?;
+    let access = &state.remote_settings.devices.access;
+    let account = &access.snapshot.as_ref()?.current_account;
+    crate::accounts::listed(state, server_id)?
+        .iter()
+        .find(|own| own.id == account.id && own.label == account.label)?;
+    let revision = account.avatar_revision.0.as_deref();
+    crate::accounts::avatar(state, server_id, &account.id, revision)?;
+    access.profile.is_none().then_some(account.label.as_str())
+}
+
+/// Whether the accounts of this host are known.
+pub fn knows_accounts(state: &State, server_id: &str) -> bool {
+    crate::accounts::listed(state, server_id).is_some()
+}
+
 /// Return the remote host's data snapshots.
 pub fn remote_data(state: &State) -> &state::host_remote_data::HostRemoteData {
     &state.remote_settings.data

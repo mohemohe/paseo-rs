@@ -37,6 +37,7 @@ mod connected_hosts;
 pub(crate) mod host_access;
 mod host_devices;
 mod host_directories;
+mod host_profile;
 pub(crate) mod host_remote_data;
 pub(crate) use connected_hosts::*;
 #[doc(hidden)]
@@ -44,6 +45,9 @@ pub use host_access::{AccessChange, AccessSnapshot};
 pub(crate) use host_devices::HostDevices;
 pub use host_devices::{DevicePart, HostReach};
 pub use host_directories::HostWorkspaceDirectory;
+pub(crate) use host_profile::ProfileForm;
+#[doc(hidden)]
+pub use host_profile::{ProfileField, ProfileSaved};
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
@@ -2579,6 +2583,9 @@ pub struct State {
     /// The 履歴 page's list.
     pub history: HistoryState,
     pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), PeerLookup>>,
+    pub(crate) avatars: std::cell::RefCell<crate::accounts::Avatars>,
+    /// The accounts of the displayed host and of the host of the remote agent, by host.
+    pub(crate) accounts: BTreeMap<String, Vec<paseo_protocol::AccessAccountEntry>>,
     pub schedules: crate::schedules::Schedules,
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
@@ -3081,6 +3088,8 @@ impl Default for State {
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
             peer_senders: Default::default(),
+            avatars: Default::default(),
+            accounts: BTreeMap::new(),
             schedules: crate::schedules::Schedules::default(),
             timeline_pages: BTreeMap::new(),
             next_timeline_request: 0,

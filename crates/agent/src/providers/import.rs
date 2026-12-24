@@ -200,6 +200,7 @@ pub(super) fn user_message(text: String, message_id: Option<String>) -> AgentTim
         message_id,
         client_message_id: None,
         images: None,
+        author: None,
     }
 }
 

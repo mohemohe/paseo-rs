@@ -1459,6 +1459,10 @@ pub enum SessionInboundMessage {
     AccessAccountsList(Box<AccessAccountsListRequest>),
     #[serde(rename = "access.account.update.request")]
     AccessAccountUpdate(Box<AccessAccountUpdateRequest>),
+    #[serde(rename = "access.account.avatar.set.request")]
+    AccessAccountAvatarSet(Box<AccessAccountAvatarSetRequest>),
+    #[serde(rename = "access.account.avatar.get.request")]
+    AccessAccountAvatarGet(Box<AccessAccountAvatarGetRequest>),
     #[serde(rename = "access.account.revoke.request")]
     AccessAccountRevoke(Box<AccessAccountRevokeRequest>),
     #[serde(rename = "access.account.upsert_external.request")]
@@ -2159,6 +2163,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "access.account.update.response")]
     AccessAccountUpdateResponse {
         payload: Box<AccessAccountUpdateResponsePayload>,
+    },
+    #[serde(rename = "access.account.avatar.set.response")]
+    AccessAccountAvatarSetResponse {
+        payload: Box<AccessAccountAvatarSetResponsePayload>,
+    },
+    #[serde(rename = "access.account.avatar.get.response")]
+    AccessAccountAvatarGetResponse {
+        payload: Box<AccessAccountAvatarGetResponsePayload>,
     },
     #[serde(rename = "access.account.revoke.response")]
     AccessAccountRevokeResponse {
@@ -5508,6 +5520,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "access.policy.set.request"
                         | "access.accounts.list.request"
                         | "access.account.update.request"
+                        | "access.account.avatar.set.request"
+                        | "access.account.avatar.get.request"
                         | "access.account.revoke.request"
                         | "access.account.upsert_external.request"
                         | "access.credential.revoke.request"
@@ -5781,6 +5795,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "access.policy.set.response"
                     | "access.accounts.list.response"
                     | "access.account.update.response"
+                    | "access.account.avatar.set.response"
+                    | "access.account.avatar.get.response"
                     | "access.account.revoke.response"
                     | "access.account.upsert_external.response"
                     | "access.credential.revoke.response"
@@ -6308,6 +6324,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::AccessPolicySet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountsList(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountAvatarSet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AccessAccountAvatarGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountRevoke(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessAccountUpsertExternal(payload) => Some(&payload.request_id),
         SessionInboundMessage::AccessCredentialRevoke(payload) => Some(&payload.request_id),

@@ -24,6 +24,7 @@ pub(super) mod naming;
 mod paseo_worktree;
 #[path = "project.rs"]
 mod project;
+pub(crate) use project::icon as project_icon;
 #[path = "project_add.rs"]
 mod project_add;
 #[path = "project_config.rs"]

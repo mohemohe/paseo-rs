@@ -837,6 +837,8 @@ pub struct TimelineEntry {
     pub client_message_id: Option<String>,
     /// A peer prompt keeps its wire identity so a later agent rename updates its label.
     pub sender: Option<paseo_protocol::AgentMessageSender>,
+    /// The person who wrote a prompt, on a host with accounts.
+    pub author: Option<paseo_protocol::UserMessageAuthor>,
     /// The uploaded images a prompt row lists (`user_message.images`).
     pub images: Vec<MessageImage>,
 }

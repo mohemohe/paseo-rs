@@ -6,6 +6,7 @@
 //! interactive control has a stable key plus an explicit role or label where the role alone is
 //! not self-describing.
 
+mod accounts;
 pub(crate) mod add_project;
 mod command_center;
 pub(crate) mod composer;

@@ -1586,6 +1586,8 @@ fn required_permission_for_inbound(
         SessionInboundMessage::AccessStatusGet(_)
         | SessionInboundMessage::AccessAccountsList(_)
         | SessionInboundMessage::AccessAccountUpdate(_)
+        | SessionInboundMessage::AccessAccountAvatarSet(_)
+        | SessionInboundMessage::AccessAccountAvatarGet(_)
         | SessionInboundMessage::AccessCredentialRevoke(_) => {
             InboundPermissionRequirement::Any(ACCOUNT_PERMISSIONS)
         }
@@ -1967,6 +1969,8 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::AccessPolicySet(_) => "access.policy.set.request",
         SessionInboundMessage::AccessAccountsList(_) => "access.accounts.list.request",
         SessionInboundMessage::AccessAccountUpdate(_) => "access.account.update.request",
+        SessionInboundMessage::AccessAccountAvatarSet(_) => "access.account.avatar.set.request",
+        SessionInboundMessage::AccessAccountAvatarGet(_) => "access.account.avatar.get.request",
         SessionInboundMessage::AccessAccountRevoke(_) => "access.account.revoke.request",
         SessionInboundMessage::AccessAccountUpsertExternal(_) => {
             "access.account.upsert_external.request"
@@ -3589,6 +3593,8 @@ fn request_handler(
         | SessionInboundMessage::AccessPolicySet(_)
         | SessionInboundMessage::AccessAccountsList(_)
         | SessionInboundMessage::AccessAccountUpdate(_)
+        | SessionInboundMessage::AccessAccountAvatarSet(_)
+        | SessionInboundMessage::AccessAccountAvatarGet(_)
         | SessionInboundMessage::AccessAccountRevoke(_)
         | SessionInboundMessage::AccessAccountUpsertExternal(_)
         | SessionInboundMessage::AccessCredentialRevoke(_)

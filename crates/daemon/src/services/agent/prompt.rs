@@ -11,6 +11,7 @@ use paseo_agent::{ClaudePromptBlock, ClaudePromptInput, build_claude_prompt};
 use paseo_core::agent_message_queue::PersistedQueuedMessage;
 use paseo_protocol::{
     AgentAttachment, AgentMessageEvent, AgentMessageSender, ImageAttachment, UploadedImage,
+    UserMessageAuthor,
 };
 
 use crate::services::upload::{resolve_uploaded_images, write_uploaded_image};
@@ -25,6 +26,8 @@ pub(super) struct AgentPrompt {
     change_request_url: Option<String>,
     bundled: bool,
     sender: Option<AgentMessageSender>,
+    /// The person who wrote it.
+    author: Option<UserMessageAuthor>,
     pub(super) images: Vec<ImageAttachment>,
     pub(super) attachments: Vec<AgentAttachment>,
     /// The client's optional id (`messageId` of a send, `clientMessageId` of a create).
@@ -46,6 +49,7 @@ impl AgentPrompt {
 
     pub(super) fn set_caller(&mut self, id: NonEmptyString) {
         self.queue_id = Some(uuid::Uuid::new_v4().to_string());
+        self.author = None;
         self.sender = Some(AgentMessageSender {
             id,
             server_id: None,
@@ -245,6 +249,7 @@ pub(super) async fn resolve_prompt(
     attachments: Vec<AgentAttachment>,
     store_inline: bool,
 ) -> Result<AgentPrompt, String> {
+    let author = caller::current_author();
     tokio::task::spawn_blocking(move || {
         let mut resolved = resolve_uploaded_images(&paseo_home, &images, &attachments)?;
         // Validate all attachments first. Queue admission stores originals in queued_attachments.
@@ -261,6 +266,7 @@ pub(super) async fn resolve_prompt(
             images: resolved.images,
             attachments: resolved.attachments,
             uploaded_images: resolved.uploaded,
+            author,
             ..Default::default()
         })
     })
@@ -322,6 +328,10 @@ pub(super) async fn queued_prompt(
         .is_some()
         .then(|| item.id.lossy().to_owned());
     prompt.queue_id = Some(item.id.lossy().to_owned());
+    prompt.author = match (&item.source, &item.author) {
+        (None, Some(sender)) => caller::author(sender.lossy_value()),
+        _ => None,
+    };
     prompt.provider_switch = provider_switch::of_row(item)?.map(Box::new);
     let source = item.source.as_ref().map(LosslessJson::lossy_value);
     if let Some(source) = source
@@ -397,6 +407,7 @@ pub(super) async fn record_submitted_prompt(
                     client_message_id: prompt.client_message_id.clone(),
                     images: (!prompt.uploaded_images.is_empty())
                         .then(|| prompt.uploaded_images.clone()),
+                    author: prompt.author.clone(),
                 }
             },
         ),

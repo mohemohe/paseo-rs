@@ -91,6 +91,7 @@ fn prompt_event(id: &str, text: String) -> Event {
             message_id: None,
             client_message_id: None,
             images: None,
+            author: None,
         },
     )
 }

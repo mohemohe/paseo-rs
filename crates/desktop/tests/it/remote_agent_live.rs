@@ -361,8 +361,13 @@ fn bridge_streams_the_watched_remote_agent_timeline() {
             view.timeline.iter().any(|entry| {
                 entry.kind == TimelineKind::User
                     && entry.body.contains("hello from the remote composer")
+                    && entry.author.is_some()
             })
         })
+    });
+    // Who else uses that host decides whether the prompt names its author.
+    pump_until(&mut rt, started, "the accounts of the peer host", |rt| {
+        support::knows_accounts(&rt.state, &remote_server_id)
     });
 
     handle

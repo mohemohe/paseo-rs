@@ -196,6 +196,62 @@ pub struct AccessAccountsListResponsePayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AccessAvatarSource {
+    /// The initial of the account.
+    Default,
+    Upload {
+        /// At most 512 KiB as base64.
+        data: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessAvatarPayload {
+    pub data: String,
+    pub mime_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessAccountAvatarSetRequest {
+    pub request_id: String,
+    /// The account that asks when missing.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_id: Option<String>,
+    pub source: AccessAvatarSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessAccountAvatarSetResponsePayload {
+    pub request_id: String,
+    pub account_id: String,
+    pub avatar_revision: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessAccountAvatarGetRequest {
+    pub request_id: String,
+    pub account_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessAccountAvatarGetResponsePayload {
+    pub request_id: String,
+    pub account_id: String,
+    pub avatar_revision: RequiredNullable<String>,
+    pub avatar: RequiredNullable<AccessAvatarPayload>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessAccountsChangedPayload {
     pub subscription_id: String,

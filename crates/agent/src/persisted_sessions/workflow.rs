@@ -59,6 +59,7 @@ pub(super) fn replay(
                     message_id: None,
                     client_message_id: None,
                     images: None,
+                    author: None,
                 },
                 started,
             ));

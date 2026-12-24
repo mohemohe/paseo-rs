@@ -3323,10 +3323,12 @@ async fn peer_message_steers_only_with_capability_and_projects_as_tool_call() {
     .await;
     let timeline = receive_session_type(&mut modern, "fetch_agent_timeline_response").await;
     let entries = timeline["payload"]["entries"].as_array().unwrap();
-    let turn = &entries
+    let prompt = entries
         .iter()
         .find(|entry| entry["item"]["type"] == "user_message")
-        .unwrap()["turnId"];
+        .unwrap();
+    assert_eq!(prompt["item"]["author"]["accountId"], "owner", "{timeline}");
+    let turn = &prompt["turnId"];
     assert!(turn.is_string(), "{timeline}");
     let mut bodies = Vec::new();
     for entry in entries

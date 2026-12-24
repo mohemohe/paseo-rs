@@ -45,13 +45,35 @@ pub(super) fn resolve(home: &Path, project: &ProjectRecord) -> Option<(&'static 
     discover(home, Path::new(&project.root_path)).map(|icon| ("automatic", icon))
 }
 
-pub(super) fn revision(source: &str, icon: &ProjectIcon) -> String {
+pub(crate) fn revision(source: &str, icon: &ProjectIcon) -> String {
     let hash = Sha256::new()
         .chain_update(&icon.mime_type)
         .chain_update([0])
         .chain_update(&icon.data)
         .finalize();
     format!("{source}:{hash:x}")
+}
+
+/// The square image an upload stands for, taken out of an ICO container if it can be.
+pub(crate) fn decode_square(data: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = decode(data)?;
+    let image = ico_png(&bytes).map(<[u8]>::to_vec).unwrap_or(bytes);
+    validate(&image)?;
+    Ok(image)
+}
+
+/// How a square image goes to clients.
+pub(crate) fn payload(image: &[u8]) -> ProjectIcon {
+    ProjectIcon {
+        mime_type: detect(image).0.to_owned(),
+        data: base64_encode(image),
+    }
+}
+
+pub(crate) fn read_square(path: &Path) -> Option<ProjectIcon> {
+    let bytes = bounded_read(path, MAX_BYTES)?;
+    validate(&bytes).ok()?;
+    Some(payload(&bytes))
 }
 
 fn bounded_read(path: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -69,11 +91,7 @@ fn bounded_read(path: &Path, limit: usize) -> Option<Vec<u8>> {
 }
 
 fn read(home: &Path, id: &str) -> Option<ProjectIcon> {
-    let bytes = bounded_read(&path(home, id), MAX_BYTES)?;
-    Some(ProjectIcon {
-        mime_type: validate(&bytes).ok()?.to_owned(),
-        data: base64_encode(&bytes),
-    })
+    read_square(&path(home, id))
 }
 
 // Match Buffer.from(data, "base64"), but stop at the decoded size limit.

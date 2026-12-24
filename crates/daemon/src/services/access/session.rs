@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use paseo_protocol::{
+    AccessAccountAvatarGetResponsePayload, AccessAccountAvatarSetResponsePayload,
     AccessAccountRevokeResponsePayload, AccessAccountUpdateResponsePayload,
     AccessAccountUpsertExternalResponsePayload, AccessAccountsChangedPayload,
     AccessAccountsListRequest, AccessAccountsListResponsePayload,
@@ -124,6 +125,33 @@ async fn execute(
                 payload: Box::new(AccessAccountUpdateResponsePayload {
                     request_id,
                     account,
+                }),
+            }
+        }
+        Request::AccessAccountAvatarSet(request) => {
+            let request_id = request.request_id.clone();
+            let (account_id, avatar_revision, change) =
+                run(access, move |access| access.set_avatar(&actor, *request)).await?;
+            publish(&[change]);
+            services.daemon_config.broadcast_server_info().await;
+            Response::AccessAccountAvatarSetResponse {
+                payload: Box::new(AccessAccountAvatarSetResponsePayload {
+                    request_id,
+                    account_id,
+                    avatar_revision: avatar_revision.into(),
+                }),
+            }
+        }
+        Request::AccessAccountAvatarGet(request) => {
+            let id = request.account_id.clone();
+            let (avatar_revision, avatar) =
+                run(access, move |access| access.avatar(&id)).await?.unzip();
+            Response::AccessAccountAvatarGetResponse {
+                payload: Box::new(AccessAccountAvatarGetResponsePayload {
+                    request_id: request.request_id,
+                    account_id: request.account_id,
+                    avatar_revision: avatar_revision.into(),
+                    avatar: avatar.into(),
                 }),
             }
         }

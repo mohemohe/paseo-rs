@@ -4697,6 +4697,54 @@ fn remote_entry(id: &str, seq: u64, body: &str) -> crate::state::TimelineEntry {
 }
 
 #[test]
+fn a_prompt_names_its_author_on_a_shared_host() {
+    let (mut state, commands) = remote_peer_link_state();
+    let host = crate::state::displayed_host_id(&state);
+    let account = |id: &str, label: &str, revision: Option<&str>| {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "service":false, "label":label, "avatarRevision":revision
+        }))
+        .unwrap()
+    };
+    state.accounts.insert(
+        host.clone(),
+        vec![
+            account("owner", "Taylor", None),
+            account("acc_1", "Morgan", Some("custom:1")),
+        ],
+    );
+    let mut prompt = remote_entry("prompt", 1, "Hello");
+    prompt.author = Some(paseo_protocol::UserMessageAuthor {
+        account_id: "acc_1".into(),
+        label: "Old name".into(),
+        avatar_revision: Default::default(),
+    });
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![prompt];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("timeline-entry-prompt-author").is_some());
+    let texts = |needle: &str| {
+        rt.elements()
+            .iter()
+            .any(|own| own.text.as_deref() == Some(needle))
+    };
+    assert!(texts("Morgan") && !texts("Old name"));
+    // The image is asked for once, however often the row is drawn.
+    let asked: Vec<_> = commands
+        .try_iter()
+        .filter(|command| matches!(command, BridgeCommand::FetchAccountAvatar { .. }))
+        .collect();
+    assert!(
+        asked
+            == [BridgeCommand::FetchAccountAvatar {
+                server_id: host,
+                account_id: "acc_1".into(),
+                revision: "custom:1".into(),
+            }]
+    );
+}
+
+#[test]
 fn remote_peer_link_fetches_remote_agent_without_toast() {
     let (state, commands) = remote_peer_link_state();
     let selected_workspace = state.selected_workspace.clone();

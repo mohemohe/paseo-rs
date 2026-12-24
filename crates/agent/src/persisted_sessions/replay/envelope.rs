@@ -129,6 +129,7 @@ fn entry(
                 message_id: provider_id.map(str::to_owned),
                 client_message_id: Some(id),
                 images: None,
+                author: None,
             });
         }
         "change-request-update" if !legacy => {
@@ -225,6 +226,7 @@ mod tests {
             message_id: Some("provider".into()),
             client_message_id: None,
             images: None,
+            author: None,
         });
         assert!(matches!(&items[..],
             [Item::ToolCall { call_id, name, status: ToolCallStatus::Completed,

@@ -313,6 +313,14 @@ async fn serve_once(
             return Outcome::Disconnected(message);
         }
     }
+    let accounts_request = setup::supports(&client, "daemonAccounts").then(new_request_id);
+    if let Some(id) = &accounts_request
+        && let Err(error) = client.send(host_devices::accounts_request(id)).await
+    {
+        let message = connected_host_error(lang, error);
+        client.close().await;
+        return Outcome::Disconnected(message);
+    }
     let mut commands_open = true;
     loop {
         enum Step {
@@ -339,7 +347,26 @@ async fn serve_once(
                 commands_open = false;
                 continue;
             }
+            Step::Message(Ok(SessionOutboundMessage::AccessAccountsListResponse { payload })) => {
+                emit(BridgeEvent::HostAccounts {
+                    server_id: server_id.to_owned(),
+                    accounts: payload.accounts,
+                });
+                continue;
+            }
+            Step::Message(Ok(SessionOutboundMessage::AccessAccountsChanged { payload })) => {
+                emit(BridgeEvent::HostAccounts {
+                    server_id: server_id.to_owned(),
+                    accounts: payload.accounts,
+                });
+                continue;
+            }
             Step::Message(Ok(message)) => message,
+            // Without the list, prompts name the authors they recorded.
+            Step::Message(Err(
+                ClientError::Rpc { request_id, .. }
+                | ClientError::InvalidResponse { request_id, .. },
+            )) if accounts_request.as_ref() == Some(&request_id) => continue,
             Step::Message(Err(error)) => {
                 if let ClientError::Rpc { request_id, .. }
                 | ClientError::InvalidResponse { request_id, .. } = &error

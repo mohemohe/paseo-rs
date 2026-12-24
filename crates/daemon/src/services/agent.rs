@@ -496,7 +496,7 @@ enum SessionCommand {
     },
     Retire(Option<Box<idle_runtime_cleanup::Request>>),
     SendPrompt {
-        prompt: prompt::AgentPrompt,
+        prompt: Box<prompt::AgentPrompt>,
         delivery: DirectDelivery,
         session_mode: Option<String>,
         queue_stop_generation: u64,
@@ -4178,7 +4178,7 @@ async fn send_direct_prompt(
     let (respond, response) = oneshot::channel();
     if commands
         .send(SessionCommand::SendPrompt {
-            prompt,
+            prompt: Box::new(prompt),
             delivery,
             session_mode,
             queue_stop_generation,
@@ -4515,7 +4515,7 @@ async fn dispatch_direct_with_receipt(
     let (respond, response) = oneshot::channel();
     if commands
         .send(SessionCommand::SendPrompt {
-            prompt,
+            prompt: Box::new(prompt),
             delivery: DirectDelivery::Client(behavior),
             session_mode,
             queue_stop_generation,
@@ -14051,6 +14051,7 @@ mod tests {
                 message_id: None,
                 text: "queued prompt".into(),
                 images: None,
+                author: None,
             },
             None,
             None,
@@ -14090,6 +14091,7 @@ mod tests {
                 message_id: None,
                 text: "queued prompt".into(),
                 images: None,
+                author: None,
             },
             None,
             None,

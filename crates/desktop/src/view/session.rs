@@ -564,6 +564,12 @@ fn timeline_entries(
         .get(&agent.id)
         .filter(|_| child.is_none() && !session.remote);
     let gaps = page.into_iter().flat_map(|page| page.gaps());
+    let displayed = crate::state::displayed_host(state);
+    let accounts = session
+        .server_id
+        .or(displayed)
+        .and_then(|host| crate::accounts::listed(state, host));
+    *session.source.authors.borrow_mut() = crate::accounts::authors(rows, &slots, accounts);
     if !session.remote {
         session
             .source
@@ -1355,6 +1361,33 @@ fn user_message(
             label
         };
         message.push_child(row().w_full().justify_end().mb(4.0).child(control));
+    }
+    if let Some(author) = session.source.authors.borrow().get(&entry.id) {
+        let account = (author.account_id.as_str(), author.label.as_str());
+        let revision = author.avatar_revision.as_value().map(String::as_str);
+        message.push_child(
+            row()
+                .key(format!("timeline-entry-{}-author", entry.id))
+                .w_full()
+                .h(28.0)
+                .justify_end()
+                .center_y()
+                .gap(6.0)
+                .child(super::accounts::avatar(
+                    state,
+                    server_id.unwrap_or_default(),
+                    account,
+                    revision,
+                    18.0,
+                ))
+                .child(
+                    text(author.label.clone())
+                        .shrink()
+                        .truncate()
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                ),
+        );
     }
     message
         .child(user_bubble(

@@ -1017,6 +1017,12 @@ fn manager_devices_status_clients_and_unsupported_pairing() {
                     .iter()
                     .any(|client| client.is_current_session)
                 && devices.unsupported
+                && devices.access.snapshot.is_some()
+        });
+        // The page and the workspace both hear about the new name and image.
+        rt.update(|s, _| support::save_profile(s, "Aki", PNG.to_vec()));
+        pump_until(rt, started, "the edited profile", |rt| {
+            support::drawn_profile(&rt.state) == Some("Aki")
         });
     });
 }
