@@ -329,6 +329,8 @@ pub(crate) struct RenderingState {
     pub input: PanelRenderInput,
     pub context_stack: Vec<(u64, JsValue)>,
     pub shortcuts: crate::shortcuts::MountedShortcuts,
+    /// The paths of the `Pressable`s in some state.
+    pub pressables: BTreeSet<String>,
 }
 
 /// Rust-only host state stored in Boa's HostDefined slot. It is accessed only
@@ -377,6 +379,10 @@ pub(crate) struct PluginClientHostState {
     pub file_panel_exports: Option<JsObject>,
     /// What takes the events of each mounted `HtmlFrame`, by the ID it gave itself.
     pub html_frames: BTreeMap<String, JsFunction>,
+    /// The states of `crate::press` each `Pressable` is in, by its instance and path.
+    pub press_states: BTreeMap<(u64, String), u8>,
+    /// The states a function of a `Pressable` read.
+    pub press_reads: u8,
     /// What each mounted pill or sidebar item last passed to `openPopover`, by its instance.
     pub item_popovers: BTreeMap<u64, JsFunction>,
     /// Effect cleanups of unmounted components, run by the worker outside any borrow.
@@ -453,6 +459,8 @@ impl PluginClientHostState {
             closed_file_tabs: BTreeSet::new(),
             file_panel_exports: None,
             html_frames: BTreeMap::new(),
+            press_states: BTreeMap::new(),
+            press_reads: 0,
             item_popovers: BTreeMap::new(),
             pending_cleanups: Vec::new(),
             pending_operations: BTreeMap::new(),
@@ -660,6 +668,7 @@ impl PluginClientHostState {
         self.dirty_instances.remove(&id);
         let _ = self.instances.remove(&id);
         self.item_popovers.remove(&id);
+        self.press_states.retain(|(instance, _), _| *instance != id);
         let scopes: Vec<_> = self
             .hooks
             .keys()

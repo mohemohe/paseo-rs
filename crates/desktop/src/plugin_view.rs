@@ -1840,11 +1840,49 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, handler_id);
             });
     }
-    if let Some(handler_id) = events.get(paseo_plugin_ui::PAN_GESTURE_EVENT).copied() {
+    // A state that began before the control was disabled still ends.
+    let state_changed = |event: &str| {
+        let handler_id = events.get(event).copied()?;
+        let plugin_id = plugin_id.to_owned();
+        let panel_id = tree.panel_id.clone();
+        let revision = tree.revision;
+        Some(move |state: &mut State, on: bool| {
+            if on && pressable_disabled {
+                return;
+            }
+            dispatch_plugin_ui_event_with_payload(
+                state,
+                &plugin_id,
+                &panel_id,
+                revision,
+                handler_id,
+                Some(on.into()),
+            );
+        })
+    };
+    if let Some(changed) = state_changed(paseo_plugin_ui::HOVERED_EVENT) {
+        element = element.on_hover_change(move |state: &mut State, on, _| changed(state, on));
+    }
+    if let Some(changed) = state_changed(paseo_plugin_ui::FOCUSED_EVENT) {
+        element = element
+            .focusable(!pressable_disabled)
+            .on_focus_change(move |state: &mut State, on, _| changed(state, on));
+    }
+    let pressed = state_changed(paseo_plugin_ui::PRESSED_EVENT);
+    let pan = events.get(paseo_plugin_ui::PAN_GESTURE_EVENT).copied();
+    if pressed.is_some() || pan.is_some() {
         let plugin_id = plugin_id.to_owned();
         let panel_id = tree.panel_id.clone();
         let revision = tree.revision;
         element = element.on_drag(move |state: &mut State, drag, _| {
+            if let Some(changed) = &pressed
+                && drag.phase != rune::Phase::Move
+            {
+                changed(state, drag.phase == rune::Phase::Down);
+            }
+            let Some(handler_id) = pan else {
+                return;
+            };
             let phase = match drag.phase {
                 rune::Phase::Down => "down",
                 rune::Phase::Move => "move",
@@ -3575,6 +3613,101 @@ mod tests {
             .collect();
         let expected = [("down", 10.0), ("move", 20.0), ("move", 34.0), ("up", 34.0)];
         assert_eq!(phases, expected.map(|(phase, y)| (phase.to_owned(), y)));
+    }
+
+    #[test]
+    fn a_pressable_reports_its_states_around_its_press() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.bridge_commands = Some(commands);
+        let mut rt = rune::Runtime::new(
+            state,
+            |state, _| {
+                let events = [
+                    ("onPress", 1),
+                    (paseo_plugin_ui::PRESSED_EVENT, 2),
+                    (paseo_plugin_ui::FOCUSED_EVENT, 3),
+                    (paseo_plugin_ui::HOVERED_EVENT, 4),
+                    (paseo_plugin_ui::PAN_GESTURE_EVENT, 5),
+                ];
+                let events = events.map(|(name, handler)| (name.to_owned(), handler));
+                let mut events = BTreeMap::from(events);
+                if state.settings_list {
+                    events.remove("onPress");
+                }
+                let pressable = NeutralNode::Element {
+                    component: HostComponentKind::Pressable,
+                    key: None,
+                    props: BTreeMap::from([("disabled".into(), json!(!state.sidebar_open))]),
+                    style: serde_json::from_value(json!({"width": 80, "height": 24})).unwrap(),
+                    accessibility_role: None,
+                    accessibility_label: None,
+                    events,
+                    children: vec![],
+                };
+                let tree = NeutralUiTree {
+                    panel_id: "form".into(),
+                    instance_id: 1,
+                    revision: 1,
+                    root: node(HostComponentKind::View, json!({}), vec![pressable]),
+                    shortcuts: Default::default(),
+                };
+                render_neutral_tree(&tree, "test", &PluginPalette::new(theme::theme(true)))
+            },
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        let sent = || {
+            let commands = received.try_iter().filter_map(|command| match command {
+                crate::bridge::BridgeCommand::DispatchPluginUiEvent {
+                    handler_id,
+                    payload,
+                    ..
+                } if handler_id != 5 => Some((handler_id, payload)),
+                _ => None,
+            });
+            commands.collect::<Vec<_>>()
+        };
+        let state = |handler, on: bool| (handler, Some(json!(on)));
+        rt.frame(0.0);
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(0.016);
+        assert_eq!(sent(), [state(4, true)]);
+        rt.pointer_down(10.0, 10.0);
+        rt.frame(0.016);
+        assert_eq!(sent(), [state(3, true), state(2, true)]);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.016);
+        assert_eq!(sent(), [state(2, false), (1, None)]);
+
+        // Disabled under the pointer, it takes nothing new and still ends what began.
+        rt.update(|state, _| state.sidebar_open = !state.sidebar_open);
+        rt.frame(0.016);
+        rt.pointer_move(10.0, 90.0);
+        rt.frame(0.016);
+        let ended = sent();
+        assert!(ended.contains(&state(4, false)), "{ended:?}");
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.016);
+        assert!(!sent().iter().any(|(_, on)| *on == Some(json!(true))));
+
+        // One that only shows its states takes focus too.
+        rt.update(|state, _| {
+            state.sidebar_open = !state.sidebar_open;
+            state.settings_list = true;
+        });
+        rt.frame(0.016);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.016);
+        let states = sent();
+        assert!(states.contains(&state(3, true)), "{states:?}");
     }
 
     #[test]

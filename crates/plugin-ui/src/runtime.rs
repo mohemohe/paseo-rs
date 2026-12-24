@@ -8,10 +8,10 @@ use crate::host::{
 use crate::loader::ClientModuleLoader;
 use crate::render::neutralize_root;
 use crate::types::{
-    ComposerSurface, HostCallError, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT,
-    PanelRenderInput, PluginAgentSubscriptionEvent, PluginClientHost, PluginContributions,
-    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, SharedPluginState,
-    SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
+    ComposerSurface, FOCUSED_EVENT, HOVERED_EVENT, HostCallError, NeutralNode, NeutralUiTree,
+    PAN_GESTURE_EVENT, PRESSED_EVENT, PanelRenderInput, PluginAgentSubscriptionEvent,
+    PluginClientHost, PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind,
+    PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
 };
 use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput};
 use boa_engine::builtins::promise::PromiseState;
@@ -1277,6 +1277,7 @@ impl ClientWorker {
                 input: revision_input.clone(),
                 context_stack: Vec::new(),
                 shortcuts: Default::default(),
+                pressables: Default::default(),
             });
             (
                 component,
@@ -1324,12 +1325,20 @@ impl ClientWorker {
                 },
             )
         })();
-        let (used_hooks, mut shortcuts) = {
+        let (used_hooks, mut shortcuts, pressables) = {
             let mut state = self.state.0.borrow_mut();
             state
                 .rendering
                 .take()
-                .map(|rendering| (rendering.used_hooks, rendering.shortcuts))
+                .map(|rendering| {
+                    let RenderingState {
+                        used_hooks,
+                        shortcuts,
+                        pressables,
+                        ..
+                    } = rendering;
+                    (used_hooks, shortcuts, pressables)
+                })
                 .unwrap_or_default()
         };
         shortcuts.settle();
@@ -1357,6 +1366,9 @@ impl ClientWorker {
 
         let (tree, unchanged) = {
             let mut state = self.state.0.borrow_mut();
+            state
+                .press_states
+                .retain(|(id, path), _| *id != instance_id || pressables.contains(path));
             let Some(instance) = state.instances.get_mut(&instance_id) else {
                 return Err(PluginError::job(
                     "workspace panel render",
@@ -3368,13 +3380,24 @@ fn retain_control_ids(
     // A gesture, and the press that ends with it, runs on through the renders it causes,
     // whatever they change.
     let pans = events.contains_key(PAN_GESTURE_EVENT);
+    // So does the press of a control that shows it is pressed.
+    let live = [PRESSED_EVENT, FOCUSED_EVENT, HOVERED_EVENT]
+        .iter()
+        .any(|event| events.contains_key(*event));
+    let same_props = || {
+        let own = |props: &BTreeMap<String, serde_json::Value>| {
+            let mut own = props.clone();
+            own.retain(|name, _| !matches!(name.as_str(), "hoverStyle" | "pressStyle"));
+            own
+        };
+        props == next_props || live && own(props) == own(next_props)
+    };
     if events.is_empty()
         || !pans
-            && (props != next_props
+            && (!same_props()
                 || accessibility_label != next_label
                 || accessibility_role != next_role
-                || style != next_style
-                || children != next_children)
+                || !live && (style != next_style || children != next_children))
     {
         return;
     }

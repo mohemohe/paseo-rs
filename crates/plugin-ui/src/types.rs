@@ -539,6 +539,12 @@ pub enum HtmlFrameEvent {
 /// The event of a view with `PanResponder` handlers. It takes `{gesture, x, y, localX, localY}`.
 pub const PAN_GESTURE_EVENT: &str = "onPanGesture";
 
+/// The events of a `Pressable` that takes part in what a press does to it. Each takes whether the
+/// state began or ended.
+pub const PRESSED_EVENT: &str = "onPressedChange";
+pub const FOCUSED_EVENT: &str = "onFocusedChange";
+pub const HOVERED_EVENT: &str = "onHoveredChange";
+
 /// Synthetic child key carrying a `SettingsSection`'s `trailing` React node to the host renderer.
 pub const SETTINGS_SECTION_TRAILING_KEY: &str = "paseo-settings-section-trailing";
 

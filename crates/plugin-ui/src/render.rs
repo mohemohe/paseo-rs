@@ -2,6 +2,7 @@ use crate::host::{
     HostStateHandle, pop_component_scope, pop_context_value, push_component_scope,
     push_context_value, type_error,
 };
+use crate::press;
 use crate::types::{
     ConsoleStream, HostComponentKind, NeutralNode, PluginIcon, PluginUiEvent,
     SETTINGS_SECTION_TRAILING_KEY, emit_event,
@@ -970,6 +971,12 @@ fn neutralize_element(
     let mut children_values = Vec::new();
     let mut children = Vec::new();
     let mut trailing_children = Vec::new();
+    let mut pressed_states = 0;
+    if component == HostComponentKind::Pressable {
+        pressed_states = press::current(instance_id, path, context)?;
+    }
+    // The states it is drawn from. None when the host can draw every state on its own.
+    let mut live_states = 0;
 
     for key_name in props_object.own_property_keys(context)? {
         let name = match &key_name {
@@ -1006,28 +1013,48 @@ fn neutralize_element(
         match name.as_str() {
             "children" => match value.as_callable() {
                 Some(render) if component == HostComponentKind::Pressable => {
-                    let state = press_state(&props_object, &[], context)?;
+                    // It may pass the states on to components, which read them later.
+                    if render.get(js_string!("length"), context)?.to_boolean() {
+                        live_states = press::PRESSED | press::FOCUSED | press::HOVERED;
+                    }
+                    let state = press::argument(&props_object, pressed_states, context)?;
                     children_values.push(render.call(&JsValue::undefined(), &[state], context)?);
                 }
                 _ => children_values.push(value),
             },
             "style" => {
+                press::take_reads(context)?;
                 merge_style(&value, &props_object, context, &mut style, 0)?;
                 if component == HostComponentKind::Pressable
                     && let Some(function) = value.as_callable()
                 {
-                    let states = [
-                        ("hoverStyle", ["hovered"].as_slice()),
-                        ("pressStyle", &["hovered", "pressed"]),
-                    ];
-                    let mut hovered = BTreeMap::new();
-                    for (name, active) in states {
-                        let state = press_state(&props_object, active, context)?;
+                    let style_in = |active: u8, context: &mut Context| {
+                        let state = press::argument(&props_object, active, context)?;
                         let value = function.call(&JsValue::undefined(), &[state], context)?;
-                        let mut colors = BTreeMap::new();
-                        merge_style(&value, &props_object, context, &mut colors, 0)?;
+                        let mut style = BTreeMap::new();
+                        merge_style(&value, &props_object, context, &mut style, 0)?;
+                        Ok::<_, JsError>(style)
+                    };
+                    let is_color = |name: &str| matches!(name, "backgroundColor" | "borderColor");
+                    let others = |style: &BTreeMap<String, Value>| {
+                        let mut others = style.clone();
+                        others.retain(|name, _| !is_color(name));
+                        others
+                    };
+                    // The host does not know the colors of the focus.
+                    let focus = pressed_states & press::FOCUSED;
+                    if focus != 0 {
+                        style = style_in(focus, context)?;
+                    }
+                    let over = style_in(focus | press::HOVERED, context)?;
+                    let down = style_in(focus | press::HOVERED | press::PRESSED, context)?;
+                    let redrawn = press::take_reads(context)? & press::FOCUSED != 0
+                        || others(&over) != others(&style)
+                        || others(&down) != others(&over);
+                    let mut hovered = BTreeMap::new();
+                    for (name, mut colors) in [("hoverStyle", over), ("pressStyle", down)] {
                         colors.retain(|name, value| {
-                            matches!(name.as_str(), "backgroundColor" | "borderColor")
+                            is_color(name)
                                 // A pressed control is hovered too, so its own color must win.
                                 && (style.get(name) != Some(value) || hovered.contains_key(name))
                         });
@@ -1035,6 +1062,10 @@ fn neutralize_element(
                             props.insert(name.to_owned(), serde_json::json!(colors));
                         }
                         hovered = colors;
+                    }
+                    if redrawn {
+                        style = style_in(pressed_states, context)?;
+                        live_states |= press::take_reads(context)?;
                     }
                 }
             }
@@ -1102,6 +1133,25 @@ fn neutralize_element(
         }
     }
 
+    if component == HostComponentKind::Pressable {
+        if type_name == "TouchableOpacity" {
+            live_states |= press::PRESSED;
+            if pressed_states & press::PRESSED != 0 {
+                let opacity = props.get("activeOpacity").and_then(Value::as_f64);
+                style.insert("opacity".into(), opacity.unwrap_or(0.2).into());
+            }
+        }
+        let events = &mut events;
+        press::listen(
+            instance_id,
+            path,
+            live_states,
+            pressed_states,
+            events,
+            event_handlers,
+            context,
+        )?;
+    }
     if component == HostComponentKind::Icon
         && let Some(svg) = props.get("icon").and_then(|icon| icon["svg"].as_str())
     {
@@ -1270,7 +1320,7 @@ fn with_key(
         .into())
 }
 
-fn register_event_handler(
+pub(crate) fn register_event_handler(
     instance_id: u64,
     function: JsFunction,
     context: &mut Context,
@@ -1288,30 +1338,6 @@ fn register_event_handler(
     Ok(id)
 }
 
-/// What a `Pressable` passes to a function `style` or `children`, with the `active` states on.
-/// The tree is drawn once: the host draws the colors a style has while hovered and pressed, and
-/// everything else is as it rests.
-fn press_state(
-    props: &JsObject,
-    active: &[&str],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
-    let disabled = props.get(js_string!("disabled"), context)?.to_boolean();
-    let attribute = boa_engine::property::Attribute::all();
-    let mut state = ObjectInitializer::new(context);
-    for name in ["pressed", "focused", "hovered"] {
-        state.property(
-            boa_engine::JsString::from(name),
-            active.contains(&name),
-            attribute,
-        );
-    }
-    Ok(state
-        .property(js_string!("disabled"), disabled, attribute)
-        .build()
-        .into())
-}
-
 fn merge_style(
     value: &JsValue,
     props: &JsObject,
@@ -1325,7 +1351,7 @@ fn merge_style(
         ));
     }
     if let Some(callable) = value.as_callable() {
-        let state = press_state(props, &[], context)?;
+        let state = press::argument(props, 0, context)?;
         let resolved = callable.call(&JsValue::undefined(), &[state], context)?;
         return merge_style(&resolved, props, context, result, depth + 1);
     }
