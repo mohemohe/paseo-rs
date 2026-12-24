@@ -8,6 +8,8 @@
 pub(crate) mod activity;
 #[cfg(unix)]
 mod host;
+#[cfg(unix)]
+mod processes;
 mod screen;
 mod session;
 pub(crate) mod shell;
@@ -461,6 +463,15 @@ impl TerminalService {
     pub(crate) async fn shut_down(&self) {
         let keep = self.inner.keep.load(Ordering::SeqCst);
         let sessions = self.all();
+        #[cfg(unix)]
+        let programs = {
+            let running = sessions.iter().filter(|session| !session.has_exited());
+            let pids: Vec<u32> = running.filter_map(|session| session.pid()).collect();
+            let wanted = !keep && !pids.is_empty();
+            let found =
+                tokio::task::spawn_blocking(move || wanted.then(|| processes::Programs::of(&pids)));
+            found.await.ok().flatten()
+        };
         futures_util::future::join_all(sessions.iter().map(|session| async move {
             if keep {
                 session.release().await;
@@ -475,6 +486,13 @@ impl TerminalService {
             }
         }))
         .await;
+        #[cfg(unix)]
+        if let Some(programs) = programs {
+            let left = tokio::task::spawn_blocking(move || programs.finish()).await;
+            for program in left.unwrap_or_default() {
+                tracing::warn!(pid = program.pid, detail = %program.detail, "Cannot end a program of a terminal");
+            }
+        }
     }
 
     /// The terminals a stop or a restart asked to end that may still run.

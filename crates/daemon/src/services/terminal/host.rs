@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
+use super::processes::Programs;
 use super::screen::SCROLLBACK_LINES;
 use super::session::{
     Identity, KILL_WAIT, PtyEvent, STRIPPED_ENV, Start, StreamEvent, TerminalSession,
@@ -397,9 +398,13 @@ pub(super) fn unconfirmed(home: &Path) -> Vec<UnconfirmedTerminal> {
         .collect()
 }
 
-/// Ends the terminal of a record, whichever version of Paseo started it.
-fn end(path: &Path, record: &Record) -> Result<(), UnconfirmedTerminal> {
+/// Ends the terminal of a record, whichever version of Paseo started it, and the programs in it.
+/// Returns what may still run.
+fn end(path: &Path, record: &Record) -> Vec<UnconfirmedTerminal> {
+    let mut programs = None;
     let ended = UnixStream::connect(&record.socket).and_then(|mut stream| {
+        // Only a host that answers proves that the pid is still its own.
+        programs = Some(Programs::below(record.pid));
         stream.set_read_timeout(Some(KILL_WAIT))?;
         stream.write_all(&control(&Request::Kill))?;
         // The host closes the connection once its program ended, and exits.
@@ -413,11 +418,12 @@ fn end(path: &Path, record: &Record) -> Result<(), UnconfirmedTerminal> {
         }
         Ok(())
     });
+    let mut running = programs.map(Programs::finish).unwrap_or_default();
     let failure = match ended {
         Err(error) if !is_gone(&error) => error,
         _ => {
             forget(path, record);
-            return Ok(());
+            return running;
         }
     };
     let _ = write_private_file_atomic(&closing(path), b"");
@@ -427,7 +433,8 @@ fn end(path: &Path, record: &Record) -> Result<(), UnconfirmedTerminal> {
         }
         _ => failure.to_string(),
     };
-    Err(UnconfirmedTerminal::new(record.pid, detail))
+    running.push(UnconfirmedTerminal::new(record.pid, detail));
+    running
 }
 
 fn end_all(records: Vec<(PathBuf, Record)>) -> Vec<UnconfirmedTerminal> {
@@ -438,7 +445,8 @@ fn end_all(records: Vec<(PathBuf, Record)>) -> Vec<UnconfirmedTerminal> {
             .collect();
         ending
             .into_iter()
-            .filter_map(|ending| ending.join().ok()?.err())
+            .filter_map(|ending| ending.join().ok())
+            .flatten()
             .collect()
     })
 }

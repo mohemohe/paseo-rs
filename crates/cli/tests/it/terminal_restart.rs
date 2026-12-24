@@ -168,6 +168,22 @@ impl Client {
         }
     }
 
+    /// Starts a program that ignores the hangup and being asked to end, and returns its pid.
+    async fn detach(&mut self, terminal: &str, dir: &Path) -> String {
+        let file = dir.join("pid");
+        let _ = std::fs::remove_file(&file);
+        // As `nohup` does, which needs a login session on macOS.
+        let line = "/bin/sh -c 'trap \"\" HUP TERM; echo $$ > pid.new; mv pid.new pid; \
+                    while :; do sleep 1; done' >/dev/null 2>&1 &";
+        self.run(terminal, line).await;
+        let started = std::time::Instant::now();
+        while !file.exists() {
+            assert!(started.elapsed() < WAIT, "the program did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::read_to_string(file).unwrap().trim().to_owned()
+    }
+
     async fn terminals(&mut self) -> Value {
         self.request(
             json!({"type":"list_terminals_request"}),
@@ -176,6 +192,13 @@ impl Client {
         .await["terminals"]
             .clone()
     }
+}
+
+fn runs(pid: impl AsRef<str>) -> bool {
+    let probe = Command::new("/bin/kill")
+        .args(["-0", pid.as_ref()])
+        .output();
+    probe.unwrap().status.success()
 }
 
 #[tokio::test]
@@ -244,10 +267,12 @@ async fn stopping_ends_terminals_unless_told_otherwise() {
     let dir = tempfile::tempdir().unwrap();
     home.daemon(&["start"]);
     let mut client = home.connect().await;
-    client.open_terminal(dir.path()).await;
+    let terminal = client.open_terminal(dir.path()).await;
     assert!(!home.hosts().is_empty());
+    let detached = client.detach(&terminal, dir.path()).await;
     home.daemon(&["restart", "--kill-terminals"]);
     assert_eq!(home.hosts(), Vec::<PathBuf>::new());
+    assert!(!runs(&detached), "a program that ignores the hangup ends");
 
     let mut client = home.connect().await;
     assert_eq!(client.terminals().await, json!([]));
@@ -258,11 +283,14 @@ async fn stopping_ends_terminals_unless_told_otherwise() {
     // Terminals that were kept end with the next plain stop, daemon or not.
     home.daemon(&["start"]);
     let mut client = home.connect().await;
-    client.open_terminal(dir.path()).await;
+    let terminal = client.open_terminal(dir.path()).await;
+    let detached = client.detach(&terminal, dir.path()).await;
     home.daemon(&["stop", "--keep-terminals"]);
     assert!(!home.hosts().is_empty());
+    assert!(runs(&detached));
     assert_eq!(home.daemon(&["stop"])["action"], "not_running");
     assert_eq!(home.hosts(), Vec::<PathBuf>::new());
+    assert!(!runs(&detached));
 }
 
 #[tokio::test]
