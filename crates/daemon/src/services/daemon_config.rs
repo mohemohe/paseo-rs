@@ -564,25 +564,40 @@ impl DaemonConfigStore {
             .events
             .recipients(SessionEventSubscription::StatusServerInfo)
         {
-            if !self.password.is_registered(ctx.connection_id()) {
-                continue;
+            if self.password.is_registered(ctx.connection_id()) {
+                self.send_server_info(&ctx, tags, configured).await;
             }
-            for tag in tags {
-                let mut payload = self.server_info.as_ref().clone();
-                payload.password_configured = Some(configured);
-                payload.permissions = ctx.effective_permissions();
-                payload.source_id = Some(ctx.hosts.source().to_owned());
-                payload.extra.extend(ctx.current_account());
-                if let Some(tag) = tag {
-                    payload
-                        .extra
-                        .insert("subscriptionId".into(), Value::String(tag));
-                }
-                ctx.send_session(Response::Status {
-                    payload: Box::new(payload),
-                })
-                .await;
+        }
+    }
+
+    /// Sends one session what changed about it, if it listens.
+    pub(crate) async fn tell_server_info(&self, ctx: &SessionContext) {
+        let tags = super::events::selected(ctx, SessionEventSubscription::StatusServerInfo);
+        self.send_server_info(ctx, tags, self.password.configured())
+            .await;
+    }
+
+    async fn send_server_info(
+        &self,
+        ctx: &SessionContext,
+        tags: Vec<Option<String>>,
+        configured: bool,
+    ) {
+        for tag in tags {
+            let mut payload = self.server_info.as_ref().clone();
+            payload.password_configured = Some(configured);
+            payload.permissions = ctx.effective_permissions();
+            payload.source_id = Some(ctx.hosts.source().to_owned());
+            payload.extra.extend(ctx.current_account());
+            if let Some(tag) = tag {
+                payload
+                    .extra
+                    .insert("subscriptionId".into(), Value::String(tag));
             }
+            ctx.send_session(Response::Status {
+                payload: Box::new(payload),
+            })
+            .await;
         }
     }
 

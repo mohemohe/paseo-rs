@@ -46,6 +46,7 @@ use self::screen::Replay;
 pub(crate) use self::session::TerminalSession;
 use self::session::{PtyEvent, SpawnOptions, StreamEvent};
 use crate::router::{OutboundSender, SessionContext, iso8601_utc_now};
+use crate::services::access::grant::Needs;
 use crate::services::plugin::lifecycle;
 use crate::services::workspace::WorkspaceService;
 
@@ -1093,6 +1094,9 @@ pub(crate) async fn subscribe_terminal(
     ) {
         release().await;
     }
+    let id = &request.terminal_id;
+    let place = serde_json::json!({"type": "subscribe_terminal_request", "terminalId": id});
+    ctx.hold_subscription_to(&host_id, Needs::place(place));
     let chunked = ctx.delivery_capabilities().terminal_chunked_replay;
     let Some(attached) = session.attach(replay_lines(request.restore.as_ref(), chunked)) else {
         if let Some(release) = ctx.take_subscription_release(&host_id) {

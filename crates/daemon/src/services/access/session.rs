@@ -465,9 +465,7 @@ pub(crate) fn publish(
                 label_changed,
                 permissions_changed,
             } => {
-                if *permissions_changed {
-                    password.renegotiate(id);
-                }
+                password.account_updated(id);
                 let payload = json!({"action": "updated", "accountId": id,
                     "labelChanged": label_changed, "permissionsChanged": permissions_changed});
                 ("access.account.change.after", payload)

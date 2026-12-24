@@ -25,6 +25,7 @@ use paseo_protocol::{
 use super::watch::{CheckoutWatch, DIFF_DEBOUNCE};
 use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, diff, mutation};
 use crate::router::SessionContext;
+use crate::services::access::grant::Needs;
 use crate::services::workspace::WorkspaceUpdatePublisher;
 
 /// Which mutation a `checkout_*_request` asked for.
@@ -301,6 +302,8 @@ impl GitRuntimeService {
             error: previous.error.clone(),
             diff_too_large: previous.diff_too_large,
         };
+        let place = serde_json::json!({"type": "subscribe_checkout_diff_request", "cwd": cwd});
+        let owner = ids.id.clone();
         let outbound = ctx.subscription_outbound(&ids.id);
         let mut disconnect = ctx.disconnect_watch();
         let git = self.clone();
@@ -354,6 +357,7 @@ impl GitRuntimeService {
         ) {
             release().await;
         }
+        ctx.hold_subscription_to(&owner, Needs::scope(place));
         if ctx
             .send_session(SessionOutboundMessage::SubscribeCheckoutDiffResponse {
                 payload: Box::new(response),

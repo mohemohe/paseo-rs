@@ -53,7 +53,7 @@ async fn a_scope_hides_the_rest_of_the_daemon() {
         let create = json!({"type":"create_terminal_request","cwd":dir,"workspaceId":workspace});
         let created = owner.request(create, "create_terminal_response").await;
         let terminal = created["terminal"]["id"].as_str().unwrap().to_owned();
-        let create = json!({"type":"schedule/create","prompt":"work",
+        let create = json!({"type":"schedule/create","prompt":"work","runOnCreate":false,
             "cadence":{"type":"every","everyMs":3_600_000},
             "target":{"type":"new-agent","config":{"provider":"claude","cwd":dir}}});
         let created = owner.request(create, "schedule/create/response").await;
@@ -63,6 +63,20 @@ async fn a_scope_hides_the_rest_of_the_daemon() {
     let (a, b) = (work.join("a"), work.join("b"));
 
     let mut guest = connect(&daemon, "guest").await;
+    let mut slots = Vec::new();
+    for [_, _, terminal, _] in &ids {
+        let subscribe = json!({"type":"subscribe_terminal_request","terminalId":terminal});
+        let opened = guest
+            .request(subscribe, "subscribe_terminal_response")
+            .await;
+        slots.push(u8::try_from(opened["slot"].as_u64().unwrap()).unwrap());
+    }
+    let mut files = Vec::new();
+    for path in [&a, &b] {
+        let subscribe = json!({"type":"fs.file.subscribe.request","cwd":path,"path":"file.txt"});
+        let opened = guest.request(subscribe, "fs.file.subscribe.response").await;
+        files.push(opened["subscriptionId"].clone());
+    }
     let sessions = json!({"type":"daemon.clients.list.request"});
     let sessions = guest
         .request(sessions, "daemon.clients.list.response")
@@ -78,8 +92,24 @@ async fn a_scope_hides_the_rest_of_the_daemon() {
     assert_eq!(set["updated"], true, "{set}");
     assert_eq!(set["scope"], json!({"pathPrefixes":[a]}), "{set}");
 
-    // The session keeps the scope, and what it opened before is gone.
-    let mut guest = connect(&daemon, "guest").await;
+    // The connection stays. What it opened before is gone if it is out of the scope.
+    for _ in 0..2 {
+        guest.request(json!({"type":"ping"}), "pong").await;
+    }
+    for ([_, _, terminal, _], data) in ids.iter().zip(["echo sho''wn\r", "echo hid''den\r"]).rev() {
+        let message = json!({"type":"input","data":data});
+        let input = json!({"type":"terminal_input","terminalId":terminal,"message":message});
+        owner.send_session(input).await;
+    }
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("shown") {
+        let frame = guest.binary().await;
+        if frame[1] == slots[0] {
+            shown.extend_from_slice(&frame[2..]);
+        } else {
+            assert!(!String::from_utf8_lossy(&frame[2..]).contains("hidden"));
+        }
+    }
     let lists = [
         (
             "project.list.request",
@@ -159,7 +189,12 @@ async fn a_scope_hides_the_rest_of_the_daemon() {
     owner
         .request(lift, "access.session.set_scope.response")
         .await;
-    let mut guest = connect(&daemon, "guest").await;
+    // Except for the subscriptions that ended.
+    for path in [&b, &a] {
+        fs::write(path.join("file.txt"), "changed").unwrap();
+    }
+    let update = guest.event("fs.file.update").await;
+    assert_eq!(update["subscriptionId"], files[0], "{update}");
     let (request, response, at) = lists[1];
     let seen = list(&mut guest, json!({"type": request}), response, at).await;
     assert_eq!(seen.len(), 2);

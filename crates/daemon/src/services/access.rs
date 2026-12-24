@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use crate::services::plugin::Identity;
 
 mod avatars;
+pub(crate) mod grant;
 pub(crate) mod scope;
 pub(crate) mod session;
 mod store;

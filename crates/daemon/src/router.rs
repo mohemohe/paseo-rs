@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use crate::services::DaemonServices;
+use crate::services::access::grant::{Grant, Needs};
 use crate::services::access::{Access, Principal, Requirement, scope};
 use crate::services::agent::AgentRequest;
 use crate::services::browser::BROWSER_HOST;
@@ -258,7 +259,7 @@ impl OutboundSender {
     }
 
     pub(crate) async fn send_text(&self, mut text: String) -> bool {
-        if let Some(guard) = self.scope.get().filter(|guard| guard.limits()) {
+        if let Some(guard) = self.scope.get().filter(|guard| guard.filters()) {
             match guard.outbound(text).await {
                 Some(allowed) => text = allowed,
                 // The connection is fine. The client just does not hear about it.
@@ -513,10 +514,14 @@ pub(crate) struct OwnedSubscriptionIds {
     pub(crate) response_id: String,
 }
 
+/// Upstream family of the subscriptions to plugins.
+pub(crate) const PLUGIN_RPC: &str = "plugin-rpc";
+
 struct SubscriptionEntry {
     family: String,
     response_id: String,
     release: SubscriptionReleaseHandle,
+    needs: Option<Needs>,
 }
 
 #[derive(Default)]
@@ -573,6 +578,7 @@ impl SubscriptionRegistry {
                 family: family.to_owned(),
                 response_id: ids.response_id,
                 release,
+                needs: None,
             },
         ) {
             displaced.push(previous.release);
@@ -702,7 +708,7 @@ pub(crate) struct SessionContext {
     auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
     /// Whom the session acts for, in the accounts of the daemon.
     principal: Arc<OnceLock<(Principal, Arc<Access>)>>,
-    effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
+    grant: Arc<OnceLock<Arc<Grant>>>,
     /// What plugins allow the session. Another connection of the session can narrow it.
     session_limits: Arc<OnceLock<watch::Receiver<Limits>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
@@ -733,7 +739,7 @@ impl SessionContext {
             client_id: Arc::new(OnceLock::new()),
             auth_method: Arc::new(OnceLock::new()),
             principal: Arc::default(),
-            effective_permissions: Arc::new(OnceLock::new()),
+            grant: Arc::default(),
             session_limits: Arc::default(),
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
@@ -771,7 +777,9 @@ impl SessionContext {
         if let Some((principal, access)) = other.principal.get() {
             self.set_principal(principal.clone(), Arc::clone(access));
         }
-        self.set_effective_permissions(other.permissions());
+        if let Some(grant) = other.grant() {
+            self.set_grant(Arc::clone(grant));
+        }
         if let Some(limits) = other.session_limits() {
             self.set_session_limits(limits.clone());
         }
@@ -825,27 +833,17 @@ impl SessionContext {
     }
 
     fn holds(&self, permission: &DaemonPermission) -> bool {
-        self.effective_permissions
-            .get()
-            .is_some_and(|permissions| permissions.contains(permission))
+        self.grant().is_some_and(|grant| grant.holds(permission))
             && self
                 .session_limits
                 .get()
                 .is_none_or(|limits| limits.borrow().allows(permission))
     }
 
-    /// Whether the session was allowed something else at the hello.
-    pub(crate) fn limits_changed(&self) -> bool {
-        self.effective_permissions
-            .get()
-            .is_some_and(|permissions| !permissions.iter().all(|own| self.holds(own)))
-            || self.scope().is_some_and(scope::Guard::changed)
-    }
-
-    /// Holds the session to its scope from now on.
+    /// Holds the session to its scope and its permissions from now on.
     pub(crate) fn guard_scope(&self, services: &Arc<DaemonServices>) {
         if let Some(limits) = self.session_limits() {
-            let guard = scope::Guard::new(services, limits.clone());
+            let guard = scope::Guard::new(services, limits.clone(), self.permissions());
             let _ = self.outbound.scope.set(guard);
         }
     }
@@ -1135,13 +1133,22 @@ impl SessionContext {
     }
 
     pub(crate) fn effective_permissions(&self) -> Option<Vec<DaemonPermission>> {
-        let mut permissions = self.effective_permissions.get()?.clone();
+        let mut permissions = self.grant()?.permissions();
         permissions.retain(|permission| self.holds(permission));
         Some(permissions)
     }
 
     pub(crate) fn set_effective_permissions(&self, permissions: Vec<DaemonPermission>) {
-        let _ = self.effective_permissions.set(permissions);
+        self.set_grant(Arc::new(Grant::new(permissions.clone(), permissions)));
+    }
+
+    pub(crate) fn set_grant(&self, grant: Arc<Grant>) {
+        let _ = self.grant.set(grant);
+    }
+
+    /// `None` until the session is admitted.
+    pub(crate) fn grant(&self) -> Option<&Arc<Grant>> {
+        self.grant.get()
     }
 
     /// Records whether the hello advertised the `owned_subscriptions`
@@ -1185,7 +1192,7 @@ impl SessionContext {
     }
 
     pub(crate) fn allows_inbound(&self, message: &SessionInboundMessage) -> bool {
-        if self.effective_permissions.get().is_none() {
+        if self.grant().is_none() {
             return false;
         }
         match required_permission_for_inbound(message) {
@@ -1255,6 +1262,62 @@ impl SessionContext {
             self.receipt,
             publish,
         )
+    }
+
+    /// The subscription ends once the session lacks what it needs. For those whose frames nobody
+    /// looks at before they go out.
+    pub(crate) fn hold_subscription_to(&self, id: &str, needs: Needs) {
+        let mut state = self
+            .subscriptions
+            .state
+            .lock()
+            .expect("subscription registry mutex poisoned");
+        if let Some(entry) = state.releases.get_mut(id) {
+            entry.needs = Some(needs);
+        }
+    }
+
+    /// Ends the subscriptions the session may not have anymore.
+    pub(crate) async fn release_disallowed(&self) {
+        let held: Vec<_> = {
+            let state = self
+                .subscriptions
+                .state
+                .lock()
+                .expect("subscription registry mutex poisoned");
+            let entries = state.releases.iter();
+            entries
+                .filter_map(|(id, entry)| Some((id.clone(), entry.needs.clone()?)))
+                .collect()
+        };
+        for (id, needs) in held {
+            let in_scope = match (needs.place, self.scope()) {
+                (Some(place), Some(guard)) => guard.reaches(place).await,
+                _ => true,
+            };
+            let allowed =
+                needs.permissions.is_empty() || self.has_any_permission(&needs.permissions);
+            if in_scope && allowed {
+                continue;
+            }
+            let entry = {
+                let state = self.subscriptions.state.lock();
+                let mut state = state.expect("subscription registry mutex poisoned");
+                state.releases.remove(&id)
+            };
+            let Some(entry) = entry else { continue };
+            (entry.release)().await;
+            if entry.family == PLUGIN_RPC {
+                let error = "Session is no longer authorized for this plugin subscription";
+                self.send_session(SessionOutboundMessage::PluginRpcClosed {
+                    payload: Box::new(paseo_protocol::PluginRpcClosedPayload {
+                        subscription_id: entry.response_id,
+                        error: Some(error.to_owned()),
+                    }),
+                })
+                .await;
+            }
+        }
     }
 
     pub(crate) fn take_subscription_release(
@@ -1390,7 +1453,7 @@ impl SessionContext {
 
 const DAEMON_READ_PERMISSION: &[DaemonPermission] = &[DaemonPermission::DaemonRead];
 /// Any but `hub.execute`, which the hub holds rather than an account.
-const ACCOUNT_PERMISSIONS: &[DaemonPermission] = &[
+pub(crate) const ACCOUNT_PERMISSIONS: &[DaemonPermission] = &[
     DaemonPermission::DaemonRead,
     DaemonPermission::DaemonManage,
     DaemonPermission::TunnelManage,
@@ -4015,6 +4078,40 @@ mod subscription_ownership_tests {
         let ctx = SessionContext::new(1, outbound, disconnect_rx);
         ctx.set_owned_subscriptions(modern);
         ctx
+    }
+
+    #[tokio::test]
+    async fn a_session_loses_the_subscriptions_it_may_not_have() {
+        use DaemonPermission::{AccessManage, DaemonRead, WorkspaceRead};
+        let (_disconnect, signal) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(4, signal.clone());
+        let ctx = SessionContext::new(1, outbound, signal);
+        ctx.set_owned_subscriptions(true);
+        let all = vec![AccessManage, DaemonRead, WorkspaceRead];
+        ctx.set_effective_permissions(all);
+        let mut opened = Vec::new();
+        for (family, permission) in [(PLUGIN_RPC, AccessManage), ("terminal", WorkspaceRead)] {
+            let ids = ctx.begin_subscription("open", None).unwrap();
+            ctx.register_subscription(family, ids.clone(), noop_release());
+            let needs = Needs {
+                permissions: vec![permission],
+                place: None,
+            };
+            ctx.hold_subscription_to(&ids.id, needs);
+            opened.push(ids.id);
+        }
+        ctx.release_disallowed().await;
+        ctx.grant().unwrap().set_account(vec![WorkspaceRead]);
+        assert_eq!(ctx.permissions(), [WorkspaceRead]);
+        ctx.release_disallowed().await;
+        let Some(OutboundFrame::Text(closed)) = frames.recv().await else {
+            panic!("expected a frame");
+        };
+        let closed: serde_json::Value = serde_json::from_str(&closed).unwrap();
+        assert_eq!(closed["message"]["type"], "plugin.rpc.closed", "{closed}");
+        assert_eq!(closed["message"]["payload"]["subscriptionId"], opened[0]);
+        assert!(ctx.take_subscription_release(&opened[0]).is_none());
+        assert!(ctx.take_subscription_release(&opened[1]).is_some());
     }
 
     fn noop_release() -> SubscriptionReleaseHandle {

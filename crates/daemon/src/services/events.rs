@@ -60,18 +60,9 @@ impl EventSources {
         let sources = self.sources.lock().expect("event sources mutex poisoned");
         sources
             .values()
-            .filter(|ctx| event_allowed(ctx, event))
-            .filter_map(|ctx| {
-                let subscriptions = ctx.event_subscriptions_for(event);
-                if subscriptions.is_empty() {
-                    return implicit(ctx, event).then(|| (ctx.clone(), vec![None]));
-                }
-                let tags = subscriptions
-                    .iter()
-                    .map(|response_id| ctx.owned_frame_tag(response_id))
-                    .collect();
-                Some((ctx.clone(), tags))
-            })
+            .map(|ctx| (ctx, selected(ctx, event)))
+            .filter(|(_, tags)| !tags.is_empty())
+            .map(|(ctx, tags)| (ctx.clone(), tags))
             .collect()
     }
 
@@ -127,6 +118,23 @@ fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermi
 pub(super) fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
     (event != SessionEventSubscription::PluginNotification || ctx.plugin_id.is_none())
         && ctx.has_any_permission(required_permission(event))
+}
+
+/// The `subscriptionId` of each copy of `event` that one source gets.
+pub(super) fn selected(
+    ctx: &SessionContext,
+    event: SessionEventSubscription,
+) -> Vec<Option<String>> {
+    if !event_allowed(ctx, event) {
+        return Vec::new();
+    }
+    let subscriptions = ctx.event_subscriptions_for(event);
+    if subscriptions.is_empty() {
+        return implicit(ctx, event).then_some(None).into_iter().collect();
+    }
+    let tags = subscriptions.iter();
+    tags.map(|response_id| ctx.owned_frame_tag(response_id))
+        .collect()
 }
 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {

@@ -1,4 +1,5 @@
 use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher};
+use crate::services::access::grant::Needs;
 use crate::services::plugin::{caller, lifecycle};
 use crate::services::terminal::CreateTerminal;
 use paseo_core::{
@@ -244,9 +245,6 @@ impl WorkspaceService {
         if observation {
             return;
         }
-        if !ctx.has_any_permission(&[paseo_protocol::DaemonPermission::WorkspaceRead]) {
-            return;
-        }
         let ctx = ctx.clone();
         let mut updates = self.inner.setups.updates.subscribe();
         caller::spawn(async move {
@@ -259,6 +257,9 @@ impl WorkspaceService {
                         Err(_) => break,
                     }
                 };
+                if !ctx.has_any_permission(&[paseo_protocol::DaemonPermission::WorkspaceRead]) {
+                    continue;
+                }
                 let deliveries =
                     ctx.event_deliveries(SessionEventSubscription::WorkspaceSetupProgress);
                 if deliveries.is_empty() && !ctx.owned_subscriptions() {
@@ -390,6 +391,10 @@ impl WorkspaceService {
                 }
             }
         });
+        let id = &request.workspace_id;
+        let place =
+            serde_json::json!({"type": "workspace.setup.subscribe.request", "workspaceId": id});
+        let owner = ids.id.clone();
         for release in ctx.register_subscription(
             &format!("workspace.setup:{}", request.workspace_id),
             ids,
@@ -402,6 +407,7 @@ impl WorkspaceService {
         ) {
             release().await;
         }
+        ctx.hold_subscription_to(&owner, Needs::scope(place));
         if ctx
             .send_session(SessionOutboundMessage::WorkspaceSetupSubscribeResponse {
                 payload: Box::new(WorkspaceSetupSubscribeResponsePayload {

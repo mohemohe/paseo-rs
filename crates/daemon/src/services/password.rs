@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::DaemonServices;
-use super::access::{Access, Actor, PasswordStatus, session::publish};
+use super::access::{Access, Actor, PasswordStatus, grant::Grant, session::publish};
 use super::clients::{Attachment, Held, Identity, Key, Peer, Registry};
 use super::plugin::caller::Caller;
 use crate::router::SessionContext;
@@ -55,6 +55,8 @@ struct Connection {
     method: AuthMethod,
     relay: bool,
     evict: Evict,
+    /// Once it is admitted.
+    grant: Option<Arc<Grant>>,
 }
 
 /// The right to a network tunnel. It outlives the connection that asked for it, and ends when
@@ -250,6 +252,7 @@ impl PasswordStore {
                     method,
                     relay,
                     evict,
+                    grant: None,
                 },
             );
         }
@@ -277,6 +280,7 @@ impl PasswordStore {
                 method,
                 relay: false,
                 evict,
+                grant: None,
             },
         );
         true
@@ -298,8 +302,9 @@ impl PasswordStore {
     // Hold the admission lock through attachment so a racing rotation cannot
     // recreate a revoked session between hello verification and registration.
     pub(crate) fn attach(&self, ctx: &SessionContext, identity: Identity) -> Option<Attachment> {
-        let state = self.state.lock().expect("password state poisoned");
-        state.connections.get(&ctx.connection_id())?;
+        let mut state = self.state.lock().expect("password state poisoned");
+        let connection = state.connections.get_mut(&ctx.connection_id())?;
+        connection.grant = ctx.grant().cloned();
         Some(self.clients.attach(ctx, identity))
     }
 
@@ -398,20 +403,26 @@ impl PasswordStore {
         evicted.len() as u64
     }
 
-    /// Makes the sessions of an account reconnect: they got their permissions at the hello.
-    pub(crate) fn renegotiate(&self, account_id: &str) {
-        let account = self.access.account(account_id);
-        let writes = account.is_some_and(|account| {
-            account
-                .permissions
-                .contains(&DaemonPermission::WorkspaceWrite)
-        });
+    /// Gives the sessions of an account the permissions it has now.
+    pub(crate) fn account_updated(&self, account_id: &str) {
+        // Locked before the account is read, so the latest permissions are the last to be set.
         let mut state = self.state.lock().expect("password state poisoned");
-        if !writes {
+        let account = self.access.account(account_id);
+        let permissions = account.map_or_else(Vec::new, |account| account.permissions);
+        if !permissions.contains(&DaemonPermission::WorkspaceWrite) {
             state.revoke_tunnels(|grant| grant.key.account_id() == account_id);
         }
+        // One that is still signing in may have read the old permissions.
         for (_, connection) in state.connections.extract_if(|_, connection| {
-            connection.method != AuthMethod::Plugin && connection.session.account_id() == account_id
+            if connection.method == AuthMethod::Plugin
+                || connection.session.account_id() != account_id
+            {
+                return false;
+            }
+            if let Some(grant) = &connection.grant {
+                grant.set_account(permissions.clone());
+            }
+            connection.grant.is_none()
         }) {
             let _ = connection
                 .evict

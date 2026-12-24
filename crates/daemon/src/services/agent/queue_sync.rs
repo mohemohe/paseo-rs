@@ -356,6 +356,7 @@ impl AgentService {
             // The registry owns both until release or disconnect. The collection
             // holds only weak references, so a disconnected source cannot leak.
             let pin = partition.clone();
+            let owner = ids.id.clone();
             let displaced = ctx.register_subscription(
                 &format!("agent.queue:{id}"),
                 ids,
@@ -367,6 +368,8 @@ impl AgentService {
             for release in displaced {
                 release().await;
             }
+            let place = json!({"type": "fetch_agent_request", "agentId": id});
+            ctx.hold_subscription_to(&owner, Needs::scope(place));
             outbound
         } else {
             ctx.outbound()

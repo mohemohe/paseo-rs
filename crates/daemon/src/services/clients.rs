@@ -384,6 +384,19 @@ impl Registry {
         }
     }
 
+    pub(crate) fn set_permissions(&self, ctx: &SessionContext, permissions: &[DaemonPermission]) {
+        let id = ctx.connection_id();
+        let mut sessions = self.sessions.lock().expect("client registry");
+        let mut sessions = sessions.values_mut();
+        if let Some(session) =
+            sessions.find(|own| own.sockets.iter().any(|(socket, _)| *socket == id))
+        {
+            session.summary.permissions = permissions.to_vec();
+            session.caller = Caller::session(ctx, permissions);
+            self.changes.send_replace(());
+        }
+    }
+
     pub(crate) fn heartbeat(&self, id: u64, heartbeat: &ClientHeartbeatPayload) {
         if let Some(session) = self
             .sessions

@@ -13,12 +13,14 @@ use paseo_protocol::{
     DiffError, DiffErrorCode, DiffFileStatus, DiffSubscribeRequestPayload,
     DiffSubscribeResponsePayload, ParsedDiffFile, RequiredNullable, SessionOutboundMessage,
 };
+use serde_json::json;
 use tokio::sync::watch;
 
 use super::GitRuntimeService;
 use super::diff::{self, Comparison};
 use super::watch::{CheckoutWatch, DIFF_DEBOUNCE};
 use crate::router::{OutboundSender, SessionContext};
+use crate::services::access::grant::Needs;
 
 const BODIES_BYTES: usize = 256 * 1024;
 
@@ -327,8 +329,10 @@ impl GitRuntimeService {
                 return;
             }
         };
+        let place = json!({"type": "diff.subscribe.request", "cwd": request.cwd});
         let target = self.diff_target(root, request);
         let subscription_id = ids.response_id.clone();
+        let owner = ids.id.clone();
         let number = slot.slot;
         let outbound = ctx.subscription_outbound(&ids.id);
         let mut disconnect = ctx.disconnect_watch();
@@ -366,6 +370,7 @@ impl GitRuntimeService {
         ) {
             release().await;
         }
+        ctx.hold_subscription_to(&owner, Needs::place(place));
         if respond(subscription_id, number, None).await {
             let _ = start.send(());
         }

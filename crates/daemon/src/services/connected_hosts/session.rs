@@ -238,6 +238,19 @@ impl HostSession {
         }
     }
 
+    /// The caller may do something else now, so it has to open its routes again.
+    pub(crate) async fn fail_routes(&self, ctx: &SessionContext) {
+        let routes: Vec<_> = {
+            let channels = self.channels.lock().unwrap();
+            let routes = channels.iter().filter(|channel| channel.route.is_some());
+            routes.map(|channel| channel.id.clone()).collect()
+        };
+        for id in routes {
+            let changed = "Caller authority changed. Reconnecting with current grants.";
+            release(ctx, &id, Some(error("permission_denied", changed))).await;
+        }
+    }
+
     pub(crate) fn ack(&self, _ack: HostsLinkAckRequestPayload) {
         // The virtual writer currently drains on physical write completion only.
     }

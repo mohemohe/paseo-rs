@@ -336,7 +336,7 @@ async fn a_reconnect_keeps_the_limits_of_its_session() {
         .event(|event| event["outcome"] == "admitted" && event["resumed"] == true)
         .await;
     assert_eq!(admitted["origin"]["sessionMetadata"], json!({"team":"a"}));
-    // A second connection of the same session narrows the first one too, which has to reconnect.
+    // A second connection of the same session narrows the first one too.
     let mut other = hello(&f.daemon, json!({"clientId":"tablet"})).await;
     let Message::Text(info) = other.next().await.unwrap().unwrap() else {
         panic!("expected a frame");
@@ -347,16 +347,20 @@ async fn a_reconnect_keeps_the_limits_of_its_session() {
     f.inspect("narrow").await;
     let (_second, info) = f.connect("tablet").await;
     assert_eq!(info["permissions"], limited["permissions"], "{info}");
-    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+    let info = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Message::Close(Some(close)) = other.next().await.unwrap().unwrap() {
-                return close.reason.to_string();
+            let Message::Text(frame) = other.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            if frame["message"]["payload"]["status"] == "server_info" {
+                return frame["message"]["payload"].clone();
             }
         }
     })
     .await
-    .expect("the first connection never closed");
-    assert_eq!(closed, "Session permissions changed");
+    .expect("the first connection never heard of it");
+    assert_eq!(info["permissions"], limited["permissions"], "{info}");
     f.shutdown().await;
 }
 

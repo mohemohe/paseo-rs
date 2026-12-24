@@ -9,7 +9,8 @@ use paseo_protocol::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::{OperationError, PluginService, protocol_output, rpc_input};
-use crate::router::{OwnedSubscriptionIds, SessionContext};
+use crate::router::{OwnedSubscriptionIds, PLUGIN_RPC, SessionContext};
+use crate::services::access::grant::Needs;
 
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_EVENTS: usize = 1024;
@@ -119,7 +120,7 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
 
         let displaced = ctx.register_subscription(
-            "plugin-rpc",
+            PLUGIN_RPC,
             ids.clone(),
             Box::new(move || {
                 drop(release);
@@ -128,6 +129,11 @@ impl PluginService {
         );
         for previous in displaced {
             previous().await;
+        }
+        let (plugin_id, method) = (request.plugin_id.as_str(), request.method.as_str());
+        if let Some(permissions) = self.runtime.call_permissions(plugin_id, method, true) {
+            let place = None;
+            ctx.hold_subscription_to(&ids.id, Needs { permissions, place });
         }
         let ctx = ctx.clone();
         tokio::spawn(async move {

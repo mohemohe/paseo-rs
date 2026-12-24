@@ -86,6 +86,32 @@ async fn refusal(socket: &mut ClientWebSocket) -> (String, String) {
     (rejected["reason"].as_str().unwrap().to_owned(), close)
 }
 
+/// The next one the daemon sends by itself.
+async fn server_info(socket: &mut ClientWebSocket) -> Value {
+    bounded(async {
+        loop {
+            let frame = receive(socket).await;
+            let payload = &frame["message"]["payload"];
+            if payload["status"] == "server_info" {
+                return payload.clone();
+            }
+        }
+    })
+    .await
+}
+
+async fn workspace_update(socket: &mut ClientWebSocket) -> Value {
+    bounded(async {
+        loop {
+            let frame = receive(socket).await;
+            if frame["message"]["type"] == "workspace_update" {
+                return frame["message"]["payload"].clone();
+            }
+        }
+    })
+    .await
+}
+
 async fn receive(socket: &mut ClientWebSocket) -> Value {
     serde_json::from_str(&receive_text(socket).await).unwrap()
 }
@@ -221,7 +247,11 @@ async fn an_invited_device_joins_and_leaves_with_its_account() {
     );
     assert_eq!(info["currentAccount"], account);
 
-    // New permissions take a new session.
+    // New permissions apply at once, also to what is open already.
+    let watch = json!({"type":"fetch_workspaces_request","subscribe":{}});
+    for socket in [&mut owner, &mut member] {
+        call(socket, watch.clone()).await;
+    }
     let updated = call(
         &mut owner,
         json!({"type":"access.account.update.request","accountId":account["id"],
@@ -230,13 +260,50 @@ async fn an_invited_device_joins_and_leaves_with_its_account() {
     .await;
     assert_eq!(updated["account"]["permissions"], json!(["daemon.read"]));
     for socket in [&mut member, &mut again] {
-        assert_eq!(
-            receive_close(socket).await,
-            (1001, "Session permissions changed".into())
-        );
+        let info = server_info(socket).await;
+        assert_eq!(info["permissions"], json!(["daemon.read"]), "{info}");
+        assert_eq!(info["currentAccount"], account, "{info}");
+        let denied = call(socket, json!({"type":"project.list.request"})).await;
+        assert_eq!(denied["code"], "access_denied", "{denied}");
     }
-    let (mut member, info) = phone.admitted(&daemon, json!({})).await;
-    assert_eq!(info["permissions"], json!(["daemon.read"]));
+    let list = json!({"type":"daemon.clients.list.request","includeInternal":true});
+    let sessions = call(&mut owner, list).await;
+    let mut sessions = sessions["sessions"].as_array().unwrap().iter();
+    let own = sessions.find(|own| own["accountId"] == account["id"]);
+    assert_eq!(own.unwrap()["permissions"], json!(["daemon.read"]));
+    let work = tempfile::tempdir().unwrap();
+    let source = json!({"kind":"directory","path":work.path()});
+    let created = call(
+        &mut owner,
+        json!({"type":"workspace.create.request","source":source}),
+    )
+    .await;
+    let workspace = created["workspace"]["id"].clone();
+    let rename = |title: &str| json!({"type":"workspace.title.set.request","workspaceId":workspace,"title":title});
+    call(&mut owner, rename("hidden")).await;
+    while workspace_update(&mut owner).await["workspace"]["title"] != "hidden" {}
+    send_json(&mut member, json!({"type":"ping"})).await;
+    let mut heard = bounded(receive(&mut member)).await;
+    while heard["type"] != "pong" {
+        assert_ne!(heard["message"]["type"], "workspace_update", "{heard}");
+        heard = bounded(receive(&mut member)).await;
+    }
+    call(
+        &mut owner,
+        json!({"type":"access.account.update.request","accountId":account["id"],
+            "permissions":["daemon.read","workspace.read"]}),
+    )
+    .await;
+    let info = server_info(&mut member).await;
+    assert_eq!(
+        info["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+    let listed = call(&mut member, json!({"type":"project.list.request"})).await;
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1, "{listed}");
+    call(&mut owner, rename("shown")).await;
+    let update = workspace_update(&mut member).await;
+    assert_eq!(update["workspace"]["title"], "shown", "{update}");
 
     let revoked = call(
         &mut owner,
@@ -346,7 +413,7 @@ async fn tunnels_end_with_the_right_to_them() {
         update(json!(["workspace.read", "workspace.write"])),
     )
     .await;
-    assert_eq!(receive_close(&mut member).await.0, 1001);
+    drop(member);
     let (mut member, _) = phone.admitted(&daemon, json!({})).await;
     let unused = ticket(&mut member).await;
     send_json(&mut kept, json!("still open?")).await;

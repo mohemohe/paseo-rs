@@ -29,6 +29,7 @@ use paseo_protocol::{
 use serde_json::Value;
 pub(crate) mod listener;
 mod relay;
+mod rights;
 use listener::Listener;
 use tokio::io::DuplexStream;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
@@ -40,6 +41,7 @@ use crate::router::{
     OutboundConnectionReceiver, OutboundFrame, OutboundSender, SessionContext,
     outbound_connection_channel, physical_socket_has_capacity,
 };
+use crate::services::access::grant::Grant;
 use crate::services::access::{Device, Principal};
 use crate::services::clients::Peer;
 use crate::services::file_download;
@@ -1618,16 +1620,14 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
     }
 }
 
-/// What the account may do at most in this session.
-fn effective_permissions(
+/// What anyone may do at most in this session.
+fn permission_ceiling(
     base: &ServerInfoStatusPayload,
-    account: &[DaemonPermission],
     session_permissions: Option<&[DaemonPermission]>,
 ) -> Vec<DaemonPermission> {
     let mut permissions = base.permissions.clone().unwrap_or_default();
     permissions.retain(|permission| {
-        account.contains(permission)
-            && session_permissions.is_none_or(|ceiling| ceiling.contains(permission))
+        session_permissions.is_none_or(|ceiling| ceiling.contains(permission))
     });
     permissions
 }
@@ -1884,7 +1884,7 @@ pub(crate) async fn run_session(
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
-        limits: None,
+        rights: None,
         request_tasks: signals.request_tasks,
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
@@ -1899,9 +1899,9 @@ pub(crate) async fn run_session(
 
         let stale_upload_due = connection.uploads.next_stale_deadline();
         let session_expiry = connection
-            .limits
+            .rights
             .as_ref()
-            .and_then(|limits| limits.borrow().deadline());
+            .and_then(rights::Rights::deadline);
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_close(
@@ -1922,16 +1922,10 @@ pub(crate) async fn run_session(
             _ = disconnect_watch.changed() => {
                 break;
             }
-            // Another connection of the session narrowed it, or someone changed its scope.
-            Ok(()) = async {
-                match &mut connection.limits {
-                    Some(limits) => limits.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                // Its subscriptions were opened with the old limits. The client gets the
-                // new ones when it reconnects.
-                if ctx.limits_changed() {
+            account = rights::changed(&mut connection.rights) => {
+                if let Some(rights) = &mut connection.rights
+                    && !Box::pin(rights.apply(&ctx, &services, account)).await
+                {
                     send_close(&outbound, WS_CLOSE_SERVER_SHUTDOWN, "Session permissions changed")
                         .await;
                     break;
@@ -2266,7 +2260,7 @@ struct ConnectionState {
     gh_program: Arc<PathBuf>,
     receipt: u64,
     client: Option<crate::services::clients::Attachment>,
-    limits: Option<watch::Receiver<Limits>>,
+    rights: Option<rights::Rights>,
     uploads: ConnectionUploads,
 }
 
@@ -2498,11 +2492,9 @@ async fn receive_hello(
             .await;
         return false;
     };
-    let permissions = effective_permissions(
-        server_info,
-        &account.permissions,
-        session_permissions.as_deref(),
-    );
+    let ceiling = permission_ceiling(server_info, session_permissions.as_deref());
+    let grant = Grant::new(ceiling, account.permissions.clone());
+    let permissions = grant.permissions();
     let resumed = services.clients.resumable(&key(method, &principal));
     let was_resumed = resumed.is_some();
     let (session_id, session_limits) = resumed.unzip();
@@ -2554,6 +2546,7 @@ async fn receive_hello(
             == Some(&Value::Bool(true)),
     );
     set_delivery_capabilities(ctx, capabilities.as_deref());
+    ctx.set_grant(Arc::new(grant));
     let config = FrameTransportConfig {
         chunking: capabilities
             .as_ref()
@@ -2580,27 +2573,27 @@ async fn receive_hello(
         ctx.hosts.hello(&info, routed, producer),
         ctx.current_account(),
     );
+    let link = connection.admission.parent.is_none() && host_link == Some(true);
     let Some(attachment) = services.password.attach(
         ctx,
         crate::services::clients::Identity {
             client_id: client_id.to_owned(),
             via_session_id: connection.admission.via_session_id.take(),
-            host_link: connection.admission.parent.is_none() && host_link == Some(true),
+            host_link: link,
             client_type,
             client_info,
             app_version,
             peer: ctx.peer,
             user_agent: connection.admission.headers.remove("user-agent"),
-            permissions: negotiated_permissions.clone(),
+            permissions: negotiated_permissions,
             limits,
         },
     ) else {
         return false;
     };
     connection.client = Some(attachment);
-    connection.limits = ctx.session_limits().cloned();
+    connection.rights = rights::Rights::of(ctx, link);
     ctx.guard_scope(services);
-    ctx.set_effective_permissions(negotiated_permissions);
     services.plugin.admitted(ctx, was_resumed);
     // Queue server_info before a concurrent observer can send this
     // connection its initial checkout snapshot.

@@ -115,6 +115,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::workspace::worktree as workspace_worktree;
 use super::workspace::{WorkspaceAgentReceipt, WorkspaceUpdatePublisher};
 use crate::router::{OutboundSender, OwnedSubscriptionIds, SessionContext, iso8601_utc_now};
+use crate::services::access::grant::Needs;
 
 /// Upstream `delivery.begin("timelines", ...)` family (also the legacy slot).
 const TIMELINES_SUBSCRIPTION_FAMILY: &str = "timelines";
@@ -1303,6 +1304,23 @@ impl AgentService {
         send_hello: impl Future<Output = bool>,
     ) -> bool {
         register_after_hello(self.inner.clone(), ctx, send_hello).await
+    }
+
+    /// The session has other permissions than when its agent events were set up.
+    pub(crate) async fn permissions_changed(&self, ctx: &SessionContext) {
+        let access = agent_permission_event_access(ctx);
+        let id = ctx.connection_id();
+        let mut state = self.inner.state.lock().await;
+        if let Some(connection) = state.agent_event_connections.get_mut(&id) {
+            connection.permission_access = access;
+        }
+        if let Some(observer) = state.observers.get_mut(&id) {
+            observer.permission_access = access;
+        }
+        let subscribers = state.subscribers.values_mut();
+        for subscriber in subscribers.filter(|own| own.connection_id == id) {
+            subscriber.permission_access = access;
+        }
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
@@ -3120,6 +3138,9 @@ impl AgentService {
         ) {
             displaced().await;
         }
+        let place =
+            json!({"type": "agent.timeline.set_subscription.request", "agentIds": agent_ids});
+        ctx.hold_subscription_to(&ids.id, Needs::scope(place));
         let mut payload = SetAgentTimelineSubscriptionResponsePayload {
             subscription_id,
             agent_ids: agent_ids.into_iter().collect(),

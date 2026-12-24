@@ -3,7 +3,7 @@
 //! The checks read messages as JSON: hundreds of kinds name the same few things.
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use paseo_core::agent_storage::AgentStorage;
@@ -11,10 +11,13 @@ use paseo_core::paths::{
     get_relative_path_inside_root, normalize_path_for_identity, resolve_path_string,
 };
 use paseo_core::workspace_provisioning::expand_tilde;
-use paseo_protocol::{DirectorySuggestionsResponsePayload, SessionInboundMessage, SessionScope};
+use paseo_protocol::{
+    DaemonPermission, DirectorySuggestionsResponsePayload, SessionInboundMessage, SessionScope,
+};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::grant::event_permissions;
 use crate::services::DaemonServices;
 use crate::services::plugin::Limits;
 
@@ -742,23 +745,36 @@ fn filtered(kind: &str) -> bool {
     )
 }
 
-/// Holds a connection to the scope of its session.
+struct Held {
+    /// Every permission that the session ever had, and may have opened a subscription with.
+    ever: Vec<DaemonPermission>,
+    /// Those it has now, if any are gone.
+    left: Option<Vec<DaemonPermission>>,
+}
+
+/// Holds a connection to the scope of its session, and to its permissions once it lost some.
 pub(crate) struct Guard {
     // The services know the connection.
     services: Weak<DaemonServices>,
     limits: watch::Receiver<Limits>,
-    /// The scope the subscriptions of the connection were opened with.
-    initial: Option<SessionScope>,
+    held: RwLock<Held>,
     agents: Mutex<HashMap<String, Instant>>,
 }
 
 impl Guard {
-    pub(crate) fn new(services: &Arc<DaemonServices>, limits: watch::Receiver<Limits>) -> Self {
-        let initial = limits.borrow().scope.clone();
+    pub(crate) fn new(
+        services: &Arc<DaemonServices>,
+        limits: watch::Receiver<Limits>,
+        permissions: Vec<DaemonPermission>,
+    ) -> Self {
+        let held = Held {
+            ever: permissions,
+            left: None,
+        };
         Self {
             services: Arc::downgrade(services),
             limits,
-            initial,
+            held: RwLock::new(held),
             agents: Mutex::default(),
         }
     }
@@ -767,8 +783,39 @@ impl Guard {
         self.limits.borrow().scope.is_some()
     }
 
-    pub(crate) fn changed(&self) -> bool {
-        self.limits.borrow().scope != self.initial
+    /// The session has these permissions now, or another scope.
+    pub(crate) fn changed(&self, permissions: &[DaemonPermission]) {
+        let mut held = self.held.write().expect("held permissions");
+        let gone = held.ever.iter().any(|own| !permissions.contains(own));
+        held.left = gone.then(|| permissions.to_vec());
+        for permission in permissions {
+            if !held.ever.contains(permission) {
+                held.ever.push(*permission);
+            }
+        }
+        self.agents.lock().expect("scope agents").clear();
+    }
+
+    /// Whether what goes out needs a look.
+    pub(crate) fn filters(&self) -> bool {
+        self.limits() || self.held.read().expect("held permissions").left.is_some()
+    }
+
+    fn may_hear(&self, kind: &str) -> bool {
+        let held = self.held.read().expect("held permissions");
+        held.left.as_ref().is_none_or(|left| {
+            event_permissions(kind)
+                .is_none_or(|needed| needed.iter().any(|permission| left.contains(permission)))
+        })
+    }
+
+    /// Whether a request for a place is within the scope.
+    pub(crate) async fn reaches(&self, request: Value) -> bool {
+        !self.limits()
+            || self
+                .look(move |own| own.inbound(&request).is_ok())
+                .await
+                .unwrap_or_default()
     }
 
     /// `None` when the daemon stops.
@@ -813,9 +860,15 @@ impl Guard {
         }
         let streams = {
             let parsed: Frame<'_> = serde_json::from_str(&frame).ok()?;
-            let Some(message) = parsed.message.filter(|own| filtered(&own.kind)) else {
+            let Some(message) = parsed.message else {
                 return Some(frame);
             };
+            if !self.may_hear(&message.kind) {
+                return None;
+            }
+            if !self.limits() || !filtered(&message.kind) {
+                return Some(frame);
+            }
             let agent = message.payload.and_then(|payload| payload.agent_id);
             agent
                 .filter(|_| message.kind == "agent_stream")
@@ -876,6 +929,33 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_permission_that_came_and_went_is_missed() {
+        use DaemonPermission::{DaemonRead, WorkspaceRead};
+        let held = Held {
+            ever: vec![DaemonRead],
+            left: None,
+        };
+        let guard = Guard {
+            services: Weak::new(),
+            limits: watch::channel(Limits::default()).1,
+            held: RwLock::new(held),
+            agents: Mutex::default(),
+        };
+        guard.changed(&[DaemonRead, WorkspaceRead]);
+        assert!(!guard.filters());
+        guard.changed(&[DaemonRead]);
+        assert!(guard.filters());
+        for (kind, heard) in [
+            ("fs.file.update", false),
+            ("hosts.changed", true),
+            ("pong", true),
+        ] {
+            let frame = json!({"type":"session","message":{"type":kind}}).to_string();
+            assert_eq!(guard.outbound(frame).await.is_some(), heard, "{kind}");
+        }
+    }
 
     fn scope(value: Value) -> SessionScope {
         normalize(serde_json::from_value(value).unwrap())

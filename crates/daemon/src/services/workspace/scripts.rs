@@ -602,9 +602,6 @@ impl WorkspaceService {
     }
 
     pub(crate) fn register_script_source(&self, ctx: &SessionContext) {
-        if !ctx.has_any_permission(&[DaemonPermission::WorkspaceRead]) {
-            return;
-        }
         let ctx = ctx.clone();
         let mut disconnect = ctx.disconnect_watch();
         let mut updates = self.inner.scripts.updates.subscribe();
@@ -618,6 +615,9 @@ impl WorkspaceService {
                         Err(_)=>break,
                     }
                 };
+                if !ctx.has_any_permission(&[DaemonPermission::WorkspaceRead]) {
+                    continue;
+                }
                 let deliveries = ctx.event_deliveries(SessionEventSubscription::ScriptStatusUpdate);
                 if deliveries.is_empty() && !ctx.owned_subscriptions() {
                     ctx.send_session(SessionOutboundMessage::ScriptStatusUpdate {

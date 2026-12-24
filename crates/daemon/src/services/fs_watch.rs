@@ -19,6 +19,7 @@ use super::{
     file_explorer::{Workspace, file_version},
 };
 use crate::router::SessionContext;
+use crate::services::access::grant::Needs;
 
 #[derive(Default, Clone)]
 pub(crate) struct Observers(Arc<Mutex<HashMap<PathBuf, watch::Sender<()>>>>);
@@ -201,6 +202,10 @@ async fn subscribe_file(
         }
     };
     let subscription_id = ids.response_id.clone();
+    let place = serde_json::json!({
+        "type": "fs.file.subscribe.request", "cwd": request.cwd, "path": request.path
+    });
+    let owner = ids.id.clone();
     let file = Arc::new(FileRequest {
         home,
         cwd: request.cwd,
@@ -266,6 +271,7 @@ async fn subscribe_file(
             ) {
                 release().await;
             }
+            ctx.hold_subscription_to(&owner, Needs::scope(place));
             initial
         }
     };
