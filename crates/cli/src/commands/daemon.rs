@@ -57,11 +57,8 @@ pub fn command() -> Command {
                         .action(ArgAction::SetTrue),
                 ),
         ))
-        .subcommand(launch_command(super::daemon_lifecycle::start_command()))
-        .subcommand(launch_command(super::daemon_lifecycle::restart_command()))
+        .subcommands(shortcut_commands())
         .subcommand(super::daemon_lifecycle::stop_command())
-        .subcommand(Command::new("status").about("Observe the selected daemon"))
-        .subcommand(super::daemon_pair::command())
         .subcommand(super::daemon_config::command())
         .subcommand(
             Command::new("set-password")
@@ -73,11 +70,32 @@ pub fn command() -> Command {
                         .help("Remove the daemon password"),
                 ),
         )
-        .subcommand(Command::new("reload").about("Reload config.json without restarting"))
+}
+
+/// The commands that also work without `daemon` in front.
+pub fn shortcut_commands() -> [Command; 5] {
+    [
+        launch_command(super::daemon_lifecycle::start_command()),
+        launch_command(super::daemon_lifecycle::restart_command()),
+        Command::new("status").about("Observe the selected daemon"),
+        super::daemon_pair::command(),
+        Command::new("reload").about("Reload config.json without restarting"),
+    ]
 }
 
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    if let Some(("run" | "start" | "restart", args)) = matches.subcommand() {
+    let (name, args) = matches
+        .subcommand()
+        .ok_or_else(|| CliError::unknown("unknown daemon subcommand"))?;
+    run_command(name, args, global).await
+}
+
+pub async fn run_command(
+    name: &str,
+    args: &clap::ArgMatches,
+    global: &GlobalOptions,
+) -> Result<(), CliError> {
+    if matches!(name, "run" | "start" | "restart") {
         for flag in REMOVED_FLAGS {
             if args.contains_id(flag) {
                 return Err(CliError::new(
@@ -89,18 +107,16 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
             }
         }
     }
-    match matches.subcommand() {
-        Some(("restart", args)) => super::daemon_lifecycle::restart(args, global).await,
-        Some(("run", submatches)) => run_foreground(submatches, global).await,
-        Some(("start", args)) => super::daemon_lifecycle::start(args, global).await,
-        Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
-        Some(("status", _)) => status(global).await,
-        Some(("pair", args)) => super::daemon_pair::run(args.get_flag("relay"), global).await,
-        Some(("config", args)) => super::daemon_config::run(args, global).await,
-        Some(("set-password", args)) => {
-            super::daemon_password::run(args.get_flag("remove"), global).await
-        }
-        Some(("reload", _)) => super::daemon_config::reload(global).await,
+    match name {
+        "restart" => super::daemon_lifecycle::restart(args, global).await,
+        "run" => run_foreground(args, global).await,
+        "start" => super::daemon_lifecycle::start(args, global).await,
+        "stop" => super::daemon_lifecycle::stop(args, global).await,
+        "status" => status(global).await,
+        "pair" => super::daemon_pair::run(args.get_flag("relay"), global).await,
+        "config" => super::daemon_config::run(args, global).await,
+        "set-password" => super::daemon_password::run(args.get_flag("remove"), global).await,
+        "reload" => super::daemon_config::reload(global).await,
         _ => Err(CliError::unknown("unknown daemon subcommand")),
     }
 }

@@ -34,12 +34,16 @@ use crate::output::{
     print_table,
 };
 
+#[path = "agent_lifecycle.rs"]
+mod agent_lifecycle;
 #[path = "agent_manage.rs"]
 pub mod agent_manage;
 #[path = "agent_stream.rs"]
 mod agent_stream;
 #[path = "agent_output_schema.rs"]
 mod output_schema;
+
+use agent_lifecycle::Selection;
 
 const SEND_DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -53,6 +57,7 @@ pub fn command() -> Command {
         .subcommand(agent_manage::open_command())
         .subcommand(agent_manage::mode_command())
         .subcommand(agent_manage::update_command())
+        .subcommand(agent_lifecycle::detach_command())
 }
 
 pub fn shortcut_commands() -> Vec<Command> {
@@ -66,6 +71,8 @@ pub fn shortcut_commands() -> Vec<Command> {
         send_command(),
         stop_command(),
         wait_command(),
+        agent_lifecycle::archive_command(),
+        agent_lifecycle::delete_command(),
     ]
 }
 
@@ -546,6 +553,7 @@ pub async fn run_shortcut(
         "stop" => stop_agent(submatches, global).await,
         "wait" => wait_agent(submatches, global).await,
         "open" => agent_manage::open(submatches, global).await,
+        "archive" | "delete" | "detach" => agent_lifecycle::run(name, submatches, global).await,
         "inspect" | "mode" | "update" => agent_manage::run(name, submatches, global).await,
         "logs" | "attach" => agent_stream::run(name, submatches, global).await,
         _ => Err(CliError::unknown("unknown agent subcommand")),
@@ -698,13 +706,7 @@ async fn fetch_directory(
 }
 
 fn supports_background(client: &DaemonClient) -> bool {
-    client
-        .server_info()
-        .features
-        .as_ref()
-        .and_then(|f| f.get("backgroundWorkspaces"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+    crate::commands::supports(client, "backgroundWorkspaces")
 }
 
 async fn fetch_all_agents(
@@ -966,7 +968,13 @@ fn agent_status_name(status: AgentStatus) -> &'static str {
 /// a descendant prefix.
 fn is_same_or_descendant_path_lexical(base_path: &str, candidate_path: &str) -> bool {
     let normalize = |value: &str| -> String {
-        let replaced = value.replace('\\', "/");
+        // A backslash belongs to a file name on POSIX. A UNC path can start with `//`.
+        let posix = value.starts_with('/') && !value.starts_with("//");
+        let replaced = if posix {
+            value.to_owned()
+        } else {
+            value.replace('\\', "/")
+        };
         let trimmed = replaced.strip_suffix('/').unwrap_or(&replaced);
         trimmed.to_owned()
     };
@@ -1886,21 +1894,20 @@ async fn reload_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         .map(String::as_str)
         .unwrap_or_default();
     if identifier.trim().is_empty() {
-        return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required"));
+        return Err(CliError::new("MISSING_AGENT_ID", "Agent ID is required")
+            .with_details("Usage: paseo agent reload <id-or-name>"));
     }
 
     let mut client = connect_with_timeout(global, Duration::from_secs(60))
         .await
         .map_err(reload_failed)?;
     let result = async {
-        let agent = resolve_agent(&mut client, identifier)
+        let agent = agent_lifecycle::resolve_entry(&mut client, identifier)
             .await
-            .map_err(|error| {
-                if error.code == "AGENT_NOT_FOUND" {
-                    error
-                } else {
-                    reload_failed(error)
-                }
+            .map_err(reload_failed)?
+            .ok_or_else(|| {
+                CliError::new("AGENT_NOT_FOUND", format!("Agent not found: {identifier}"))
+                    .with_details("Use \"paseo ls\" to list available agents")
             })?;
         let request_id = new_request_id();
         let request = paseo_client::refresh_agent_request(&request_id, &agent.id);
@@ -1978,11 +1985,9 @@ async fn cancel_agent(client: &mut DaemonClient, id: &str) -> Result<(), CliErro
 
 async fn stop_targets(
     client: &mut DaemonClient,
-    all: bool,
-    cwd: Option<&str>,
-    id: &str,
+    selection: &Selection<'_>,
 ) -> Result<Vec<AgentSnapshot>, CliError> {
-    if !all && cwd.is_none() {
+    if let Selection::Id(id) = selection {
         return resolve_agent(client, id).await.map(|agent| vec![agent]);
     }
     let filter = AgentDirectoryFilter {
@@ -1992,44 +1997,26 @@ async fn stop_targets(
     Ok(fetch_all_agents(client, None, Some(filter))
         .await?
         .into_iter()
-        .filter(|agent| {
-            agent.archived_at.as_value().is_none()
-                && (all
-                    || cwd.is_some_and(|path| is_same_or_descendant_path_lexical(path, &agent.cwd)))
-        })
+        .filter(|agent| agent.archived_at.as_value().is_none() && selection.covers(agent))
         .collect())
 }
 
 async fn stop_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let id = matches
-        .get_one::<String>("id")
-        .map(String::as_str)
-        .unwrap_or_default();
-    let all = matches.get_flag("all");
-    let cwd = matches
-        .get_one::<String>("cwd")
-        .map(String::as_str)
-        .filter(|path| !path.is_empty());
-    if id.is_empty() && !all && cwd.is_none() {
-        return Err(CliError::new(
-            "MISSING_ARGUMENT",
-            "Agent ID required unless --all or --cwd is specified",
-        )
-        .with_details("Usage: paseo agent stop <id> | --all | --cwd <path>"));
-    }
+    let selection = agent_lifecycle::selection("stop", matches)?;
     let mut client = connect(global).await?;
-    let agents = match stop_targets(&mut client, all, cwd, id).await {
+    let agents = match stop_targets(&mut client, &selection).await {
         Ok(agents) => agents,
         Err(error) => {
             client.close().await;
-            return Err(if error.code == "AGENT_NOT_FOUND" {
-                CliError::new("AGENT_NOT_FOUND", format!("No agent found matching: {id}"))
-                    .with_details("Use `paseo ls` to list available agents")
-            } else {
-                CliError::new(
+            return Err(match (error.code.as_str(), selection) {
+                ("AGENT_NOT_FOUND", Selection::Id(id)) => {
+                    CliError::new("AGENT_NOT_FOUND", format!("No agent found matching: {id}"))
+                        .with_details("Use `paseo ls` to list available agents")
+                }
+                _ => CliError::new(
                     "STOP_AGENT_FAILED",
                     format!("Failed to stop agent(s): {error}"),
-                )
+                ),
             });
         }
     };
@@ -2476,6 +2463,7 @@ mod tests {
             assert_eq!(
                 error,
                 CliError::new("MISSING_AGENT_ID", "Agent ID is required")
+                    .with_details("Usage: paseo agent reload <id-or-name>")
             );
         }
     }

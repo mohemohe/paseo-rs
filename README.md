@@ -225,7 +225,7 @@ Global options (accepted at any subcommand level):
 - `-q` / `--quiet` prints only IDs for commands with ID output, one per line (`agent ls` uses the first seven characters), regardless of format.
 - `--no-headers` hides table headers.
 
-Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `inspect`, `logs` and `attach`):
+Subcommands (you can omit `agent` before `ls`, `run`, `import`, `send`, `wait`, `stop`, `inspect`, `logs`, `attach`, `archive` and `delete`, and `daemon` before `start`, `status`, `restart`, `reload` and `pair`):
 
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
 - `daemon run`, `daemon restart [--timeout <seconds>]`, `daemon status`
@@ -233,9 +233,10 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `daemon set-password [--remove]` (local home only, rejects `--host`)
 - `access status|enable|disable|require-relay-invites|ls`, `access invite (--account <name> [--role collaborator|owner] | --add-device <accountId>) [--expires <duration>]`, `access revoke <id>`
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
-- `project ls`
+- `project ls`, `project create [path]`, `project rename <project-id> (<name> | --reset)`, `project delete <project-id> [--force]` (archives the workspaces of the project and keeps its directory; without `--force`, warnings stop it before anything changes)
+- `clone <repo> --dir <path> [--protocol https|ssh]`
 - `schedule create <prompt> --provider <provider[/model]> (--every <duration> | --cron <expr>)`, `schedule ls [--all]`, and `schedule inspect|logs|pause|resume|run-once|update|delete <id>`
-- `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name), `workspace archive <workspace-id> [--force]` (keeps dirty worktrees unless forced)
+- `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name), `workspace archive <workspace-id> [--force]` (keeps dirty worktrees unless forced), `workspace setup <workspace-id>` (allows and runs its setup)
 - `agent ls [-g|--global] [-a|--all] [--background] [--label <key=value>] [--thinking <id>]`
 - `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--model <model>] [--thinking <id>] [--env <key=value>] [--label <key=value>] [--image <path>] [--workspace <id>] [--no-wait] [--wait-timeout <duration>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it
 - `agent send <id> (<prompt> | --prompt <text> | --prompt-file <path>) [--image <path>] [--behavior queue|steer|interrupt] [--no-wait] [--timeout <duration>]`
@@ -243,6 +244,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `agent inspect <id>`, `agent open <id> [--server <server-id>]`
 - `agent logs <id> [-f|--follow] [--tail <n>] [--filter tools|text|errors|permissions] [--since <timestamp>]`, `agent attach <id>`
 - `agent mode <id> (<mode> | --list)`, `agent update <id> [--name <name>] [--thinking <id>] [--label <key=value>]`
+- `agent archive <id> [--force]`, `agent delete (<id> | --all | --cwd <path>)`, `agent detach <id>`
 - `agent stop (<id> | --all | --cwd <path>)`, `agent wait <id> [--timeout <duration>]`
 - `permit ls`, `permit allow <agent> (<request-id> | --all) [--input <json>]`, `permit deny <agent> (<request-id> | --all) [--message <text>] [--interrupt]`
 - `provider ls`, `provider models <provider> [--thinking]`, `provider diagnostic <provider>`

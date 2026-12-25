@@ -146,6 +146,11 @@ pub fn command() -> Command {
                 .arg(Arg::new("reset").long("reset").help("Clear the title and use the derived name").action(ArgAction::SetTrue)),
         )
         .subcommand(
+            Command::new("setup")
+                .about("Allow and run setup for a workspace")
+                .arg(Arg::new("workspace-id").required(true).help("Workspace id")),
+        )
+        .subcommand(
             Command::new("ls").about("List workspaces").arg(
                 Arg::new("background")
                     .long("background")
@@ -160,9 +165,53 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         Some(("create", submatches)) => create(submatches, global).await,
         Some(("archive", submatches)) => archive(submatches, global).await,
         Some(("rename", submatches)) => rename(submatches, global).await,
+        Some(("setup", submatches)) => setup(submatches, global).await,
         Some(("ls", submatches)) => list(submatches, global).await,
         _ => Err(CliError::unknown("unknown workspace subcommand")),
     }
+}
+
+async fn setup(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let workspace_id = matches
+        .get_one::<String>("workspace-id")
+        .expect("required workspace id");
+    let mut client = crate::commands::connect(global).await?;
+    let result = async {
+        if !crate::commands::supports(&client, "workspaceSetupRun") {
+            return Err(CliError::new(
+                "DAEMON_UPDATE_REQUIRED",
+                "Update the host to run workspace setup.",
+            ));
+        }
+        let request_id = new_request_id();
+        let message = paseo_client::workspace_setup_run_request(&request_id, workspace_id);
+        client.request(message, &request_id).await.map_err(|error| {
+            CliError::new("WORKSPACE_SETUP_FAILED", error.into_cli_error().message)
+        })
+    }
+    .await;
+    client.close().await;
+    let SessionOutboundMessage::WorkspaceSetupRunResponse { payload } = result? else {
+        return Err(unexpected_response("workspace.setup.run.response"));
+    };
+    if let Some(error) = payload.error.as_option().filter(|text| !text.is_empty()) {
+        return Err(CliError::new("WORKSPACE_SETUP_FAILED", error.clone()));
+    }
+    let status = if payload.started {
+        "started"
+    } else {
+        "already_allowed"
+    };
+    print_output(
+        &serde_json::json!({"workspaceId": workspace_id, "status": status}),
+        QuietId::Field("workspaceId"),
+        || {
+            print_table(
+                &[("WORKSPACE ID", 20), ("STATUS", 18)],
+                &[vec![workspace_id.clone(), status.to_owned()]],
+            );
+        },
+    )
 }
 
 fn archive_blocked_message(warnings: &[paseo_protocol::WorkspaceArchiveWarning]) -> String {

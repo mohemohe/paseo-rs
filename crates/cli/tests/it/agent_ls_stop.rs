@@ -192,12 +192,7 @@ async fn stop_cwd_then_all() {
     .await
     .expect("both agents should be running");
     let cwd = h.join("project");
-    let stopped = cli(
-        &h,
-        &["agent", "stop", &ids[1], "--cwd", cwd.to_str().unwrap()],
-        0,
-    )
-    .await;
+    let stopped = cli(&h, &["agent", "stop", "--cwd", cwd.to_str().unwrap()], 0).await;
     assert_eq!(stopped, json!({"stoppedCount":1,"agentIds":[ids[0]]}));
     // Cancellation can be acknowledged before the new status is visible in the directory.
     timeout(TIMEOUT, async {
@@ -216,8 +211,137 @@ async fn stop_cwd_then_all() {
     })
     .await
     .expect("the first turn should have stopped");
-    let stopped = cli(&h, &["stop", "--all", "--cwd", cwd.to_str().unwrap()], 0).await;
+    let stopped = cli(&h, &["stop", "--all"], 0).await;
     assert_eq!(stopped, json!({"stoppedCount":1,"agentIds":[ids[1]]}));
+    timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_detach_and_delete() {
+    let (home, daemon) = setup("interrupt").await;
+    let h = home.path();
+    let mut ids = Vec::new();
+    for title in ["Fix Login", "Notes"] {
+        let args = ["run", "long task", "--no-wait", "--title", title];
+        let run = cli(h, &args, 0).await;
+        ids.push(run["agentId"].as_str().unwrap().to_owned());
+    }
+    timeout(TIMEOUT, async {
+        while cli(h, &["ls"], 0)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["status"] != "running")
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both agents should be running");
+
+    // The daemon does not match a part of a title in another letter case.
+    let busy = cli(h, &["archive", "login"], 1).await;
+    assert_eq!(busy["error"]["code"], "AGENT_RUNNING");
+    let archived = cli(h, &["agent", "archive", "login", "--force"], 0).await;
+    assert_eq!(archived["agentId"], ids[0]);
+    assert_eq!(archived["status"], "archived");
+    assert!(archived["archivedAt"].is_string());
+    let again = cli(h, &["archive", &ids[0]], 1).await;
+    assert_eq!(again["error"]["code"], "AGENT_ALREADY_ARCHIVED");
+
+    let detached = cli(h, &["agent", "detach", &ids[1][..8]], 0).await;
+    assert_eq!(detached, json!({"agentId": ids[1], "status": "detached"}));
+    let missing = cli(h, &["agent", "detach", "no such agent"], 1).await;
+    assert_eq!(missing["error"]["code"], "AGENT_NOT_FOUND");
+
+    let both = cli(h, &["delete", &ids[1], "--all"], 1).await;
+    assert_eq!(both["error"]["code"], "INVALID_OPTIONS");
+    let deleted = cli(h, &["delete", &ids[1]], 0).await;
+    assert_eq!(deleted, json!({"deletedCount": 1, "agentIds": [ids[1]]}));
+    // An archived agent is deleted as well.
+    let deleted = cli(h, &["agent", "delete", "--all"], 0).await;
+    assert_eq!(deleted, json!({"deletedCount": 1, "agentIds": [ids[0]]}));
+    assert_eq!(cli(h, &["ls", "--all"], 0).await, json!([]));
+    timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_rename_and_delete_projects() {
+    let (home, daemon) = setup("stream").await;
+    let h = &home.path().canonicalize().unwrap();
+    let dir = h.join("repo");
+    fs::create_dir(&dir).unwrap();
+    // The path is relative to the directory of the command.
+    let created = cli(h, &["project", "create", "repo"], 0).await;
+    let id = created["projectId"].as_str().unwrap();
+    assert_eq!(created["name"], "repo");
+    assert_eq!(created["path"], dir.to_str().unwrap());
+    assert_eq!(cli(h, &["project", "ls"], 0).await, json!([created]));
+
+    let renamed = cli(h, &["project", "rename", id, " New name "], 0).await;
+    assert_eq!(renamed, json!({"projectId": id, "name": "New name"}));
+    let reset = cli(h, &["project", "rename", id, "--reset"], 0).await;
+    assert_eq!(reset, json!({"projectId": id, "name": null}));
+
+    let args = ["workspace", "create", "repo", "--isolation", "local"];
+    let workspace = cli(h, &args, 0).await["workspaceId"].clone();
+    let setup = ["workspace", "setup", workspace.as_str().unwrap()];
+    let error = cli(h, &setup, 1).await["error"].clone();
+    assert_eq!(error["code"], "WORKSPACE_SETUP_FAILED");
+    let run = ["run", "hello", "--workspace", workspace.as_str().unwrap()];
+    cli(h, &run, 0).await;
+    let deleted = cli(h, &["project", "delete", id], 0).await;
+    assert_eq!(
+        deleted,
+        json!({"projectId": id, "removedWorkspaceIds": [workspace]})
+    );
+    assert!(dir.is_dir());
+    assert_eq!(cli(h, &["project", "ls"], 0).await, json!([]));
+    let missing = cli(h, &["project", "rename", id, "x"], 1).await;
+    assert_eq!(missing["error"]["code"], "PROJECT_RENAME_FAILED");
+
+    let args = ["clone", "owner/repo", "--dir", "x"];
+    let clone = cli(h, &args, 1).await;
+    assert_eq!(clone["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(
+        cli(h, &["status"], 0).await["home"],
+        cli(h, &["daemon", "status"], 0).await["home"]
+    );
+    timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_agent_blocks_a_project_removal() {
+    let (home, daemon) = setup("interrupt").await;
+    let h = &home.path().canonicalize().unwrap();
+    fs::create_dir(h.join("repo")).unwrap();
+    let project = cli(h, &["project", "create", "repo"], 0).await;
+    let id = project["projectId"].as_str().unwrap();
+    let args = ["workspace", "create", "repo", "--isolation", "local"];
+    let workspace = cli(h, &args, 0).await["workspaceId"].clone();
+    let workspace = workspace.as_str().unwrap();
+    let run = ["run", "long task", "--no-wait", "--workspace", workspace];
+    cli(h, &run, 0).await;
+    timeout(TIMEOUT, async {
+        while cli(h, &["ls"], 0).await[0]["status"] != "running" {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the agent should be running");
+    let error = cli(h, &["project", "delete", id], 1).await["error"].clone();
+    assert_eq!(error["code"], "PROJECT_REMOVE_BLOCKED");
+    assert_eq!(error["details"]["projectId"], id);
+    assert_eq!(error["details"]["blocked"][0]["workspaceId"], workspace);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("Nothing was changed. Re-run with --force to remove anyway.")
+    );
+    let deleted = cli(h, &["project", "delete", id, "--force"], 0).await;
+    assert_eq!(deleted["removedWorkspaceIds"], json!([workspace]));
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
 }
 

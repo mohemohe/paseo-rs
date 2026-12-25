@@ -77,12 +77,15 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         Some(("agent", submatches)) => commands::agent::run(submatches, global).await,
         Some((
             name @ ("ls" | "import" | "run" | "send" | "wait" | "stop" | "inspect" | "logs"
-            | "attach"),
+            | "attach" | "archive" | "delete"),
             args,
         )) => commands::agent::run_shortcut(name, args, global).await,
         Some(("access", m)) => commands::access::run(m, global).await,
         Some(("auth", m)) => commands::auth::run(m, global).await,
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
+        Some((name @ ("start" | "status" | "restart" | "reload" | "pair"), args)) => {
+            commands::daemon::run_command(name, args, global).await
+        }
         Some(("hub", m)) => commands::hub::run(m, global).await,
         Some(("permit", m)) => commands::permit::run(m, global).await,
         Some(("provider", m)) => commands::provider::run(m, global).await,
@@ -90,6 +93,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         Some(("usage", m)) => commands::usage::run(m, global).await,
         Some(("plugin", submatches)) => commands::plugin::run(submatches, global).await,
         Some(("project", submatches)) => commands::project::run(submatches, global).await,
+        Some(("clone", m)) => commands::project::clone(m, global).await,
         Some(("workspace", submatches)) => commands::workspace::run(submatches, global).await,
         Some((name, _)) => Err(CliError::unknown(format!("unknown command: {name}"))),
         None => Err(CliError::unknown("missing command")),

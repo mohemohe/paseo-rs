@@ -96,6 +96,7 @@ pub fn root_command() -> Command {
         .subcommands(agent::shortcut_commands())
         .subcommand(auth::command())
         .subcommand(daemon::command())
+        .subcommands(daemon::shortcut_commands())
         .subcommand(hooks::command())
         .subcommand(hub::command())
         .subcommand(permit::command())
@@ -104,6 +105,7 @@ pub fn root_command() -> Command {
         .subcommand(usage::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
+        .subcommand(project::clone_command())
         .subcommand(workspace::command());
     #[cfg(unix)]
     let command = command.subcommand(terminal_host::command());
@@ -120,6 +122,17 @@ async fn stop() -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
+}
+
+/// Whether the daemon announces `feature`.
+fn supports(client: &DaemonClient, feature: &str) -> bool {
+    client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get(feature))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// Connects to the daemon that `global` names.

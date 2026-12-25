@@ -153,6 +153,12 @@ async fn workspace_create_worktree_isolation_creates_worktree() {
         git(Path::new(&expected), &["branch", "--show-current"]),
         "cli-wt"
     );
+    let id = created["workspaceId"].as_str().expect("workspace id");
+    let args = ["--json", "workspace", "setup", id];
+    assert_eq!(
+        json_stdout(&run_cli(home.path(), &args).await, &args),
+        json!({"workspaceId": id, "status": "started"})
+    );
 
     let args = [
         "workspace",
