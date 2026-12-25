@@ -1506,10 +1506,7 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
             return false;
         };
         let timeline = if key.is_remote() {
-            let Some(view) = state.remote_agent.as_ref().filter(|view| {
-                key.server_id.as_deref() == Some(view.server_id.as_str())
-                    && view.agent_id == key.agent_id
-            }) else {
+            let Some(view) = state.remote_view_of(&key) else {
                 return false;
             };
             &view.session.timeline
@@ -2320,12 +2317,8 @@ pub(crate) fn controls_view_for_owner(
             ..draft_controls(state, draft, ControlTarget::Switch(key.clone()))
         });
     }
-    if let Some(server_id) = key.server_id.as_deref() {
-        let remote = state.remote_agent.as_ref()?;
-        if remote.server_id != server_id || remote.agent_id != key.agent_id {
-            return None;
-        }
-        return Some(remote_controls(state, remote));
+    if key.is_remote() {
+        return Some(remote_controls(state, state.remote_view_of(key)?));
     }
     if key.is_draft() {
         let default = DraftConfig::default();
@@ -2474,7 +2467,7 @@ fn remote_overlay_key(server_id: &str, agent_id: &str) -> String {
     format!("remote:{server_id}:{agent_id}")
 }
 
-/// The controls of the remote agent shown in the remote view.
+/// The controls of a displayed remote agent.
 pub(crate) fn controls_view_for_remote(
     state: &State,
     server_id: &str,
@@ -3016,9 +3009,7 @@ pub(crate) fn finish_remote_config_change(
         }
         None => {
             if let Some(change) = change
-                && let Some(view) = state.remote_agent.as_mut()
-                && view.server_id == server_id
-                && view.agent_id == agent_id
+                && let Some(view) = state.remote_view_mut(server_id, agent_id)
             {
                 commit_change(&mut view.session.config, &change);
             }
@@ -3190,14 +3181,11 @@ pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, ke
 }
 
 fn selected_catalog(state: &State) -> CatalogKey {
-    // A plugin's chat may be with an agent of another workspace.
-    let chat = state.chat_composer_key();
-    if chat.is_none()
-        && let Some(remote) = &state.remote_agent
-    {
+    if let Some(remote) = state.active_remote() {
         return CatalogKey::new(&remote.server_id, Some(remote.session.config.cwd.as_str()));
     }
-    let workspace = match chat {
+    // A plugin's chat may be with an agent of another workspace.
+    let workspace = match state.chat_composer_key() {
         Some(chat) => state.workspaces.iter().find(|w| w.id == chat.workspace_id),
         None => state.selected_workspace(),
     };
@@ -3245,7 +3233,7 @@ pub(crate) fn request_catalog(state: &mut State) {
     state.compose.catalog_revalidate = false;
     state.compose.catalog_generation += 1;
     let generation = state.compose.catalog_generation;
-    let command = if let Some(remote) = &state.remote_agent {
+    let command = if let Some(remote) = state.active_remote() {
         BridgeCommand::FetchRemoteProviders {
             server_id: remote.server_id.clone(),
             generation,
@@ -3393,12 +3381,9 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
     if state.compose.catalogue(&provider).is_none() {
         return;
     }
-    let Some(remote) = state.remote_agent.as_ref() else {
+    let Some(remote) = state.remote_view(&server_id, &agent_id) else {
         return;
     };
-    if remote.server_id != server_id || remote.agent_id != agent_id {
-        return;
-    }
     let requested = if remote.controls_provider.as_deref() == Some(provider.as_str()) {
         remote.controls_model.clone()
     } else {
@@ -3446,11 +3431,7 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
             })
             .is_ok()
     });
-    if sent
-        && let Some(remote) = state.remote_agent.as_mut()
-        && remote.server_id == server_id
-        && remote.agent_id == agent_id
-    {
+    if sent && let Some(remote) = state.remote_view_mut(&server_id, &agent_id) {
         if remote.controls_provider.as_deref() != Some(provider.as_str()) {
             remote.controls_loaded = None;
         }
@@ -3477,12 +3458,9 @@ pub(crate) fn remote_controls_loaded(
         draft.controls_loaded = Some(model);
         return;
     }
-    let Some(remote) = state.remote_agent.as_mut() else {
+    let Some(remote) = state.remote_view_mut(server_id, agent_id) else {
         return;
     };
-    if remote.server_id != server_id || remote.agent_id != agent_id {
-        return;
-    }
     if remote.controls_provider.as_deref() != Some(provider)
         || remote.controls_model.as_ref() != Some(&model)
     {
@@ -3517,12 +3495,9 @@ pub(crate) fn remote_controls_failed(
     provider: &str,
     model: Option<String>,
 ) {
-    let Some(remote) = state.remote_agent.as_mut() else {
+    let Some(remote) = state.remote_view_mut(server_id, agent_id) else {
         return;
     };
-    if remote.server_id != server_id || remote.agent_id != agent_id {
-        return;
-    }
     if remote.controls_provider.as_deref() == Some(provider)
         && remote.controls_model.as_ref() == Some(&model)
     {
@@ -4755,7 +4730,7 @@ pub(crate) fn can_send(state: &State) -> bool {
         return false;
     }
     if key.is_remote() {
-        let Some(view) = state.remote_agent.as_ref() else {
+        let Some(view) = state.remote_view_of(&key) else {
             return false;
         };
         if view.sending {
@@ -5868,7 +5843,7 @@ fn load_message_thumbnails_at(
                     .map(|path| message_image_key(local.as_deref(), path)),
             )
             .collect();
-        if let Some(view) = &state.remote_agent {
+        for view in state.remote_views() {
             shown.extend(
                 view.session
                     .timeline

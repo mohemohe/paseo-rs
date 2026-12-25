@@ -4395,7 +4395,7 @@ fn t3_peer_links_resolve_host_and_archive() {
     rt.frame(0.016);
     assert!(matches!(
         bridge.try_recv(),
-        Ok(BridgeCommand::UnwatchRemoteAgent)
+        Ok(BridgeCommand::UnwatchRemoteAgent { .. })
     ));
     // Leaving the remote view returns the composer to the local agent, whose catalogue key
     // differs from the remote host's, so it revalidates the local provider catalogue.

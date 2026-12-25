@@ -2815,7 +2815,10 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
         loading: false,
         pending_before: None,
         error: None,
-        session,
+        session: crate::state::AgentSession {
+            id: "agent-remote".into(),
+            ..session
+        },
         start_cursor: None,
         has_older: false,
         loaded_older: false,
@@ -2827,7 +2830,6 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
         pending_permissions: Default::default(),
         supports_rewind: false,
         rewind_applies_live: false,
-        pending_rewind: None,
         controls_provider: None,
         controls_model: None,
         controls_loaded: None,
@@ -2878,7 +2880,10 @@ fn remote_markdown_image_resolves_against_the_displayed_server() {
         loading: false,
         pending_before: None,
         error: None,
-        session,
+        session: crate::state::AgentSession {
+            id: "agent-remote".into(),
+            ..session
+        },
         start_cursor: None,
         has_older: false,
         loaded_older: false,
@@ -2890,7 +2895,6 @@ fn remote_markdown_image_resolves_against_the_displayed_server() {
         pending_permissions: Default::default(),
         supports_rewind: false,
         rewind_applies_live: false,
-        pending_rewind: None,
         controls_provider: None,
         controls_model: None,
         controls_loaded: None,
@@ -7929,7 +7933,6 @@ fn remote_view(agent_id: &str, status: AgentStatus) -> crate::state::RemoteAgent
         pending_permissions: Default::default(),
         supports_rewind: false,
         rewind_applies_live: false,
-        pending_rewind: None,
         sending: false,
         send_request_id: 0,
         send_error: None,

@@ -22,10 +22,8 @@ pub(super) fn track(state: &State, key: &ComposerDraftKey, t: &Theme) -> Option<
     let lang = state.settings.lang();
     let items = state.queued_items_for(key);
     let timeline = match &key.server_id {
-        Some(server_id) => state
-            .remote_agent
-            .as_ref()
-            .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
+        Some(_) => state
+            .remote_view_of(key)
             .map_or(&[][..], |view| view.session.timeline.as_slice()),
         None => state
             .composer_agent()

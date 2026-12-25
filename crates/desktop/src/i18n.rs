@@ -430,7 +430,6 @@ static EN: &[(&str, &str)] = &[
     ("このアプリで開く…", "Open with…"),
     ("このエージェントのワークスペースが見つからないため開けません", "Can't open this agent because its workspace couldn't be found"),
     ("このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください", "This agent's workspace is archived. Restore the workspace before opening it."),
-    ("このエージェントはほかのホストにあります", "This agent is on another host"),
     ("このエージェントはアーカイブされています", "This agent is archived."),
     ("このエージェントはサイドバーに表示されていないため開けません", "Can't open this agent because it isn't listed in the sidebar"),
     ("このエージェントはワークスペース内にありません。", "This agent is not in a workspace."),

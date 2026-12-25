@@ -63,6 +63,7 @@ pub use mcp_server::{McpServerAnswer, McpServerAsk, McpServerPart};
 mod navigation;
 mod panes;
 pub use panes::*;
+mod remote_chats;
 mod rewind;
 mod setup;
 pub(crate) mod turn_overlay;
@@ -899,6 +900,8 @@ pub(crate) struct ArchivedTab {
 
 /// A pending rewind requested from the remote view, cleared by its reply.
 pub(crate) struct RemotePendingRewind {
+    /// The composer that gets the prompt back.
+    pub(crate) key: ComposerDraftKey,
     pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
@@ -938,8 +941,6 @@ pub(crate) struct RemoteAgentView {
     pub supports_rewind: bool,
     /// The host delivers rewinds on the live timeline (`timelineRewindOperations`).
     pub rewind_applies_live: bool,
-    /// A rewind sent to the host whose reply is still awaited.
-    pub pending_rewind: Option<RemotePendingRewind>,
     pub sending: bool,
     pub send_request_id: u64,
     pub send_error: Option<String>,
@@ -962,6 +963,8 @@ struct RemoteResend {
 
 /// A remote send whose reply is still awaited, with the trimmed text that was sent (#544).
 struct RemoteSend {
+    /// The composer it was sent from.
+    key: ComposerDraftKey,
     request_id: u64,
     message_id: String,
     text: String,
@@ -2448,8 +2451,10 @@ pub struct State {
     pub selected_agent: String,
     pub composer: TextEdit,
     composer_drafts: BTreeMap<ComposerDraftKey, String>,
+    /// The composers that queued messages on their way back are to be edited in, by message id.
+    pub(crate) queue_edits: BTreeMap<String, ComposerDraftKey>,
     /// Editors parked while their owner is not active, keeping caret, selection and undo
-    /// history. The text's source of truth stays `composer_drafts` / `remote_drafts` / prefs.
+    /// history. The text's source of truth stays `composer_drafts` / prefs.
     parked_composers: BTreeMap<ComposerDraftKey, TextEdit>,
     composer_owner: Option<ComposerDraftKey>,
     draft_server: Option<String>,
@@ -2715,20 +2720,23 @@ pub struct State {
     /// The remote agent view opened from a peer link, while shown.
     pub(crate) reviews: crate::review::Reviews,
     pub(crate) remote_agent: Option<RemoteAgentView>,
-    /// Composer text of remote agents kept across view changes, by `(server_id, agent_id)`.
-    remote_drafts: BTreeMap<(String, String), String>,
+    /// The other hosts' agents that plugins' chats show, except the one of `remote_agent`.
+    pub(crate) remote_chats: Vec<RemoteAgentView>,
     /// The text and message id of the last failed remote send, by `(server_id, agent_id)`.
     remote_resends: BTreeMap<(String, String), RemoteResend>,
     /// Remote sends in flight, by `(server_id, agent_id)`, cleared by their reply even when
     /// the view has moved to another agent (#544).
     remote_sends: BTreeMap<(String, String), RemoteSend>,
+    /// Rewinds sent to other hosts whose replies are awaited, by `(server_id, agent_id)`.
+    pub(crate) remote_rewinds: BTreeMap<(String, String), RemotePendingRewind>,
     /// Remote permission responses in flight, keyed by `(server_id, agent_id, permission_id)`.
     pub(crate) remote_permission_responses: BTreeSet<RemotePermissionKey>,
     /// Remote permission card state, keyed apart from local permission drafts.
     remote_permission_drafts: BTreeMap<RemotePermissionKey, PermissionDraft>,
     next_remote_request: u64,
-    /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
-    remote_agent_refresh_pending: bool,
+    /// The refreshes asked for while a remote read was in flight, by `(server_id, agent_id)`,
+    /// each run once when it ends (#528).
+    remote_agent_refreshes: BTreeSet<(String, String)>,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
@@ -2994,6 +3002,7 @@ impl Default for State {
             selected_agent: "agent-claude".to_owned(),
             composer: TextEdit::new(""),
             composer_drafts: BTreeMap::new(),
+            queue_edits: BTreeMap::new(),
             parked_composers: BTreeMap::new(),
             draft_server: None,
             draft_deadline: None,
@@ -3238,13 +3247,14 @@ impl Default for State {
             history_controls: Default::default(),
             reviews: Default::default(),
             remote_agent: None,
-            remote_drafts: BTreeMap::new(),
+            remote_chats: Vec::new(),
             remote_resends: BTreeMap::new(),
             remote_sends: BTreeMap::new(),
+            remote_rewinds: BTreeMap::new(),
             remote_permission_responses: BTreeSet::new(),
             remote_permission_drafts: BTreeMap::new(),
             next_remote_request: 0,
-            remote_agent_refresh_pending: false,
+            remote_agent_refreshes: BTreeSet::new(),
             sidebar_archived: Vec::new(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
@@ -3342,12 +3352,13 @@ impl State {
         self.selected_agent.clear();
         self.composer.clear();
         self.composer_drafts.clear();
+        self.queue_edits.clear();
         self.parked_composers.clear();
         self.compose.fullscreen_owners.clear();
         self.composer_owner = None;
-        self.remote_drafts.clear();
         self.remote_resends.clear();
         self.remote_sends.clear();
+        self.remote_rewinds.clear();
         self.remote_permission_responses.clear();
         self.remote_permission_drafts.clear();
         self.pending_permission = None;
@@ -3510,7 +3521,7 @@ impl State {
         let mut visible = self.chats.agents();
         if split.is_some() || !visible.is_empty() {
             let focused = match (self.chat_composer_key(), split) {
-                (Some(key), _) => Some(key.agent_id),
+                (Some(key), _) => (!key.is_remote()).then_some(key.agent_id),
                 (None, Some(layout)) => layout
                     .focused()
                     .selected
@@ -4733,120 +4744,56 @@ impl State {
         if self
             .remote_agent
             .as_ref()
-            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id)
+            .is_some_and(|view| view.is(server_id, agent_id))
         {
             self.sync_composer_owner();
             return;
         }
-        let host_label = self
-            .connected_hosts
-            .iter()
-            .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
-            .and_then(|host| host.label.as_option().cloned())
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or_else(|| server_id.to_owned());
-        let mut session = AgentSession {
-            id: agent_id.to_owned(),
-            title: agent_id.to_owned(),
-            ..Default::default()
-        };
-        if let Some((title, provider)) = self
-            .schedules
-            .hosts
-            .get(server_id)
-            .and_then(|host| host.agents.as_ref()?.get(agent_id))
-        {
-            session.title = title.clone();
-            session.provider = crate::bridge::provider_label(provider);
-        } else if let Some(PeerLookup::Resolved(Some(row))) = self
-            .peer_senders
-            .borrow()
-            .get(&(server_id.to_owned(), agent_id.to_owned()))
-        {
-            session.title = row.title.clone();
-            session.provider = row.provider.clone();
-            session.config.cwd = row.cwd.clone();
+        if let Some(view) = self.remote_agent.take() {
+            self.leave_remote_view(view);
         }
-        self.remote_agent = Some(RemoteAgentView {
-            server_id: server_id.to_owned(),
-            agent_id: agent_id.to_owned(),
-            workspace_id: None,
-            host_label,
-            request_id: 0,
-            loading: false,
-            pending_before: None,
-            error: None,
-            session,
-            start_cursor: None,
-            has_older: false,
-            loaded_older: false,
-            retention: Default::default(),
-            epoch: None,
-            retirements: BTreeMap::new(),
-            active_segment_start_seq: None,
-            live: false,
-            pending_permissions: PendingPermissions::default(),
-            supports_rewind: false,
-            rewind_applies_live: false,
-            pending_rewind: None,
-            sending: false,
-            send_request_id: 0,
-            send_error: None,
-            controls_provider: None,
-            controls_model: None,
-            controls_loaded: None,
-        });
-        self.remote_agent_refresh_pending = false;
+        // A plugin's chat may already show the agent.
+        let chat = self
+            .remote_chats
+            .iter()
+            .position(|view| view.is(server_id, agent_id));
+        if let Some(chat) = chat {
+            self.remote_agent = Some(self.remote_chats.swap_remove(chat));
+            self.sync_composer_owner();
+            return;
+        }
+        self.remote_agent = Some(self.new_remote_view(server_id, agent_id));
         self.sync_composer_owner();
-        self.send_watch_remote_agent(server_id, agent_id);
-        self.request_remote_agent(None);
+        self.start_remote_view(server_id, agent_id);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
-        if self.remote_agent.take().is_some() {
+        if let Some(view) = self.remote_agent.take() {
             self.pending_timeline_link = None;
             self.link_menu = None;
-            self.send_unwatch_remote_agent();
-            self.remote_agent_refresh_pending = false;
+            self.leave_remote_view(view);
             self.sync_composer_owner();
         }
     }
 
-    fn send_watch_remote_agent(&self, server_id: &str, agent_id: &str) {
-        if let Some(commands) = &self.bridge_commands {
-            let _ = commands.send(BridgeCommand::WatchRemoteAgent {
-                server_id: server_id.to_owned(),
-                agent_id: agent_id.to_owned(),
-            });
-        }
-    }
-
-    fn send_unwatch_remote_agent(&self) {
-        if let Some(commands) = &self.bridge_commands {
-            let _ = commands.send(BridgeCommand::UnwatchRemoteAgent);
-        }
-    }
-
-    /// Re-requests the live subscription for the displayed remote agent after reconnecting.
+    /// Re-requests the live subscriptions for the displayed remote agents after reconnecting.
     pub(crate) fn resume_remote_agent_live(&mut self) {
-        let Some(view) = self.remote_agent.as_ref() else {
-            return;
-        };
-        let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         if self.live_mode && self.is_connected() {
-            self.send_watch_remote_agent(&server_id, &agent_id);
+            for view in self.remote_views() {
+                self.watch_remote_agent(&view.server_id, &view.agent_id);
+            }
         }
     }
 
     /// The bridge connection dropped, ending any live subscription it held.
     pub(crate) fn remote_agent_disconnected(&mut self) {
-        if let Some(view) = self.remote_agent.as_mut() {
+        for view in self.remote_views_mut() {
             view.live = false;
         }
         self.fail_remote_rewind();
     }
 
-    /// Sends the remote view's input to the displayed agent on its host. The input stays in
+    /// Sends the input of the remote composer in use to its agent on its host. The input stays in
     /// place until the host accepts it; a failure keeps it for a retry and shows the error.
     #[cfg(test)]
     pub(crate) fn send_remote_message(&mut self) {
@@ -4856,7 +4803,7 @@ impl State {
     /// Sends the remote view's input using the same active-turn behavior decision as a local
     /// composer send; a queued send clears the composer and shows its optimistic queue row.
     pub(crate) fn send_remote_message_action(&mut self, alternate: bool) {
-        let Some(view) = self.remote_agent.as_ref() else {
+        let Some(view) = self.active_remote() else {
             return;
         };
         if view.sending {
@@ -4871,7 +4818,7 @@ impl State {
         );
         let running = view.session.status.can_interrupt();
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
-        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
+        let composer_key = self.remote_composer_key(&server_id, &agent_id);
         let raw_text = self.composer_text(&composer_key).to_owned();
         let text = raw_text.trim().to_owned();
         let attachments = self
@@ -4887,7 +4834,7 @@ impl State {
         }
         let disconnected = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
         if !self.is_connected() {
-            if let Some(view) = self.remote_agent.as_mut() {
+            if let Some(view) = self.remote_view_mut(&server_id, &agent_id) {
                 view.send_error = Some(disconnected);
             }
             return;
@@ -4961,8 +4908,9 @@ impl State {
                 composer::provider_switch::dispatched(self, &composer_key);
             }
             self.remote_sends.insert(
-                key,
+                key.clone(),
                 RemoteSend {
+                    key: composer_key,
                     request_id,
                     message_id,
                     text: text.clone(),
@@ -4976,7 +4924,7 @@ impl State {
         } else if queued && let Some(queue) = self.queues.get_mut(&owner_key) {
             queue.rollback_enqueue(&message_id);
         }
-        let Some(view) = self.remote_agent.as_mut() else {
+        let Some(view) = self.remote_view_mut(&key.0, &key.1) else {
             return;
         };
         if sent {
@@ -5009,116 +4957,51 @@ impl State {
             .remote_sends
             .remove(&key)
             .expect("the pending send was found");
-        let showing = self
-            .remote_agent
-            .as_ref()
-            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
-        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
-        match result {
-            Ok(()) => {
-                // Only an accepted send clears the message id.
-                self.remote_resends.remove(&key);
-                if sent.switches {
-                    composer::provider_switch::delivered(self, &composer_key, sent.queued);
-                }
-                if sent.queued {
-                    // A queued send already cleared the composer; newer input stays. Its sent
-                    // attachments are gone from the composer too, so drop their thumbnails (#585).
-                    for attachment in &sent.queued_attachments {
-                        self.compose.thumbnails.remove(&attachment.id);
-                    }
-                    if showing {
-                        if let Some(view) = self.remote_agent.as_mut()
-                            && view.send_request_id == request_id
-                        {
-                            view.sending = false;
-                            view.send_error = None;
-                        }
-                        self.refresh_remote_agent();
-                    }
-                    return;
-                }
-                let empty =
-                    if let Some(attachments) = self.compose.attachments.get_mut(&composer_key) {
-                        attachments.retain(|item| !sent.attachments.contains(&item.id));
-                        attachments.is_empty()
-                    } else {
-                        false
-                    };
-                if empty {
-                    self.compose.attachments.remove(&composer_key);
-                }
-                for id in &sent.attachments {
-                    self.compose.thumbnails.remove(id);
-                }
-                if showing {
-                    let active = self.composer_owner.as_ref() == Some(&composer_key);
-                    let mut draft = self.remote_drafts.get(&key).cloned().unwrap_or_default();
-                    if active {
-                        if self.composer.text == sent.raw_text {
-                            self.composer.clear();
-                            draft.clear();
-                        } else {
-                            // An edit made while the send was in flight is newer than the reply.
-                            draft = self.composer.text.clone();
-                        }
-                    } else if draft == sent.raw_text {
-                        draft.clear();
-                    }
-                    if let Some(view) = self.remote_agent.as_mut()
-                        && view.send_request_id == request_id
-                    {
-                        view.sending = false;
-                        view.send_error = None;
-                    }
-                    if draft.is_empty() {
-                        self.remote_drafts.remove(&key);
-                    } else {
-                        self.remote_drafts.insert(key, draft);
-                    }
-                    self.refresh_remote_agent();
-                } else if self
-                    .remote_drafts
-                    .get(&key)
-                    .is_some_and(|draft| draft == &sent.raw_text)
-                {
-                    self.remote_drafts.remove(&key);
+        let view = self.remote_view_mut(&server_id, &agent_id);
+        if let Some(view) = view.filter(|view| view.send_request_id == request_id) {
+            view.sending = false;
+            view.send_error = result.as_ref().err().cloned();
+        }
+        if result.is_err() {
+            if sent.switches {
+                self.compose.sent_switches.remove(&sent.key.of_agent());
+            }
+            self.rollback_remote_queued_send(&server_id, &agent_id, sent);
+            return;
+        }
+        // Only an accepted send clears the message id.
+        self.remote_resends.remove(&key);
+        if sent.switches {
+            composer::provider_switch::delivered(self, &sent.key, sent.queued);
+        }
+        if sent.queued {
+            // A queued send already cleared the composer; newer input stays. Its sent
+            // attachments are gone from the composer too, so drop their thumbnails (#585).
+            for attachment in &sent.queued_attachments {
+                self.compose.thumbnails.remove(&attachment.id);
+            }
+        } else {
+            if let Some(attachments) = self.compose.attachments.get_mut(&sent.key) {
+                attachments.retain(|item| !sent.attachments.contains(&item.id));
+                if attachments.is_empty() {
+                    self.compose.attachments.remove(&sent.key);
                 }
             }
-            Err(message) => {
-                if sent.switches {
-                    self.compose.sent_switches.remove(&composer_key);
-                }
-                if sent.queued {
-                    self.rollback_remote_queued_send(&server_id, &agent_id, &sent);
-                }
-                if !showing {
-                    return;
-                }
-                let Some(view) = self.remote_agent.as_mut() else {
-                    return;
-                };
-                if view.send_request_id != request_id {
-                    return;
-                }
-                view.sending = false;
-                view.send_error = Some(message);
-                let draft = if self.composer_owner.as_ref() == Some(&composer_key) {
-                    self.composer.text.clone()
-                } else {
-                    self.remote_drafts.get(&key).cloned().unwrap_or_default()
-                };
-                if draft.is_empty() {
-                    self.remote_drafts.remove(&key);
-                } else {
-                    self.remote_drafts.insert(key, draft);
+            for id in &sent.attachments {
+                self.compose.thumbnails.remove(id);
+            }
+            // An edit made while the send was in flight is newer than the reply.
+            if self.composer_text(&sent.key) == sent.raw_text {
+                self.parked_composers.remove(&sent.key);
+                self.composer_drafts.remove(&sent.key);
+                if self.composer_owner.as_ref() == Some(&sent.key) {
+                    self.composer.clear();
                 }
             }
         }
+        self.refresh_remote_agent(&server_id, &agent_id);
     }
 
-    /// Undoes a failed queued remote send: removes its optimistic row and puts the message
-    /// back into the remote composer.
     /// Whether a message moving the remote agent to another provider awaits its answer.
     pub(crate) fn remote_switch_in_flight(&self, server_id: &str, agent_id: &str) -> bool {
         self.remote_sends
@@ -5126,7 +5009,9 @@ impl State {
             .is_some_and(|sent| sent.switches)
     }
 
-    fn rollback_remote_queued_send(&mut self, server_id: &str, agent_id: &str, sent: &RemoteSend) {
+    /// Undoes a failed queued remote send: removes its optimistic row and puts the message
+    /// back into the remote composer.
+    fn rollback_remote_queued_send(&mut self, server_id: &str, agent_id: &str, sent: RemoteSend) {
         if !sent.queued {
             return;
         }
@@ -5134,72 +5019,62 @@ impl State {
         if let Some(queue) = self.queues.get_mut(&owner) {
             queue.rollback_enqueue(&sent.message_id);
         }
-        let key = ComposerDraftKey::remote(server_id, agent_id);
+        let key = self.shown_composer_key(sent.key);
         // Forced so a newer draft in the composer joins with the failed message instead of
         // dropping its text and attachments (#629).
-        let _ = composer::put_back(
-            self,
-            &key,
-            sent.text.clone(),
-            sent.queued_attachments.clone(),
-            true,
-        );
+        let _ = composer::put_back(self, &key, sent.text, sent.queued_attachments, true);
     }
 
     fn fail_remote_message_send(&mut self, message: String) {
-        if let Some(view) = self.remote_agent.as_mut()
-            && view.sending
-        {
-            view.sending = false;
-            view.send_error = Some(message);
+        for view in self.remote_views_mut() {
+            if view.sending {
+                view.sending = false;
+                view.send_error = Some(message.clone());
+            }
         }
         // Pending sends are tracked apart from the view, so a queued message still comes back
         // as its agent's draft after the view was closed (#654).
         for ((server_id, agent_id), pending) in std::mem::take(&mut self.remote_sends) {
-            self.rollback_remote_queued_send(&server_id, &agent_id, &pending);
+            self.rollback_remote_queued_send(&server_id, &agent_id, pending);
         }
     }
 
-    fn request_remote_agent(&mut self, before: Option<AgentTimelineCursor>) {
-        self.next_remote_request = self.next_remote_request.wrapping_add(1);
-        let request_id = self.next_remote_request;
-        let Some(view) = self.remote_agent.as_mut() else {
-            return;
-        };
-        view.request_id = request_id;
-        view.loading = true;
-        view.error = None;
-        view.pending_before = before.clone();
-        let server_id = view.server_id.clone();
-        let agent_id = view.agent_id.clone();
-        let connected = self.is_connected();
-        let sent = connected
+    fn request_remote_agent(
+        &mut self,
+        server_id: &str,
+        agent_id: &str,
+        before: Option<AgentTimelineCursor>,
+    ) {
+        let request_id = self.next_remote_request.wrapping_add(1);
+        let sent = self.is_connected()
             && self.bridge_commands.as_ref().is_some_and(|commands| {
                 commands
                     .send(crate::bridge::BridgeCommand::FetchRemoteAgent {
-                        server_id,
-                        agent_id,
+                        server_id: server_id.to_owned(),
+                        agent_id: agent_id.to_owned(),
                         request_id,
-                        before,
+                        before: before.clone(),
                     })
                     .is_ok()
             });
-        if !sent {
-            let message = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
-            if let Some(view) = self.remote_agent.as_mut() {
-                view.loading = false;
-                view.error = Some(message);
-            }
+        let error =
+            (!sent).then(|| tr(self.settings.lang(), "ホストが接続されていません").to_owned());
+        self.next_remote_request = request_id;
+        if let Some(view) = self.remote_view_mut(server_id, agent_id) {
+            view.request_id = request_id;
+            view.loading = sent;
+            view.error = error;
+            view.pending_before = before;
         }
     }
 
-    /// Re-reads the displayed remote agent's latest page, for example when the window returns
+    /// Re-reads a displayed remote agent's latest page, for example when the window returns
     /// to the front so attention changes from while it was hidden are picked up.
-    pub(crate) fn refresh_remote_agent(&mut self) {
+    pub(crate) fn refresh_remote_agent(&mut self, server_id: &str, agent_id: &str) {
         if !self.live_mode || !self.is_connected() {
             return;
         }
-        let Some(view) = self.remote_agent.as_ref() else {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
         if view.live {
@@ -5216,34 +5091,40 @@ impl State {
             // that failure. A manual retry clears the error and reads again (#653).
             return;
         }
+        let key = view.key();
         if view.loading {
             // The in-flight read may predate an attention change made while hidden, so
             // re-read once it ends (#528).
-            self.remote_agent_refresh_pending = true;
+            self.remote_agent_refreshes.insert(key);
         } else {
-            self.remote_agent_refresh_pending = false;
-            self.request_remote_agent(None);
+            self.remote_agent_refreshes.remove(&key);
+            self.request_remote_agent(server_id, agent_id, None);
         }
     }
 
-    /// Runs a refresh queued before a disconnect once the host is connected again (#547).
+    /// Runs the refreshes queued before a disconnect once the host is connected again (#547).
     pub(crate) fn resume_remote_agent_refresh(&mut self) {
-        if !self.remote_agent_refresh_pending || !self.live_mode || !self.is_connected() {
+        if !self.live_mode || !self.is_connected() {
             return;
         }
-        let Some(view) = self.remote_agent.as_ref() else {
-            self.remote_agent_refresh_pending = false;
-            return;
-        };
-        if view.loading {
-            return;
+        for (server_id, agent_id) in self.remote_agent_refreshes.clone() {
+            self.run_queued_remote_refresh(&server_id, &agent_id);
         }
-        self.remote_agent_refresh_pending = false;
-        self.request_remote_agent(None);
     }
 
-    pub(crate) fn load_older_remote_agent(&mut self) {
-        let Some(view) = &self.remote_agent else {
+    fn run_queued_remote_refresh(&mut self, server_id: &str, agent_id: &str) {
+        let view = self.remote_view(server_id, agent_id);
+        if view.is_some_and(|view| view.loading) {
+            return;
+        }
+        let key = (server_id.to_owned(), agent_id.to_owned());
+        if self.remote_agent_refreshes.remove(&key) {
+            self.request_remote_agent(server_id, agent_id, None);
+        }
+    }
+
+    pub(crate) fn load_older_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
         if view.loading || !view.has_older {
@@ -5252,18 +5133,18 @@ impl State {
         let Some(cursor) = view.start_cursor.clone() else {
             return;
         };
-        self.request_remote_agent(Some(cursor));
+        self.request_remote_agent(server_id, agent_id, Some(cursor));
     }
 
-    pub(crate) fn retry_remote_agent(&mut self) {
-        let Some(view) = &self.remote_agent else {
+    pub(crate) fn retry_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
         if view.loading || view.error.is_none() {
             return;
         }
         let before = view.pending_before.clone();
-        self.request_remote_agent(before);
+        self.request_remote_agent(server_id, agent_id, before);
     }
 
     /// A host change aborts the bridge's host tasks without a `RemoteAgent` reply, so a
@@ -5277,22 +5158,20 @@ impl State {
         self.remote_agent_disconnected();
     }
 
-    /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
-    /// reply cannot revive it and the loading state cannot stick.
+    /// Supersedes the in-flight remote agent reads and shows a retryable error, so a late
+    /// reply cannot revive one and the loading state cannot stick.
     fn fail_remote_agent_read(&mut self, message: String, keep_refresh_pending: bool) {
-        // A closed view, or one replaced by another agent or host, has nothing left to refresh.
-        if !keep_refresh_pending || self.remote_agent.is_none() {
-            self.remote_agent_refresh_pending = false;
-        }
-        if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
-            return;
+        if !keep_refresh_pending {
+            self.remote_agent_refreshes.clear();
         }
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
-        if let Some(view) = self.remote_agent.as_mut() {
-            view.request_id = request_id;
-            view.loading = false;
-            view.error = Some(message);
+        for view in self.remote_views_mut() {
+            if view.loading {
+                view.request_id = request_id;
+                view.loading = false;
+                view.error = Some(message.clone());
+            }
         }
     }
 
@@ -5304,11 +5183,10 @@ impl State {
         request_id: u64,
         result: Result<crate::bridge::RemoteAgentPage, String>,
     ) {
-        if self.remote_agent.as_ref().is_none_or(|view| {
-            view.request_id != request_id
-                || view.server_id != server_id
-                || view.agent_id != agent_id
-        }) {
+        if self
+            .remote_view(&server_id, &agent_id)
+            .is_none_or(|view| view.request_id != request_id)
+        {
             return;
         }
         if let Ok(page) = &result
@@ -5318,7 +5196,7 @@ impl State {
                 .insert(server_id.clone(), features.clone());
             self.retry_pending_browser_proxies();
         }
-        let Some(view) = self.remote_agent.as_mut() else {
+        let Some(view) = self.remote_view_mut(&server_id, &agent_id) else {
             return;
         };
         view.loading = false;
@@ -5459,13 +5337,10 @@ impl State {
             // focus that opened the view was already acknowledged (#524).
             crate::notifications::acknowledge(self);
         }
-        if self.remote_agent_refresh_pending {
-            self.remote_agent_refresh_pending = false;
-            self.request_remote_agent(None);
-        }
+        self.run_queued_remote_refresh(&server_id, &agent_id);
     }
 
-    /// Applies one live event for the displayed remote agent; events for another view are
+    /// Applies one live event for a displayed remote agent; events for another one are
     /// dropped. Rows, resets and rewinds use the same timeline rules as the local agent.
     pub(crate) fn apply_remote_agent_live(
         &mut self,
@@ -5474,11 +5349,7 @@ impl State {
         event: RemoteAgentLiveEvent,
     ) {
         let mut prune_permissions = false;
-        if self
-            .remote_agent
-            .as_ref()
-            .is_none_or(|view| view.server_id != server_id || view.agent_id != agent_id)
-        {
+        if self.remote_view(server_id, agent_id).is_none() {
             return;
         }
         if let RemoteAgentLiveEvent::Page(page) = &event
@@ -5490,7 +5361,7 @@ impl State {
         }
         let mut replaced = false;
         {
-            let Some(view) = self.remote_agent.as_mut() else {
+            let Some(view) = self.remote_view_mut(server_id, agent_id) else {
                 return;
             };
             view.live = true;
@@ -5570,13 +5441,15 @@ impl State {
         if replaced {
             // A live replacement supersedes any page read still in flight, so a late reply for
             // the old epoch cannot roll the shown timeline back (#578).
-            let current = self.remote_agent.as_ref().map_or(0, |view| view.request_id);
+            let current = self
+                .remote_view(server_id, agent_id)
+                .map_or(0, |view| view.request_id);
             let mut request_id = self.next_remote_request.wrapping_add(1);
             if request_id == current {
                 request_id = request_id.wrapping_add(1);
             }
             self.next_remote_request = request_id;
-            if let Some(view) = self.remote_agent.as_mut() {
+            if let Some(view) = self.remote_view_mut(server_id, agent_id) {
                 view.request_id = request_id;
                 view.loading = false;
                 view.pending_before = None;
@@ -5594,12 +5467,9 @@ impl State {
         agent_id: &str,
         error: String,
     ) {
-        let Some(view) = self.remote_agent.as_mut() else {
+        let Some(view) = self.remote_view_mut(server_id, agent_id) else {
             return;
         };
-        if view.server_id != server_id || view.agent_id != agent_id {
-            return;
-        }
         view.live = false;
         view.error = Some(error);
     }
@@ -6508,7 +6378,9 @@ impl State {
     /// An owner's composer element key. A split pane carries its pane id and a remote composer
     /// its host, so every pane's editor keeps its own identity across focus changes.
     fn composer_key_for(&self, owner: &ComposerDraftKey, key: &str) -> String {
-        if let Some(server_id) = &owner.server_id {
+        if let Some(server_id) = &owner.server_id
+            && owner.chat.is_none()
+        {
             return format!("remote-composer-{server_id}-{key}");
         }
         match self.composer_pane_id(owner) {
@@ -6520,7 +6392,9 @@ impl State {
     /// The text input key of `owner`'s composer. A remote composer includes its host so it
     /// never shares focus with a local composer; a split pane includes its pane id.
     pub(crate) fn composer_input_key(&self, owner: &ComposerDraftKey) -> String {
-        if let Some(server_id) = &owner.server_id {
+        if let Some(server_id) = &owner.server_id
+            && owner.chat.is_none()
+        {
             return format!("remote-composer-{server_id}");
         }
         self.composer_key_for(owner, crate::view::COMPOSER_INPUT_KEY)
@@ -6579,7 +6453,8 @@ impl State {
             return;
         }
         self.flush_composer();
-        self.composer_drafts.retain(|key, _| key.is_draft());
+        self.composer_drafts
+            .retain(|key, _| key.is_draft() || key.is_remote());
         self.parked_composers.retain(|key, _| key.is_draft());
         self.compose.fullscreen_owners.retain(|key| key.is_draft());
         if self
@@ -6658,15 +6533,6 @@ impl State {
     pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
         self.parked_composers.remove(key);
         self.compose.fullscreen_owners.remove(key);
-        if let Some(server_id) = &key.server_id {
-            let remote_key = (server_id.clone(), key.agent_id.clone());
-            if self.composer_owner.as_ref() == Some(key) {
-                self.composer.clear();
-            }
-            self.remote_drafts.remove(&remote_key);
-            self.compose.drop_attachments(key);
-            return;
-        }
         self.persist_composer_replacement(key, "");
         self.composer_drafts.remove(key);
         if self.composer_owner.as_ref() == Some(key) {
@@ -6679,12 +6545,6 @@ impl State {
     pub(crate) fn composer_text(&self, key: &ComposerDraftKey) -> &str {
         if self.composer_owner.as_ref() == Some(key) {
             return self.composer.text.as_str();
-        }
-        if let Some(server_id) = &key.server_id {
-            return self
-                .remote_drafts
-                .get(&(server_id.clone(), key.agent_id.clone()))
-                .map_or("", String::as_str);
         }
         self.composer_drafts.get(key).map_or("", String::as_str)
     }
@@ -6762,14 +6622,7 @@ impl State {
         let Some(text) = text else {
             return;
         };
-        if let Some(server_id) = &owner.server_id {
-            let key = (server_id.clone(), owner.agent_id.clone());
-            if text.is_empty() {
-                self.remote_drafts.remove(&key);
-            } else {
-                self.remote_drafts.insert(key, text);
-            }
-        } else if text.is_empty() {
+        if text.is_empty() {
             self.composer_drafts.remove(owner);
         } else {
             self.composer_drafts.insert(owner.clone(), text);
@@ -6788,20 +6641,6 @@ impl State {
 
     /// Replaces `key`'s composer text, shown or stored.
     pub(crate) fn set_composer_text(&mut self, key: &ComposerDraftKey, text: String) {
-        if let Some(server_id) = &key.server_id {
-            let remote_key = (server_id.clone(), key.agent_id.clone());
-            if self.composer_owner.as_ref() == Some(key) {
-                self.composer.replace_text(text.clone());
-            } else {
-                self.sync_parked_composer_text(key, &text);
-            }
-            if text.is_empty() {
-                self.remote_drafts.remove(&remote_key);
-            } else {
-                self.remote_drafts.insert(remote_key, text);
-            }
-            return;
-        }
         self.persist_composer_replacement(key, &text);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.replace_text(text);
@@ -6843,15 +6682,7 @@ impl State {
         let Some(owner) = self.composer_owner.clone() else {
             return;
         };
-        if let Some(server_id) = &owner.server_id {
-            let remote_key = (server_id.clone(), owner.agent_id.clone());
-            if self.composer.text.is_empty() {
-                self.remote_drafts.remove(&remote_key);
-            } else {
-                self.remote_drafts
-                    .insert(remote_key, self.composer.text.clone());
-            }
-        } else if self.composer.text.is_empty() {
+        if self.composer.text.is_empty() {
             self.composer_drafts.remove(&owner);
         } else {
             self.composer_drafts
@@ -6891,11 +6722,6 @@ impl State {
         let restored = selected
             .as_ref()
             .and_then(|key| {
-                if let Some(server_id) = &key.server_id {
-                    return self
-                        .remote_drafts
-                        .remove(&(server_id.clone(), key.agent_id.clone()));
-                }
                 self.composer_drafts
                     .remove(key)
                     .or_else(|| self.prefs.agent_draft(&self.storage_key(key)?))
@@ -7536,10 +7362,10 @@ pub(crate) fn toggle_standalone_tool_row(state: &mut State, key: &str, group: &s
     }
 }
 
-/// Sends a user interrupt to the displayed agent: the remote view's agent on its host while one
+/// Sends a user interrupt to the displayed agent: the remote agent in use on its host while one
 /// is shown, otherwise the selected local agent through the live bridge or as a mock action.
 pub(crate) fn interrupt_selected_agent(state: &mut State) {
-    if state.remote_agent.is_some() {
+    if state.active_remote().is_some() {
         interrupt_remote_agent(state);
         return;
     }
@@ -7612,10 +7438,10 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     }
 }
 
-/// Sends an interrupt for the remote agent shown in the remote view to its host, never to a
+/// Sends an interrupt for the remote agent in use to its host, never to a
 /// local agent that happens to be selected behind the view.
 fn interrupt_remote_agent(state: &mut State) {
-    let Some(view) = state.remote_agent.as_ref() else {
+    let Some(view) = state.active_remote() else {
         return;
     };
     let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
@@ -7773,12 +7599,9 @@ impl State {
         button: &str,
         response: AgentPermissionResponse,
     ) {
-        let Some(view) = self.remote_agent.as_ref() else {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
-        if view.server_id != server_id || view.agent_id != agent_id {
-            return;
-        }
         if !view
             .pending_permissions
             .iter()
@@ -7840,23 +7663,18 @@ impl State {
         let key = (server_id.clone(), agent_id.clone(), permission_id.clone());
         match result {
             Ok(()) => {
-                let live = self.remote_agent.as_ref().is_some_and(|view| {
-                    view.live && view.server_id == server_id && view.agent_id == agent_id
-                });
-                if live {
+                let view = self.remote_view(&server_id, &agent_id);
+                if view.is_some_and(|view| view.live) {
                     return;
                 }
                 self.remote_permission_responses.remove(&key);
                 self.remote_permission_drafts.remove(&key);
-                if let Some(view) = self.remote_agent.as_mut()
-                    && view.server_id == server_id
-                    && view.agent_id == agent_id
-                {
+                if let Some(view) = self.remote_view_mut(&server_id, &agent_id) {
                     view.pending_permissions
                         .0
                         .retain(|request| request.id != permission_id);
                 }
-                self.refresh_remote_agent();
+                self.refresh_remote_agent(&server_id, &agent_id);
             }
             Err(message) => {
                 self.remote_permission_responses.remove(&key);
@@ -7867,12 +7685,9 @@ impl State {
     }
 
     fn prune_remote_permission_state(&mut self, server_id: &str, agent_id: &str) {
-        let Some(view) = self.remote_agent.as_ref() else {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
-        if view.server_id != server_id || view.agent_id != agent_id {
-            return;
-        }
         let pending: BTreeSet<String> = view
             .pending_permissions
             .iter()

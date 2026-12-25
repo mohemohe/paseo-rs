@@ -1,6 +1,6 @@
-//! Live timeline and session-event subscription for the displayed remote agent.
+//! Live timeline and session-event subscriptions for the displayed remote agents.
 //!
-//! One routed connection to the peer host stays open while an agent is shown. The timeline
+//! One routed connection to the peer host stays open for each agent that is shown. The timeline
 //! subscription is accepted before the first tail read, so rows streamed during that read are
 //! queued by the client and delivered afterwards without a gap (#546). When the connection
 //! drops, the UI is told so it can fall back to periodic page reads, and the same target is
@@ -34,15 +34,13 @@ type Emit = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
 type QueueAction = Box<dyn Fn(String, BridgeCommand) + Send>;
 
 struct Watch {
-    server_id: String,
-    agent_id: String,
     queue: tokio_mpsc::UnboundedSender<BridgeCommand>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Keeps at most one live subscription task for the displayed remote agent.
+/// Keeps a live subscription task for each displayed remote agent, by its host and id.
 pub(super) struct RemoteAgentLive {
-    watch: Option<Watch>,
+    watches: BTreeMap<(String, String), Watch>,
     spawn: Spawn,
     queue_action: QueueAction,
 }
@@ -59,7 +57,7 @@ impl RemoteAgentLive {
         let action_connector = connector.clone();
         let action_emit = emit.clone();
         Self {
-            watch: None,
+            watches: BTreeMap::new(),
             spawn: Box::new(move |server_id, agent_id, commands| {
                 let connector = connector.clone();
                 let emit = emit.clone();
@@ -81,32 +79,25 @@ impl RemoteAgentLive {
     #[cfg(test)]
     fn with_spawners(spawn: Spawn, queue_action: QueueAction) -> Self {
         Self {
-            watch: None,
+            watches: BTreeMap::new(),
             spawn,
             queue_action,
         }
     }
 
     pub(super) fn watch(&mut self, server_id: String, agent_id: String) {
-        if let Some(watch) = &self.watch
-            && watch.server_id == server_id
-            && watch.agent_id == agent_id
+        let key = (server_id.clone(), agent_id.clone());
+        if let Some(watch) = self.watches.get(&key)
             && !watch.task.is_finished()
         {
             return;
         }
-        self.unwatch();
         let (queue, commands) = tokio_mpsc::unbounded_channel();
-        let task = (self.spawn)(server_id.clone(), agent_id.clone(), commands);
-        self.watch = Some(Watch {
-            server_id,
-            agent_id,
-            queue,
-            task,
-        });
+        let task = (self.spawn)(server_id, agent_id, commands);
+        self.watches.insert(key, Watch { queue, task });
     }
 
-    /// Forwards a queue command for the watched remote agent. A syncing subscription uses the
+    /// Forwards a queue command for a watched remote agent. A syncing subscription uses the
     /// live connection; mutations run on a detached connection so their reply still restores an
     /// edited draft after the view switches away (#619).
     pub(super) fn queue_command(&mut self, command: BridgeCommand) -> bool {
@@ -127,17 +118,12 @@ impl RemoteAgentLive {
             } => (server_id.clone(), agent_id.clone()),
             _ => return false,
         };
-        let active = self.watch.as_ref().is_some_and(|watch| {
-            !watch.task.is_finished() && watch.server_id == server_id && watch.agent_id == agent_id
-        });
-        if !active {
+        let watch = self.watches.get(&(server_id.clone(), agent_id));
+        let Some(watch) = watch.filter(|watch| !watch.task.is_finished()) else {
             return false;
-        }
+        };
         match command {
-            BridgeCommand::SyncQueue { .. } => self
-                .watch
-                .as_ref()
-                .is_some_and(|watch| watch.queue.send(command).is_ok()),
+            BridgeCommand::SyncQueue { .. } => watch.queue.send(command).is_ok(),
             command @ (BridgeCommand::WithdrawQueued { .. }
             | BridgeCommand::PromoteQueued { .. }) => {
                 (self.queue_action)(server_id, command);
@@ -147,8 +133,8 @@ impl RemoteAgentLive {
         }
     }
 
-    pub(super) fn unwatch(&mut self) {
-        if let Some(watch) = self.watch.take() {
+    pub(super) fn unwatch(&mut self, server_id: String, agent_id: String) {
+        if let Some(watch) = self.watches.remove(&(server_id, agent_id)) {
             watch.task.abort();
         }
     }
@@ -156,7 +142,9 @@ impl RemoteAgentLive {
 
 impl Drop for RemoteAgentLive {
     fn drop(&mut self) {
-        self.unwatch();
+        for watch in self.watches.values() {
+            watch.task.abort();
+        }
     }
 }
 
@@ -707,7 +695,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_watch_for_another_target_replaces_the_previous_task() {
+    async fn each_target_has_one_task_until_it_is_unwatched() {
         let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let spawn_counter = spawned.clone();
         let mut live =
@@ -724,8 +712,10 @@ mod tests {
         // Another target starts a new task.
         live.watch("peer-b".into(), "agent-b".into());
         assert_eq!(spawned.load(Ordering::SeqCst), 2);
-        // Unwatching stops the task, and a later watch starts a fresh one.
-        live.unwatch();
+        // Unwatching stops its task alone, and a later watch starts a fresh one.
+        live.unwatch("peer-b".into(), "agent-b".into());
+        live.watch("peer-a".into(), "agent-a".into());
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
         live.watch("peer-b".into(), "agent-b".into());
         assert_eq!(spawned.load(Ordering::SeqCst), 3);
     }
@@ -813,7 +803,7 @@ mod tests {
             edit: true,
         }));
         // Switching the view aborts the watch task, but the detached reply wait completes.
-        live.unwatch();
+        live.unwatch("peer".into(), "agent".into());
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }

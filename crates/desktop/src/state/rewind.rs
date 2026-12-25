@@ -1,8 +1,8 @@
 //! Capture the prompt at click time: its retirement may arrive before the RPC reply.
 
 use super::{
-    AgentSession, BridgeCommand, ComposerDraftKey, RemotePendingRewind, State, TimelineEntry,
-    TimelineKind, VisibleError, turn_overlay::TurnOverlay,
+    AgentSession, BridgeCommand, ComposerDraftKey, RemoteAgentView, RemotePendingRewind, State,
+    TimelineEntry, TimelineKind, VisibleError, turn_overlay::TurnOverlay,
 };
 use crate::i18n::tr;
 use paseo_protocol::AgentRewindMode;
@@ -56,13 +56,14 @@ impl State {
         .collect()
     }
 
-    /// Rewind eligibility for the displayed remote agent: the host advertises `rewind` and
+    /// Rewind eligibility for a displayed remote agent: the host advertises `rewind` and
     /// the agent snapshot carries the mode capabilities.
-    pub(crate) fn remote_rewind_modes(&self, entry: &TimelineEntry) -> Vec<AgentRewindMode> {
+    pub(crate) fn remote_rewind_modes(
+        &self,
+        view: &RemoteAgentView,
+        entry: &TimelineEntry,
+    ) -> Vec<AgentRewindMode> {
         use AgentRewindMode::*;
-        let Some(view) = self.remote_agent.as_ref() else {
-            return Vec::new();
-        };
         if !view.supports_rewind
             || !self.is_connected()
             || entry.kind != TimelineKind::User
@@ -88,11 +89,16 @@ impl State {
         .collect()
     }
 
-    pub(crate) fn rewind_remote_prompt(&mut self, id: &str, mode: AgentRewindMode) {
-        let Some(view) = self.remote_agent.as_ref() else {
+    pub(crate) fn rewind_remote_prompt(
+        &mut self,
+        (server_id, agent_id): (&str, &str),
+        id: &str,
+        mode: AgentRewindMode,
+    ) {
+        let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
         };
-        if view.pending_rewind.is_some() {
+        if self.remote_rewinds.contains_key(&view.key()) {
             return;
         }
         let Some(row) = view.session.timeline.iter().find(|row| row.id == id) else {
@@ -101,17 +107,16 @@ impl State {
         let Some(message_id) = row.message_id.clone() else {
             return;
         };
-        if !self.remote_rewind_modes(row).contains(&mode) {
+        if !self.remote_rewind_modes(view, row).contains(&mode) {
             return;
         }
-        let server_id = view.server_id.clone();
-        let agent_id = view.agent_id.clone();
         let text = row.body.clone();
+        let key = self.remote_composer_key(server_id, agent_id);
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
         let command = BridgeCommand::RewindRemoteAgent {
-            server_id,
-            agent_id,
+            server_id: server_id.to_owned(),
+            agent_id: agent_id.to_owned(),
             message_id,
             mode,
             request_id,
@@ -125,13 +130,15 @@ impl State {
             self.rewind_error(tr(self.settings.lang(), DISCONNECTED).to_owned());
             return;
         }
-        if let Some(view) = self.remote_agent.as_mut() {
-            view.pending_rewind = Some(RemotePendingRewind {
+        self.remote_rewinds.insert(
+            (server_id.to_owned(), agent_id.to_owned()),
+            RemotePendingRewind {
+                key,
                 request_id,
                 mode,
                 text,
-            });
-        }
+            },
+        );
     }
 
     pub(crate) fn rewind_prompt(&mut self, id: &str, mode: AgentRewindMode) {
@@ -204,11 +211,7 @@ impl State {
 
     /// A disconnect or host change ends a pending remote rewind without a reply.
     pub(crate) fn fail_remote_rewind(&mut self) {
-        let pending = self
-            .remote_agent
-            .as_mut()
-            .and_then(|view| view.pending_rewind.take());
-        if pending.is_some() {
+        if !std::mem::take(&mut self.remote_rewinds).is_empty() {
             if matches!(self.turn_overlay, TurnOverlay::Rewind(_)) {
                 self.turn_overlay.dismiss();
             }
@@ -227,26 +230,18 @@ impl State {
         result: Result<(), String>,
         tx: &mut Tx,
     ) {
-        let Some((mode, text)) = ({
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if view.server_id != server_id || view.agent_id != agent_id {
-                return;
-            }
-            if view
-                .pending_rewind
-                .as_ref()
-                .is_none_or(|pending| pending.request_id != request_id)
-            {
-                return;
-            }
-            view.pending_rewind
-                .take()
-                .map(|pending| (pending.mode, pending.text))
-        }) else {
+        let target = (server_id.to_owned(), agent_id.to_owned());
+        let pending = self.remote_rewinds.get(&target);
+        if pending.is_none_or(|pending| pending.request_id != request_id) {
+            return;
+        }
+        let Some(RemotePendingRewind {
+            key, mode, text, ..
+        }) = self.remote_rewinds.remove(&target)
+        else {
             return;
         };
+        let key = self.shown_composer_key(key);
         if matches!(self.turn_overlay, TurnOverlay::Rewind(_)) {
             self.turn_overlay.dismiss();
         }
@@ -254,30 +249,27 @@ impl State {
             self.rewind_error(message);
             return;
         }
-        let key = ComposerDraftKey::remote(server_id, agent_id);
-        if mode != AgentRewindMode::Files && self.composer_text(&key).is_empty() {
-            self.set_composer_text(&key, text);
-            tx.scroll_to_bottom("remote-agent-timeline-scroll");
-            let input_key = self.composer_input_key(&key);
-            tx.focus(&input_key, false);
+        if mode == AgentRewindMode::Files {
+            return;
         }
-        let mut refresh = None;
-        {
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if mode != AgentRewindMode::Files {
-                if !view.live {
-                    refresh = Some(false);
-                } else if !view.rewind_applies_live {
-                    refresh = Some(true);
+        if self.composer_text(&key).is_empty() {
+            self.set_composer_text(&key, text);
+            if self.selected_composer_key().as_ref() == Some(&key) {
+                match key.chat {
+                    Some(_) => tx.scroll_to_bottom(self.composer_scroll_key()),
+                    None => tx.scroll_to_bottom("remote-agent-timeline-scroll"),
                 }
+                let input_key = self.composer_input_key(&key);
+                tx.focus(&input_key, false);
             }
         }
-        match refresh {
-            Some(false) => self.refresh_remote_agent(),
-            Some(true) => self.request_remote_agent(None),
-            None => {}
+        let Some(view) = self.remote_view(server_id, agent_id) else {
+            return;
+        };
+        if !view.live {
+            self.refresh_remote_agent(server_id, agent_id);
+        } else if !view.rewind_applies_live {
+            self.request_remote_agent(server_id, agent_id, None);
         }
     }
 
@@ -357,48 +349,33 @@ mod tests {
     }
 
     #[test]
-    fn stale_remote_rewind_reply_does_not_consume_the_next_request() {
+    fn a_remote_rewind_gives_its_prompt_back_after_the_view_was_left() {
         let (state, received) = remote_rewind_state();
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
-        rt.update(|state, _| {
-            state.rewind_remote_prompt("prompt-1", AgentRewindMode::Conversation);
-        });
-        let first = rewind_request_id(&received);
-        rt.update(|state, _| {
+        let rewind = |state: &mut State| {
+            let target = ("remote", "agent-review");
+            state.rewind_remote_prompt(target, "prompt-1", AgentRewindMode::Conversation);
+        };
+        rt.update(|state, _| rewind(state));
+        let request = rewind_request_id(&received);
+        rt.update(|state, tx| {
             state.close_remote_agent();
             state.open_remote_agent("remote", "agent-review");
             seed_remote_prompt(state);
-            state.rewind_remote_prompt("prompt-1", AgentRewindMode::Conversation);
+            // One at a time, and only its own reply ends it.
+            rewind(state);
+            assert!(
+                !received
+                    .try_iter()
+                    .any(|command| matches!(command, BridgeCommand::RewindRemoteAgent { .. }))
+            );
+            state.apply_remote_rewind_finished("remote", "agent-review", request + 1, Ok(()), tx);
+            assert_eq!(state.remote_rewinds.len(), 1);
+            state.close_remote_agent();
+            state.apply_remote_rewind_finished("remote", "agent-review", request, Ok(()), tx);
         });
-        let second = rewind_request_id(&received);
-        assert_ne!(first, second);
-
-        // The first request's slow reply arrives after the view was reopened and rewound again.
-        rt.update(|state, tx| {
-            state.apply_remote_rewind_finished("remote", "agent-review", first, Ok(()), tx);
-        });
+        assert!(rt.state.remote_rewinds.is_empty());
         let key = ComposerDraftKey::remote("remote", "agent-review");
-        assert!(
-            rt.state
-                .remote_agent
-                .as_ref()
-                .unwrap()
-                .pending_rewind
-                .is_some()
-        );
-        assert!(rt.state.composer_text(&key).is_empty());
-
-        rt.update(|state, tx| {
-            state.apply_remote_rewind_finished("remote", "agent-review", second, Ok(()), tx);
-        });
-        assert!(
-            rt.state
-                .remote_agent
-                .as_ref()
-                .unwrap()
-                .pending_rewind
-                .is_none()
-        );
         assert_eq!(rt.state.composer_text(&key), "Rewind me");
     }
 }

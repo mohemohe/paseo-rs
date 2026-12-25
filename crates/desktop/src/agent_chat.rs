@@ -13,9 +13,10 @@ use serde_json::Value;
 
 use crate::i18n::tr;
 use crate::internal_link::{AgentLink, history_target, load_archived};
+use crate::remote_agent_view;
 use crate::state::{ActiveTab, AgentSession, ComposerDraftKey, Page, PeerLookup, State};
 use crate::theme::{Theme, type_scale};
-use crate::view::{Chrome, session};
+use crate::view::{Chrome, composer, session};
 
 /// Set in the ids of chats. Workspace panes count up from zero.
 const CHAT: u64 = 1 << 63;
@@ -133,12 +134,19 @@ impl AgentChats {
         *self.shown.borrow() != self.synced
     }
 
-    /// The agents whose conversations are on the screen.
+    /// The displayed host's agents whose conversations are on the screen.
     pub fn agents(&self) -> BTreeSet<String> {
         let shown = self.shown.borrow();
-        shown
-            .values()
-            .map(|chat| chat.owner.agent_id.clone())
+        let own = shown.values().filter(|chat| !chat.owner.is_remote());
+        own.map(|chat| chat.owner.agent_id.clone()).collect()
+    }
+
+    /// The other hosts' agents whose conversations are on the screen, by host and id.
+    pub fn remote_agents(&self) -> BTreeSet<(String, String)> {
+        let shown = self.shown.borrow();
+        let owners = shown.values().map(|chat| &chat.owner);
+        owners
+            .filter_map(|owner| Some((owner.server_id.clone()?, owner.agent_id.clone())))
             .collect()
     }
 
@@ -168,9 +176,11 @@ impl State {
         }
     }
 
-    /// The agent of the active composer: the chat's that owns the keys, or the selected one.
+    /// The displayed host's agent of the active composer: the chat's that owns the keys, or the
+    /// selected one.
     pub(crate) fn composer_agent(&self) -> Option<&AgentSession> {
         match self.chat_composer_key() {
+            Some(key) if key.is_remote() => None,
             Some(key) => self.agent_by_id(&key.agent_id),
             None => self.selected_agent(),
         }
@@ -187,12 +197,12 @@ impl State {
     }
 
     /// The agents of the chats in front that have a composer.
-    pub(crate) fn front_chat_agents(&self) -> BTreeSet<String> {
+    pub(crate) fn front_chat_agents(&self) -> BTreeSet<ComposerDraftKey> {
         let shown = self.chats.shown.borrow();
         let front = shown
             .values()
             .filter(|chat| chat.composer.is_some() && self.chat_in_front(chat));
-        front.map(|chat| chat.owner.agent_id.clone()).collect()
+        front.map(|chat| chat.owner.of_agent()).collect()
     }
 
     /// Gives the keys to chat `id`, or takes them from the other chats if it has no composer;
@@ -237,6 +247,7 @@ impl State {
             .focus
             .take()
             .filter(|(id, _)| self.chats.synced.contains_key(id));
+        self.sync_remote_chats();
         self.sync_composer_owner();
         true
     }
@@ -314,32 +325,10 @@ fn chat(
     path: &str,
     t: &Theme,
 ) -> El {
-    let lang = state.settings.lang();
     let string = |name: &str| props.get(name).and_then(Value::as_str);
     let agent_id = string("agentId").unwrap_or_default();
-    let host = string("hostId")
-        .filter(|host| !host.is_empty() && *host != crate::state::displayed_host_id(state));
-    if let Some(host) = host {
-        let (host, agent) = (host.to_owned(), agent_id.to_owned());
-        let label = tr(lang, "エージェントを開く");
-        return unavailable(tr(lang, "このエージェントはほかのホストにあります"), t).child(
-            crate::view::action_button(
-                format!("{path}-open"),
-                label,
-                label,
-                !agent.is_empty(),
-                t.surface2,
-                t.foreground,
-                move |state: &mut State, _| {
-                    state.page = Page::Workspace;
-                    state.open_remote_agent(&host, &agent);
-                },
-            ),
-        );
-    }
-    let found = state.workspaces.iter().find_map(|workspace| {
-        let agent = workspace.agents.iter().find(|agent| agent.id == agent_id)?;
-        Some((workspace, agent))
+    let host = string("hostId").filter(|host| {
+        !host.is_empty() && !agent_id.is_empty() && *host != crate::state::displayed_host_id(state)
     });
     let place = state.chats.place.get();
     // The chat stays the same one as its tab moves to another pane.
@@ -349,13 +338,8 @@ fn chat(
     };
     let mut hasher = DefaultHasher::new();
     let tab = matches!(place, Place::Tab(_));
-    (panel, steady.unwrap_or(path), tab, agent_id).hash(&mut hasher);
+    (panel, steady.unwrap_or(path), tab, host, agent_id).hash(&mut hasher);
     let id = hasher.finish() | CHAT;
-    let Some((workspace, agent)) = found else {
-        let mut unlisted = state.chats.drawing_unlisted.borrow_mut();
-        unlisted.insert(agent_id.to_owned());
-        return unlisted_chat(state, chrome, agent_id, id, t);
-    };
     let composer = props.get("composer").map(|composer| ChatComposer {
         plain: composer.get("controls").and_then(Value::as_str) == Some("none"),
         placeholder: composer
@@ -363,17 +347,31 @@ fn chat(
             .and_then(Value::as_str)
             .map(str::to_owned),
     });
-    let mut owner = ComposerDraftKey::new(&workspace.id, &agent.id);
-    owner.chat = Some(id);
     let has_composer = composer.is_some();
-    state.chats.drawing.borrow_mut().insert(
-        id,
-        Chat {
+    let draw = |mut owner: ComposerDraftKey| {
+        owner.chat = Some(id);
+        let chat = Chat {
             owner: owner.clone(),
             place,
             composer,
-        },
-    );
+        };
+        state.chats.drawing.borrow_mut().insert(id, chat);
+        owner
+    };
+    if let Some(host) = host {
+        let owner = draw(ComposerDraftKey::remote(host, agent_id));
+        return remote_chat(state, chrome, owner, id, has_composer, t);
+    }
+    let found = state.workspaces.iter().find_map(|workspace| {
+        let agent = workspace.agents.iter().find(|agent| agent.id == agent_id)?;
+        Some((workspace, agent))
+    });
+    let Some((workspace, agent)) = found else {
+        let mut unlisted = state.chats.drawing_unlisted.borrow_mut();
+        unlisted.insert(agent_id.to_owned());
+        return unlisted_chat(state, chrome, agent_id, id, t);
+    };
+    let owner = draw(ComposerDraftKey::new(&workspace.id, &agent.id));
     let active = state.chat_composer_key().as_ref() == Some(&owner);
     let mut layer = state.chats.layer.take();
     let content = session::session_content(
@@ -389,6 +387,59 @@ fn chat(
         Some(id),
     );
     state.chats.layer.replace(layer);
+    surface(state, content, owner, id)
+}
+
+/// The conversation with an agent of another host, which is read once it is on the screen.
+fn remote_chat(
+    state: &State,
+    chrome: Chrome,
+    owner: ComposerDraftKey,
+    id: u64,
+    has_composer: bool,
+    t: &Theme,
+) -> El {
+    let Some(view) = state.remote_view_of(&owner) else {
+        return unavailable(tr(state.settings.lang(), "読み込み中…"), t);
+    };
+    let key = |name: &str| crate::view::pane_key(Some(id), name);
+    let active = state.chat_composer_key().as_ref() == Some(&owner);
+    let mut layer = state.chats.layer.take();
+    let composer = has_composer.then(|| {
+        if active {
+            composer::composer(state, t, chrome, &mut layer, Some(id))
+        } else {
+            composer::inactive_composer(state, &owner, Some(id), t, chrome, &mut layer)
+        }
+    });
+    let prefix = format!("pane-{id}");
+    let mut content = col().w_full().grow(1.0).shrink().min_h(0.0).items_center();
+    if !has_composer && let Some(facts) = state.remote_facts_line(view) {
+        content.push_child(session::pane_subtitle(key("agent-pane-subtitle"), facts, t));
+    }
+    content.push_child(remote_agent_view::conversation(
+        state,
+        view,
+        t,
+        chrome,
+        &mut layer,
+        &prefix,
+        Some(id),
+        composer,
+    ));
+    state.chats.layer.replace(layer);
+    if has_composer && !state.chats.plain(&owner) {
+        content = if active {
+            composer::file_drop_zone(content, state, t)
+        } else {
+            composer::file_drop_zone_for_owner(content, state, owner.clone(), Some(id), t)
+        };
+    }
+    surface(state, content, owner, id)
+}
+
+/// Gives the chat the keys when it is pressed or the keyboard enters it.
+fn surface(state: &State, content: El, owner: ComposerDraftKey, id: u64) -> El {
     let input_key = state.composer_input_key(&owner);
     col()
         .w_full()

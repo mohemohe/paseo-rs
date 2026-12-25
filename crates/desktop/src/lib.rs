@@ -333,10 +333,13 @@ fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
     }
 }
 
-/// Escape interrupts the agent of the plugin's chat in use, or the one the main pane shows: the remote view's agent while one is
-/// shown, otherwise the selected local agent.
+/// Escape interrupts the agent of the plugin's chat in use, or the one the main pane shows: the
+/// remote view's agent while one is shown, otherwise the selected local agent.
 fn interrupt_enabled(state: &State) -> bool {
     if state.chat_composer_key().is_some() {
+        if let Some(remote) = state.active_remote() {
+            return remote.session.status.can_interrupt();
+        }
         return composer::can_withdraw(state)
             || state
                 .composer_agent()

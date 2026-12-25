@@ -2927,10 +2927,15 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
 /// `context.workspaceId`). The remote agent view carries the snapshot's `workspaceId`; when it
 /// is missing, the host's sidebar directory is matched by agent or agent cwd.
 fn remote_link_workspace_id(state: &State, server_id: &str, link: &TimelineLink) -> Option<String> {
-    let agent = state
-        .remote_agent
-        .as_ref()
-        .filter(|view| view.server_id == server_id);
+    // Plugins' chats may show several agents of the host.
+    let on_host = || {
+        let views = state.remote_views();
+        views.filter(|view| view.server_id == server_id)
+    };
+    let cwd = link.cwd.as_deref();
+    let agent = on_host()
+        .find(|view| cwd == Some(std::path::Path::new(&view.session.config.cwd)))
+        .or_else(|| on_host().next());
     if let Some(view) = agent
         && let Some(workspace_id) = view
             .workspace_id
@@ -3293,7 +3298,6 @@ mod timeline_link_tests {
             pending_permissions: Default::default(),
             supports_rewind: false,
             rewind_applies_live: false,
-            pending_rewind: None,
             sending: false,
             send_request_id: 0,
             send_error: None,

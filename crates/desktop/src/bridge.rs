@@ -1203,13 +1203,16 @@ pub enum BridgeCommand {
         request_id: u64,
         before: Option<AgentTimelineCursor>,
     },
-    /// Keep a live timeline and session-event subscription open for the displayed remote agent.
+    /// Keep a live timeline and session-event subscription open for a displayed remote agent.
     WatchRemoteAgent {
         server_id: String,
         agent_id: String,
     },
-    /// Stop the live subscription for the displayed remote agent.
-    UnwatchRemoteAgent,
+    /// Stop the live subscription for a remote agent that is no longer displayed.
+    UnwatchRemoteAgent {
+        server_id: String,
+        agent_id: String,
+    },
     /// Send a message to the displayed agent on another host.
     SendRemoteMessage {
         server_id: String,
@@ -1656,7 +1659,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("server_id", server_id)
                 .field("agent_id", agent_id)
                 .finish(),
-            Self::UnwatchRemoteAgent => formatter.write_str("UnwatchRemoteAgent"),
+            Self::UnwatchRemoteAgent { .. } => formatter.write_str("UnwatchRemoteAgent"),
             Self::SendRemoteMessage {
                 server_id,
                 agent_id,
@@ -7003,7 +7006,7 @@ fn drain_disconnected_commands(
             Ok(BridgeCommand::Heartbeat(_))
             | Ok(BridgeCommand::RemoteHeartbeat { .. })
             | Ok(BridgeCommand::WatchRemoteAgent { .. })
-            | Ok(BridgeCommand::UnwatchRemoteAgent)
+            | Ok(BridgeCommand::UnwatchRemoteAgent { .. })
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
@@ -10461,8 +10464,8 @@ async fn run_connected(
                                 Ok(BridgeCommand::WatchRemoteAgent { server_id, agent_id }) => {
                                     remote_agent_live.watch(server_id, agent_id);
                                 }
-                                Ok(BridgeCommand::UnwatchRemoteAgent) => {
-                                    remote_agent_live.unwatch();
+                                Ok(BridgeCommand::UnwatchRemoteAgent { server_id, agent_id }) => {
+                                    remote_agent_live.unwatch(server_id, agent_id);
                                 }
                                 Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
                                     let connector = checkout_connector.clone();

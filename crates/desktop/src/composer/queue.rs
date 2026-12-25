@@ -129,9 +129,9 @@ impl State {
         }
     }
 
-    /// The queue key of the composer the window shows: the remote agent's while one is open.
+    /// The queue key of the composer the window shows: the remote agent's while one is in use.
     pub(crate) fn focused_queue_key(&self) -> Option<String> {
-        if let Some(view) = &self.remote_agent {
+        if let Some(view) = self.active_remote() {
             return Some(queue_key(Some(&view.server_id), &view.agent_id));
         }
         self.focused_queue_agent().map(str::to_owned)
@@ -286,6 +286,9 @@ impl State {
     }
 
     pub(crate) fn withdraw_queued_key(&mut self, key: &ComposerDraftKey, id: &str, edit: bool) {
+        if edit {
+            self.queue_edits.insert(id.to_owned(), key.clone());
+        }
         self.withdraw_queued_host(key.server_id.clone(), &key.agent_id, id, edit);
     }
 
@@ -369,8 +372,11 @@ impl State {
         item: QueuedItem,
     ) {
         // The user can switch tabs while the host is answering.
+        let from = self.queue_edits.remove(&item.id);
+        let from = from.map(|key| self.shown_composer_key(key));
         let key = match server_id {
-            Some(server_id) => ComposerDraftKey::remote(server_id, agent_id),
+            _ if let Some(from) = from => from,
+            Some(server_id) => self.remote_composer_key(server_id, agent_id),
             None => {
                 let Some(workspace) = self
                     .workspaces
@@ -385,7 +391,7 @@ impl State {
                 };
                 // The plugin's chat it was taken from, or the agent's tab.
                 self.chat_composer_key()
-                    .filter(|key| key.agent_id == agent_id)
+                    .filter(|key| !key.is_remote() && key.agent_id == agent_id)
                     .unwrap_or_else(|| ComposerDraftKey::new(&workspace.id, agent_id))
             }
         };

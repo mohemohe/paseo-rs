@@ -363,6 +363,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 message_id,
                 error,
             } => {
+                state.queue_edits.remove(&message_id);
                 let owner = crate::state::queue_key(server_id.as_deref(), &agent_id);
                 if let Some(queue) = state.queues.get_mut(&owner) {
                     queue.rollback_withdraw(&message_id);
@@ -1076,11 +1077,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 result,
             } => {
-                let applies = state.remote_agent.as_ref().is_some_and(|view| {
-                    view.request_id == request_id
-                        && view.server_id == server_id
-                        && view.agent_id == agent_id
-                });
+                let applies = state
+                    .remote_view(&server_id, &agent_id)
+                    .is_some_and(|view| view.request_id == request_id);
                 if applies && let Ok(page) = &result {
                     composer::load_message_thumbnails(state, Some(&server_id), &page.entries);
                 }
@@ -1088,8 +1087,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
                 if applies
                     && state
-                        .remote_agent
-                        .as_ref()
+                        .remote_view(&key.0, &key.1)
                         .is_some_and(|view| !view.session.status.can_interrupt())
                 {
                     state.compose.cancelling_remote.remove(&key);
@@ -1121,10 +1119,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 event,
             } => {
-                let applies = state
-                    .remote_agent
-                    .as_ref()
-                    .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+                let applies = state.remote_view(&server_id, &agent_id).is_some();
                 if applies {
                     match &event {
                         RemoteAgentLiveEvent::Page(page) => composer::load_message_thumbnails(
@@ -1145,8 +1140,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.apply_remote_agent_live(&server_id, &agent_id, event);
                 if applies
                     && state
-                        .remote_agent
-                        .as_ref()
+                        .remote_view(&server_id, &agent_id)
                         .is_some_and(|view| !view.session.status.can_interrupt())
                 {
                     state

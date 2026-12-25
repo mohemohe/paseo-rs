@@ -362,8 +362,8 @@ pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) 
             // Without a live subscription a remote agent's attention state only changes
             // through its page reply, so re-read it on return to pick up a turn that
             // finished while hidden (#503). An active live stream already delivered it.
-            if shown(state).is_some_and(|shown| shown.remote) {
-                state.refresh_remote_agent();
+            for (server_id, agent_id) in remote_on_screen(state) {
+                state.refresh_remote_agent(&server_id, &agent_id);
             }
         }
         state.attention.visibility_changed = iso8601_now();
@@ -505,20 +505,25 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     // active (a host without live subscriptions or while it reconnects), the window is in
     // front and older pages were not loaded (a tail read would discard them). A deleted
     // agent's terminal error stops the polling instead of opening a connection every tick (#653).
-    if due
-        && state.attention.visible
-        && state.remote_agent.as_ref().is_some_and(|view| {
-            !view.loaded_older
-                && !view.live
-                && !view
-                    .error
-                    .as_deref()
-                    .is_some_and(crate::bridge::agent_not_found)
-        })
-        && shown(state).is_some_and(|shown| shown.remote)
-    {
-        state.refresh_remote_agent();
+    if due && state.attention.visible {
+        for (server_id, agent_id) in remote_on_screen(state) {
+            let view = state.remote_view(&server_id, &agent_id);
+            if view.is_some_and(|view| !view.loaded_older) {
+                state.refresh_remote_agent(&server_id, &agent_id);
+            }
+        }
     }
+}
+
+/// The agents of other hosts on the screen: the open view's, and those of plugins' chats.
+fn remote_on_screen(state: &State) -> Vec<(String, String)> {
+    let view = shown(state)
+        .filter(|shown| shown.remote)
+        .and(state.remote_agent.as_ref());
+    view.into_iter()
+        .chain(&state.remote_chats)
+        .map(|view| view.key())
+        .collect()
 }
 
 pub(crate) fn acknowledge(state: &mut State) {
@@ -528,34 +533,10 @@ pub(crate) fn acknowledge(state: &mut State) {
     let Some(shown) = shown(state) else {
         return;
     };
-    let remote = shown.remote;
-    let server_id = shown.server_id.map(str::to_owned);
-    let agent_id = shown.agent_id.to_owned();
-    if remote {
-        let Some(server_id) = server_id else {
-            return;
-        };
-        let key = (server_id.clone(), agent_id.clone());
-        let Some(view) = state.remote_agent.as_ref() else {
-            return;
-        };
-        if !view.session.requires_attention
-            || view.session.attention_reason.as_deref() == Some("permission")
-            || view.server_id != server_id
-            || view.agent_id != agent_id
-            || state.attention.clearing_remote.contains(&key)
-        {
-            return;
-        }
-        if state.bridge_commands.as_ref().is_some_and(|commands| {
-            commands
-                .send(BridgeCommand::ClearRemoteAgentAttention {
-                    server_id: key.0.clone(),
-                    agent_id: key.1.clone(),
-                })
-                .is_ok()
-        }) {
-            state.attention.clearing_remote.insert(key);
+    if shown.remote {
+        let key = state.remote_agent.as_ref().map(|view| view.key());
+        if let Some((server_id, agent_id)) = key {
+            clear_remote(state, &server_id, &agent_id);
         }
         return;
     }
@@ -568,7 +549,33 @@ fn acknowledge_chats(state: &mut State) {
         return;
     }
     for agent in state.front_chat_agents() {
-        clear_local(state, &agent);
+        match &agent.server_id {
+            Some(server_id) => clear_remote(state, server_id, &agent.agent_id),
+            None => clear_local(state, &agent.agent_id),
+        }
+    }
+}
+
+fn clear_remote(state: &mut State, server_id: &str, agent_id: &str) {
+    let Some(view) = state.remote_view(server_id, agent_id) else {
+        return;
+    };
+    let key = view.key();
+    if !view.session.requires_attention
+        || view.session.attention_reason.as_deref() == Some("permission")
+        || state.attention.clearing_remote.contains(&key)
+    {
+        return;
+    }
+    if state.bridge_commands.as_ref().is_some_and(|commands| {
+        commands
+            .send(BridgeCommand::ClearRemoteAgentAttention {
+                server_id: key.0.clone(),
+                agent_id: key.1.clone(),
+            })
+            .is_ok()
+    }) {
+        state.attention.clearing_remote.insert(key);
     }
 }
 
@@ -618,9 +625,7 @@ pub(crate) fn remote_cleared(
         .clearing_remote
         .remove(&(server_id.to_owned(), agent_id.to_owned()));
     if result.is_ok()
-        && let Some(view) = state.remote_agent.as_mut()
-        && view.server_id == server_id
-        && view.agent_id == agent_id
+        && let Some(view) = state.remote_view_mut(server_id, agent_id)
         && view.session.attention_reason.as_deref() != Some("permission")
     {
         view.session.requires_attention = false;
@@ -887,7 +892,6 @@ mod tests {
             pending_permissions: Default::default(),
             supports_rewind: false,
             rewind_applies_live: false,
-            pending_rewind: None,
             controls_provider: None,
             controls_model: None,
             controls_loaded: None,
@@ -1213,7 +1217,7 @@ mod tests {
         view.start_cursor = Some(tail_cursor.clone());
         view.has_older = true;
         rt.state.remote_agent = Some(view);
-        rt.update(|state, _| state.load_older_remote_agent());
+        rt.update(|state, _| state.load_older_remote_agent("remote", "agent-remote"));
         let request_id = rx
             .try_iter()
             .find_map(|command| match command {
@@ -1467,7 +1471,7 @@ mod tests {
         assert_eq!(view.start_cursor.as_ref().unwrap().seq, 1);
         assert!(!view.has_older);
         // Even a tail page without rows must not discard the loaded older rows.
-        rt.update(|state, _| state.refresh_remote_agent());
+        rt.update(|state, _| state.refresh_remote_agent("remote", "agent-remote"));
         let request_id = rx
             .try_iter()
             .find_map(|command| match command {
@@ -1595,7 +1599,7 @@ mod tests {
         view.start_cursor = Some(cursor(2));
         view.has_older = true;
         rt.state.remote_agent = Some(view);
-        rt.update(|state, _| state.load_older_remote_agent());
+        rt.update(|state, _| state.load_older_remote_agent("remote", "agent-remote"));
         let older_id = fetches(&rx)
             .into_iter()
             .map(|(request_id, before)| {
@@ -1648,7 +1652,7 @@ mod tests {
         let view = rt.state.remote_agent.as_mut().unwrap();
         view.start_cursor = Some(cursor(1));
         view.has_older = true;
-        rt.update(|state, _| state.load_older_remote_agent());
+        rt.update(|state, _| state.load_older_remote_agent("remote", "agent-remote"));
         let older_id = fetches(&rx)
             .into_iter()
             .find_map(|(request_id, before)| before.is_some().then_some(request_id))

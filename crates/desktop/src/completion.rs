@@ -37,12 +37,7 @@ fn search(state: &State) -> Option<Search> {
         return None;
     }
     if owner.is_remote() {
-        let remote = state.remote_agent.as_ref()?;
-        if Some(remote.server_id.as_str()) != owner.server_id.as_deref()
-            || remote.agent_id != owner.agent_id
-        {
-            return None;
-        }
+        let remote = state.remote_view_of(&owner)?;
         let cwd = remote.session.config.cwd.clone();
         if cwd.trim().is_empty() {
             return None;

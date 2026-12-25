@@ -25,7 +25,7 @@ pub(crate) fn update_profiles(state: &mut State, server_id: &str, config: &Value
 
 /// The host of the agent on screen.
 fn shown_host(state: &State) -> Option<String> {
-    let remote = state.remote_agent.as_ref().map(|view| &*view.server_id);
+    let remote = state.active_remote().map(|view| &*view.server_id);
     remote
         .or_else(|| crate::state::displayed_host(state))
         .map(str::to_owned)

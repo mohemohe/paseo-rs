@@ -132,7 +132,9 @@ impl Source {
                 .archived_tabs
                 .get(&self.agent)
                 .map(|tab| &tab.session),
-            Owner::Remote { .. } => state.remote_agent.as_ref().map(|view| &view.session),
+            Owner::Remote { server_id, .. } => state
+                .remote_view(server_id, &self.agent)
+                .map(|view| &view.session),
             Owner::Child(id) => {
                 // Its history stays readable once the parent is archived.
                 let archived;

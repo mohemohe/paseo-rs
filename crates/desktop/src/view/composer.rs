@@ -58,7 +58,7 @@ const TOOLBAR_OVERHANG: f32 = 6.0;
 const MAX_INPUT_ROWS: usize = 8;
 
 /// Key prefix for a composer's controls: a split pane's composer carries its pane id whether
-/// focused or not, and a remote composer carries its host.
+/// focused or not, and the composer of a remote view carries its host.
 #[derive(Clone)]
 pub(super) struct Keys {
     pane: Option<u64>,
@@ -82,8 +82,8 @@ impl Keys {
 
     fn for_owner(owner: &ComposerDraftKey, pane: Option<u64>) -> Self {
         match owner.server_id.as_deref() {
-            Some(server_id) => Self::remote(server_id),
-            None => Self::pane(pane),
+            Some(server_id) if owner.chat.is_none() => Self::remote(server_id),
+            _ => Self::pane(pane),
         }
     }
 
@@ -1484,7 +1484,7 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
 }
 
 fn agent_running(state: &State) -> bool {
-    if let Some(view) = &state.remote_agent {
+    if let Some(view) = state.active_remote() {
         return view.session.status.can_interrupt();
     }
     state

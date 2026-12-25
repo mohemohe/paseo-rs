@@ -19,14 +19,10 @@ impl State {
     }
 }
 
-/// The agent whose composer `key` is, on this host or in the remote view.
+/// The agent whose composer `key` is, on this host or another.
 pub(super) fn session<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'a AgentSession> {
-    if let Some(server_id) = &key.server_id {
-        return state
-            .remote_agent
-            .as_ref()
-            .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
-            .map(|view| &view.session);
+    if key.is_remote() {
+        return state.remote_view_of(key).map(|view| &view.session);
     }
     state
         .workspaces
@@ -40,9 +36,7 @@ pub(super) fn session<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'
 fn session_mut<'a>(state: &'a mut State, key: &ComposerDraftKey) -> Option<&'a mut AgentSession> {
     if let Some(server_id) = &key.server_id {
         return state
-            .remote_agent
-            .as_mut()
-            .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
+            .remote_view_mut(server_id, &key.agent_id)
             .map(|view| &mut view.session);
     }
     state.agent_by_id_mut(&key.agent_id)

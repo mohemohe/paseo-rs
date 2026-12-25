@@ -471,7 +471,6 @@ fn a_chat_without_a_composer_only_shows_the_conversation() {
     let (mut rt, _sent) = panel(&[
         json!({"agentId": "agent-review"}),
         json!({"agentId": "missing", "composer": {}}),
-        json!({"agentId": "peer", "hostId": "srv-other", "composer": {}}),
     ]);
     let owner = chat(&rt, "agent-review");
     assert!(rt.find(&key(&owner, "timeline-scroll")).is_some());
@@ -481,21 +480,182 @@ fn a_chat_without_a_composer_only_shows_the_conversation() {
     rt.click(&key(&owner, "timeline-scroll"));
     settle(&mut rt);
     assert_eq!(rt.state.selected_composer_key(), selected);
-    let open = rt
-        .elements()
-        .into_iter()
-        .find_map(|el| {
-            el.key
-                .filter(|key| key.ends_with("-open") && key.starts_with("root"))
-        })
-        .unwrap();
-    rt.click(&open);
-    let remote = rt.state.remote_agent.as_ref().unwrap();
-    assert_eq!(
-        (&*remote.server_id, &*remote.agent_id),
-        ("srv-other", "peer")
+}
+
+#[test]
+fn chats_with_agents_of_other_hosts_talk_to_them_there() {
+    let (mut rt, sent) = panel(&[
+        json!({"agentId": "far", "hostId": "srv-a", "composer": {}}),
+        json!({"agentId": "far", "hostId": "srv-b", "composer": {"controls": "none"}}),
+        json!({"agentId": "seen", "hostId": "srv-b"}),
+    ]);
+    let watched = |sent: &Receiver<BridgeCommand>| {
+        let mut hosts = Vec::new();
+        for command in sent.try_iter() {
+            match command {
+                BridgeCommand::WatchRemoteAgent {
+                    server_id,
+                    agent_id,
+                } => hosts.push(format!("+{server_id}/{agent_id}")),
+                BridgeCommand::UnwatchRemoteAgent {
+                    server_id,
+                    agent_id,
+                } => hosts.push(format!("-{server_id}/{agent_id}")),
+                _ => {}
+            }
+        }
+        hosts
+    };
+    assert_eq!(watched(&sent), ["+srv-a/far", "+srv-b/far", "+srv-b/seen"]);
+    // They are not the displayed host's.
+    assert!(rt.state.chats.agents().is_empty());
+    let chat = |rt: &Runtime<State>, host: &str, agent: &str| {
+        let shown = rt.state.chats.shown.borrow();
+        let mut owners = shown.values().map(|chat| chat.owner.clone());
+        let owner = owners
+            .find(|owner| owner.server_id.as_deref() == Some(host) && owner.agent_id == agent);
+        owner.unwrap()
+    };
+    let (a, b, seen) = (
+        chat(&rt, "srv-a", "far"),
+        chat(&rt, "srv-b", "far"),
+        chat(&rt, "srv-b", "seen"),
     );
-    assert_eq!(rt.state.page, Page::Workspace);
+    rt.update(|state, _| {
+        for view in &mut state.remote_chats {
+            view.loading = false;
+            view.session.requires_attention = true;
+            view.session.config.model = Some("model".into());
+            view.session.timeline.push(crate::state::TimelineEntry {
+                id: format!("row-{}-{}", view.server_id, view.agent_id),
+                kind: crate::state::TimelineKind::User,
+                body: format!("hello from {}", view.server_id),
+                ..Default::default()
+            });
+        }
+    });
+    settle(&mut rt);
+    for owner in [&a, &b, &seen] {
+        assert!(rt.find(&key(owner, "timeline-scroll")).is_some());
+        let row = format!(
+            "timeline-entry-row-{}-{}",
+            owner.server_id.as_ref().unwrap(),
+            owner.agent_id
+        );
+        assert!(rt.find(&row).is_some(), "{row}");
+    }
+    assert!(rt.find(&key(&seen, "composer")).is_none());
+    assert!(rt.find(&key(&seen, "agent-pane-subtitle")).is_some());
+    assert!(rt.find(&key(&a, "composer-attach")).is_some());
+    assert!(rt.find(&key(&b, "composer-attach")).is_none());
+
+    for (owner, other, host) in [(&a, &b, "srv-a"), (&b, &a, "srv-b")] {
+        rt.click(&key(owner, "composer"));
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_composer_key().as_ref(), Some(owner));
+        assert_eq!(rt.state.active_remote().unwrap().server_id, host);
+        rt.ime(rune::Ime::Commit(format!("to {host}")));
+        rt.key(KeyEvent::from(Key::Enter));
+        settle(&mut rt);
+        let request = sent.try_iter().find_map(|command| match command {
+            BridgeCommand::SendRemoteMessage {
+                server_id,
+                agent_id,
+                text,
+                request_id,
+                ..
+            } => Some((server_id, agent_id, text, request_id)),
+            _ => None,
+        });
+        let (server_id, agent_id, text, request_id) = request.unwrap();
+        assert_eq!((&*server_id, &*agent_id), (host, "far"));
+        assert_eq!(text, format!("to {host}"));
+        rt.update(|state, _| {
+            state.set_composer_text(other, "draft".into());
+            state.apply_remote_message_sent(server_id, agent_id, request_id, Ok(()));
+            assert!(state.composer.text.is_empty());
+            assert_eq!(state.composer_text(other), "draft");
+            state.set_composer_text(other, String::new());
+        });
+    }
+
+    // A queued message is edited in the chat it was taken from, whatever is in use by then.
+    rt.update(|state, _| {
+        let item = json!({
+            "id": "q", "seq": 1, "enqueuedAt": "2026-12-25T00:00:00Z", "text": "queued",
+            "sender": {"kind": "user"}, "held": false, "state": "queued",
+        });
+        state.withdraw_queued_key(&a, "q", true);
+        assert_eq!(state.selected_composer_key().as_ref(), Some(&b));
+        state.restore_queued_host(Some("srv-a"), "far", serde_json::from_value(item).unwrap());
+        assert_eq!(state.composer_text(&a), "queued");
+    });
+
+    // Its own view takes the conversation over, and the others go with their panel.
+    rt.update(|state, _| state.open_remote_agent("srv-b", "seen"));
+    assert_eq!(rt.state.remote_chats.len(), 2);
+    let view = rt.state.remote_agent.as_ref().unwrap();
+    assert_eq!(view.session.timeline.len(), 1);
+    settle(&mut rt);
+    assert_eq!(watched(&sent), ["-srv-a/far", "-srv-b/far"]);
+    assert!(rt.state.remote_chats.is_empty());
+}
+
+#[test]
+fn a_far_agents_chat_is_interrupted_rewound_and_read_there() {
+    use paseo_protocol::AgentRewindMode::Conversation;
+
+    let (mut rt, sent) = panel(&[json!({"agentId": "far", "hostId": "srv-a", "composer": {}})]);
+    let owner = chat(&rt, "far");
+    rt.update(|state, tx| {
+        let view = &mut state.remote_chats[0];
+        view.loading = false;
+        view.supports_rewind = true;
+        view.session.supports_rewind_conversation = true;
+        view.session.status = crate::state::AgentStatus::Streaming;
+        view.session.requires_attention = true;
+        view.session.timeline.push(crate::state::TimelineEntry {
+            id: "prompt".into(),
+            kind: crate::state::TimelineKind::User,
+            message_id: Some("msg".into()),
+            body: "again".into(),
+            ..Default::default()
+        });
+        state.focus_chat(owner.chat.unwrap());
+        assert!(crate::interrupt_enabled(state));
+        crate::state::interrupt_selected_agent(state);
+        state.rewind_remote_prompt(("srv-a", "far"), "prompt", Conversation);
+        crate::notifications::poll(state, tx);
+    });
+    let (mut interrupted, mut read, mut rewind) = (false, false, None);
+    for command in sent.try_iter() {
+        match command {
+            BridgeCommand::InterruptRemoteAgent { server_id, .. } => {
+                interrupted = server_id == "srv-a";
+            }
+            BridgeCommand::ClearRemoteAgentAttention { server_id, .. } => {
+                read = server_id == "srv-a";
+            }
+            BridgeCommand::RewindRemoteAgent { request_id, .. } => rewind = Some(request_id),
+            _ => {}
+        }
+    }
+    assert!(interrupted && read);
+    rt.update(|state, tx| {
+        state.apply_remote_rewind_finished("srv-a", "far", rewind.unwrap(), Ok(()), tx);
+    });
+    assert_eq!(rt.state.composer_text(&owner), "again");
+    rt.update(|state, _| {
+        // The panel leaves the screen and comes back before the message was taken.
+        state.send_remote_message();
+        assert!(state.remote_chats[0].sending);
+        let shown = state.chats.shown.take();
+        state.sync_remote_chats();
+        assert!(state.remote_chats.is_empty());
+        state.chats.shown.replace(shown);
+        state.sync_remote_chats();
+        assert!(state.remote_chats[0].sending);
+    });
 }
 
 #[test]

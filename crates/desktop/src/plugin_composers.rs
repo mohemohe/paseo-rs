@@ -154,7 +154,7 @@ pub(crate) fn composer_key(state: &State, id: &str) -> Result<ComposerDraftKey, 
 pub(crate) fn shown(state: &State) -> Option<ComposerDraftKey> {
     let key = state.selected_composer_key()?;
     if key.chat.is_some() {
-        return (!state.chats.plain(&key)).then_some(key);
+        return (!key.is_remote() && !state.chats.plain(&key)).then_some(key);
     }
     let composes = matches!(
         state.active_tab,

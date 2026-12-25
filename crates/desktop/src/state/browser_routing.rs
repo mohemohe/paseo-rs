@@ -30,7 +30,7 @@ impl State {
     /// The host of a tab opened from the current view: the remote agent's host in the remote
     /// agent view, otherwise the displayed host.
     pub(crate) fn browser_tab_host(&self) -> String {
-        if let Some(view) = &self.remote_agent
+        if let Some(view) = self.active_remote()
             && !view.server_id.trim().is_empty()
         {
             return view.server_id.clone();
@@ -82,11 +82,7 @@ impl State {
         }
         // The remote agent view keeps working over the routed connection while the host is
         // missing from a stale directory; the window's own connection reports its state.
-        if self
-            .remote_agent
-            .as_ref()
-            .is_some_and(|view| view.server_id == server_id)
-        {
+        if self.remote_views().any(|view| view.server_id == server_id) {
             return self.connection_browser_state();
         }
         HostBrowserConnectionState::Offline

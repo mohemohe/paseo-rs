@@ -370,22 +370,8 @@ pub(crate) fn session_content(
     }
     let bare = matches!(access, SessionAccess::Chat { composer: None, .. });
     if bare && let Some(facts) = state.agent_facts_line(agent) {
-        // Upstream `PaneSubtitle`.
-        pane.push_child(
-            col()
-                .self_stretch()
-                .mx(-16.0)
-                .child(
-                    text(facts)
-                        .key(session.key("agent-pane-subtitle"))
-                        .px(12.0)
-                        .py(4.0)
-                        .font(type_scale::sm())
-                        .color(t.foreground_muted)
-                        .truncate(),
-                )
-                .child(el().w_full().h(1.0).fill(t.border)),
-        );
+        let key = session.key("agent-pane-subtitle");
+        pane.push_child(pane_subtitle(key, facts, t).mx(-16.0));
     }
     pane.push_child(viewport);
     let cards = if focused {
@@ -439,6 +425,22 @@ pub(crate) fn remote_permission_cards(
     t: &Theme,
 ) -> Option<El> {
     permission::remote_cards(state, server_id, agent_id, t)
+}
+
+/// Upstream `PaneSubtitle`.
+pub(crate) fn pane_subtitle(key: String, facts: String, t: &Theme) -> El {
+    col()
+        .self_stretch()
+        .child(
+            text(facts)
+                .key(key)
+                .px(12.0)
+                .py(4.0)
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .truncate(),
+        )
+        .child(el().w_full().h(1.0).fill(t.border))
 }
 
 pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
@@ -1281,17 +1283,17 @@ fn remote_rewind_menu(
     use paseo_protocol::AgentRewindMode;
     let lang = state.settings.lang();
     let rewind = tr(lang, "このメッセージに巻き戻す");
-    let modes = state.remote_rewind_modes(entry);
+    let server_id = session.server_id?;
+    let view = state.remote_view(server_id, &session.agent.id)?;
+    let modes = state.remote_rewind_modes(view, entry);
     if modes.is_empty() {
         return None;
     }
     let key = session.key(&format!("timeline-entry-{}-rewind", entry.id));
     let open = matches!(&state.turn_overlay, TurnOverlay::Rewind(active) if active == &key);
-    let pending = state
-        .remote_agent
-        .as_ref()
-        .and_then(|view| view.pending_rewind.as_ref())
-        .map(|request| request.mode);
+    let target = view.key();
+    let pending = state.remote_rewinds.get(&target);
+    let pending = pending.map(|request| request.mode);
     let mut button = pane_action_trigger(key.clone(), rewind, &icons::ROTATE_CCW_CLOCK, open, t);
     if pending.is_some() {
         button = button.disabled(true).opacity(0.5);
@@ -1308,6 +1310,7 @@ fn remote_rewind_menu(
             button = button.help(rewind).help_above().help_delay(0.25);
         }
     }
+    let closing = target.clone();
     let mut menu = Menu::new(format!("{key}-menu"))
         .label(rewind)
         .trigger(button)
@@ -1315,11 +1318,7 @@ fn remote_rewind_menu(
         .min_width(248.0)
         .placement(Placement::BottomEnd)
         .on_close(move |state: &mut State| {
-            let pending = state
-                .remote_agent
-                .as_ref()
-                .is_some_and(|view| view.pending_rewind.is_some());
-            if !pending {
+            if !state.remote_rewinds.contains_key(&closing) {
                 state.turn_overlay.dismiss();
             }
         });
@@ -1331,12 +1330,12 @@ fn remote_rewind_menu(
                 AgentRewindMode::Files => ("files", tr(lang, "ファイルを巻き戻す")),
                 AgentRewindMode::Both => ("both", tr(lang, "会話とファイルを巻き戻す")),
             };
-            let id = entry.id.clone();
+            let (id, target) = (entry.id.clone(), target.clone());
             let mut item = MenuItem::new(label)
                 .key(format!("{key}-{suffix}"))
                 .disabled(pending.is_some())
                 .on_select(move |state: &mut State| {
-                    state.rewind_remote_prompt(&id, mode);
+                    state.rewind_remote_prompt((&target.0, &target.1), &id, mode);
                 });
             if pending == Some(mode) {
                 item = item.lead(synced_loader(lang, metrics::ICON_SM, t.foreground));
@@ -4146,7 +4145,6 @@ mod tests {
             pending_permissions: Default::default(),
             supports_rewind: false,
             rewind_applies_live: false,
-            pending_rewind: None,
             controls_provider: None,
             controls_model: None,
             controls_loaded: None,

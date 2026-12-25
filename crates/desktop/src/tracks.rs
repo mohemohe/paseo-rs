@@ -2,13 +2,13 @@
 use crate::{
     State,
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
-    composer::{controls_view_for_agent, format_tokens},
+    composer::{ControlsView, controls_view_for_agent, controls_view_for_remote, format_tokens},
     i18n::{Lang, tr},
     preferences::OpenSource,
     sidebar_model::StatusBucket,
     state::{
-        AgentSession, AgentStatus, Page, ShellMenu, TimelineEntry, TimelineKind, Workspace,
-        WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_agent,
+        AgentSession, AgentStatus, Page, RemoteAgentView, ShellMenu, TimelineEntry, TimelineKind,
+        Workspace, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_agent,
     },
     timeline,
 };
@@ -17,6 +17,27 @@ use paseo_protocol::{
     ProviderSubagentStatus,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// The model, effort and mode an agent runs with, once it has a model.
+fn control_facts(agent: &AgentSession, view: Option<ControlsView>) -> Option<Vec<String>> {
+    let config = &agent.config;
+    config.runtime_model.as_ref().or(config.model.as_ref())?;
+    let view = view?;
+    let mut facts = vec![view.model_label.clone()];
+    facts.extend(view.thinking_label());
+    facts.extend(view.mode_label());
+    Some(facts)
+}
+
+fn agent_facts_line(agent: &AgentSession, view: Option<ControlsView>) -> Option<String> {
+    let mut facts = control_facts(agent, view)?;
+    if let Some(usage) = agent.config.usage.filter(|usage| usage.max_tokens > 0) {
+        let share = usage.used_tokens as f64 / usage.max_tokens as f64 * 100.0;
+        let [used, max] = [usage.used_tokens, usage.max_tokens].map(format_tokens);
+        facts.push(format!("{used} / {max} tokens ({:.0}%)", share.min(100.0)));
+    }
+    Some(facts.join(" · "))
+}
 
 #[derive(Default)]
 pub(crate) struct Features {
@@ -347,34 +368,21 @@ impl State {
         if workspace.id != self.selected_workspace {
             facts.push(workspace.name.clone());
         }
-        facts.extend(self.control_facts(agent).into_iter().flatten());
+        let view = controls_view_for_agent(self, &agent.id);
+        facts.extend(control_facts(agent, view).into_iter().flatten());
         (!facts.is_empty()).then(|| facts.join(" · "))
-    }
-
-    /// The model, effort and mode an agent runs with, once it has a model.
-    fn control_facts(&self, agent: &AgentSession) -> Option<Vec<String>> {
-        agent
-            .config
-            .runtime_model
-            .as_ref()
-            .or(agent.config.model.as_ref())?;
-        let view = controls_view_for_agent(self, &agent.id)?;
-        let mut facts = vec![view.model_label.clone()];
-        facts.extend(view.thinking_label());
-        facts.extend(view.mode_label());
-        Some(facts)
     }
 
     /// What the composer's controls and context meter would show, as one line, for an agent
     /// shown without its composer (upstream `buildAgentFactsLine`).
     pub(crate) fn agent_facts_line(&self, agent: &AgentSession) -> Option<String> {
-        let mut facts = self.control_facts(agent)?;
-        if let Some(usage) = agent.config.usage.filter(|usage| usage.max_tokens > 0) {
-            let share = usage.used_tokens as f64 / usage.max_tokens as f64 * 100.0;
-            let [used, max] = [usage.used_tokens, usage.max_tokens].map(format_tokens);
-            facts.push(format!("{used} / {max} tokens ({:.0}%)", share.min(100.0)));
-        }
-        Some(facts.join(" · "))
+        agent_facts_line(agent, controls_view_for_agent(self, &agent.id))
+    }
+
+    /// [`Self::agent_facts_line`] of an agent on another host.
+    pub(crate) fn remote_facts_line(&self, view: &RemoteAgentView) -> Option<String> {
+        let controls = controls_view_for_remote(self, &view.server_id, &view.agent_id);
+        agent_facts_line(&view.session, controls)
     }
 
     /// The parent of the agent, while it is listed.

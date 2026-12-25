@@ -93,27 +93,70 @@ pub(crate) fn panel(
         )
         .on_press(State::close_remote_agent),
     );
+    let composer = crate::view::composer::composer(state, t, chrome, layer, None);
+    let key_prefix = "remote-agent";
+    let body = conversation(
+        state,
+        view,
+        t,
+        chrome,
+        layer,
+        key_prefix,
+        None,
+        Some(composer),
+    );
+    let pane = col()
+        .key("remote-agent-view")
+        .role("region")
+        .label(title)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .fill(t.surface0)
+        .child(header)
+        .child(body)
+        .on_escape(|state: &mut State, _| state.close_remote_agent());
+    crate::view::composer::file_drop_zone(pane, state, t)
+}
+
+/// The conversation with an agent of another host, for its view or a plugin's chat, whose id is
+/// `pane`. The keys of its elements begin with `prefix`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conversation(
+    state: &State,
+    view: &RemoteAgentView,
+    t: &Theme,
+    chrome: Chrome,
+    layer: &mut Vec<El>,
+    prefix: &str,
+    pane: Option<u64>,
+    composer: Option<El>,
+) -> El {
+    let lang = state.settings.lang();
+    let key = |name: &str| format!("{prefix}-{name}");
     let mut body = col()
-        .key("remote-agent-body")
+        .key(key("body"))
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .items_center();
     if let Some(error) = &view.error {
-        body.push_child(remote_error(lang, error, t));
+        body.push_child(remote_error(lang, view, error, prefix, t));
     }
     let mut content = col()
-        .key("remote-agent-content")
+        .key(key("content"))
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .items_center();
     if view.loading && view.session.timeline.is_empty() {
-        content.push_child(col().key("remote-agent-loading").grow(1.0).center().child(
+        content.push_child(col().key(key("loading")).grow(1.0).center().child(
             session::history_spinner(
-                "remote-agent-spinner".to_owned(),
+                key("spinner"),
                 tr(lang, "リモートエージェントを読み込み中"),
                 t,
             ),
@@ -122,8 +165,9 @@ pub(crate) fn panel(
         if view.has_older && view.start_cursor.is_some() {
             let loading_label = tr(lang, "読み込み中…");
             let load_label = tr(lang, "以前の項目を読み込む");
+            let (server_id, agent_id) = view.key();
             content.push_child(row().w_full().center().pt(8.0).child(action_button(
-                "remote-agent-load-older",
+                key("load-older"),
                 if view.loading {
                     loading_label
                 } else {
@@ -133,14 +177,14 @@ pub(crate) fn panel(
                 !view.loading,
                 t.surface3,
                 t.foreground,
-                |state, _| state.load_older_remote_agent(),
+                move |state: &mut State, _| state.load_older_remote_agent(&server_id, &agent_id),
             )));
         }
         if view.session.timeline.is_empty() {
             if !view.loading && view.error.is_none() {
                 content.push_child(
                     text(tr(lang, "タイムラインに項目がありません"))
-                        .key("remote-agent-empty")
+                        .key(key("empty"))
                         .mt(24.0)
                         .font(type_scale::base())
                         .color(t.foreground_muted),
@@ -159,19 +203,22 @@ pub(crate) fn panel(
                 chrome,
                 layer,
                 session::SessionAccess::Remote {
-                    key_prefix: "remote-agent",
+                    key_prefix: prefix,
                     server_id: &view.server_id,
                 },
-                None,
+                pane,
             ));
         }
     }
     body.push_child(content);
-    let mut composer_column = col().w_full().gap(6.0);
+    let Some(composer) = composer else {
+        return body;
+    };
+    let mut composer_column = col().w_full().items_center().gap(6.0);
     if let Some(error) = &view.send_error {
         composer_column.push_child(content_width(
             text(error.clone())
-                .key("remote-agent-send-error")
+                .key(key("send-error"))
                 .role("alert")
                 .label(error.clone())
                 .font(type_scale::sm())
@@ -180,38 +227,23 @@ pub(crate) fn panel(
                 .px(4.0),
         ));
     }
-    composer_column.push_child(crate::view::composer::composer(
-        state, t, chrome, layer, None,
-    ));
-    body.push_child(
+    composer_column.push_child(composer);
+    body.child(
         col()
             .w_full()
             .px(16.0)
             .pb(16.0)
             .pt(8.0)
             .child(composer_column),
-    );
-    let pane = col()
-        .key("remote-agent-view")
-        .role("region")
-        .label(title)
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .fill(t.surface0)
-        .child(header)
-        .child(body)
-        .on_escape(|state: &mut State, _| state.close_remote_agent());
-    crate::view::composer::file_drop_zone(pane, state, t)
+    )
 }
 
-fn remote_error(lang: Lang, message: &str, t: &Theme) -> El {
+fn remote_error(lang: Lang, view: &RemoteAgentView, message: &str, prefix: &str, t: &Theme) -> El {
+    let (server_id, agent_id) = view.key();
     let retry = tr(lang, "再試行");
     content_width(
         col()
-            .key("remote-agent-error")
+            .key(format!("{prefix}-error"))
             .role("alert")
             .label(message.to_owned())
             .w_full()
@@ -234,13 +266,13 @@ fn remote_error(lang: Lang, message: &str, t: &Theme) -> El {
                     .wrap(),
             )
             .child(row().child(action_button(
-                "remote-agent-retry",
+                format!("{prefix}-retry"),
                 retry,
                 retry,
                 true,
                 t.surface2,
                 t.foreground,
-                |state, _| state.retry_remote_agent(),
+                move |state: &mut State, _| state.retry_remote_agent(&server_id, &agent_id),
             ))),
     )
 }
@@ -283,7 +315,6 @@ mod tests {
             pending_permissions: Default::default(),
             supports_rewind: false,
             rewind_applies_live: false,
-            pending_rewind: None,
             sending: false,
             send_request_id: 0,
             send_error: None,
@@ -1567,7 +1598,7 @@ mod tests {
         assert!(view.has_older);
 
         while received.try_recv().is_ok() {}
-        state.load_older_remote_agent();
+        state.load_older_remote_agent("remote", "agent-review");
         let before = received.try_iter().find_map(|command| match command {
             BridgeCommand::FetchRemoteAgent { before, .. } => Some(before),
             _ => None,
@@ -1655,7 +1686,7 @@ mod tests {
         assert!(
             received
                 .try_iter()
-                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent { .. }))
         );
 
         state.open_remote_agent("remote", "agent-review");
@@ -1666,7 +1697,7 @@ mod tests {
         assert!(
             received
                 .try_iter()
-                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent { .. }))
         );
 
         state.open_remote_agent("remote", "agent-review");
@@ -1677,7 +1708,7 @@ mod tests {
         assert!(
             received
                 .try_iter()
-                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent))
+                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent { .. }))
         );
     }
 

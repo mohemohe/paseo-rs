@@ -8477,7 +8477,6 @@ fn failed_queued_remote_send_after_leaving_the_view_restores_its_draft_and_attac
         pending_permissions: Default::default(),
         supports_rewind: false,
         rewind_applies_live: false,
-        pending_rewind: None,
         sending: false,
         send_request_id: 0,
         send_error: None,

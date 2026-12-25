@@ -38,7 +38,7 @@ pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
     Some(list.with_scroll_bar(t))
 }
 
-/// Permission cards for the displayed remote agent, kept apart from local cards' state and
+/// Permission cards for a displayed remote agent, kept apart from local cards' state and
 /// widget keys by `server_id`.
 pub(super) fn remote_cards(
     state: &State,
@@ -46,10 +46,7 @@ pub(super) fn remote_cards(
     agent_id: &str,
     t: &Theme,
 ) -> Option<El> {
-    let view = state.remote_agent.as_ref()?;
-    if view.server_id != server_id || view.agent_id != agent_id {
-        return None;
-    }
+    let view = state.remote_view(server_id, agent_id)?;
     let mut requests = view.pending_permissions.iter().peekable();
     requests.peek()?;
     let mut list = crate::view::content_width(
