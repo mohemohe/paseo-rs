@@ -16,6 +16,7 @@ mod explorer;
 mod header_actions;
 mod history;
 mod onboarding;
+pub(crate) mod pane_find;
 mod plugin_approval;
 mod plugin_controls;
 mod plugin_pills;

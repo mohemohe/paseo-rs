@@ -1,13 +1,17 @@
 //! The source panel for an open workspace file.
 use crate::i18n::{Lang, tr, trf};
 use crate::{
-    State,
+    State, file_find,
     file_panels::{Preview, directory, preview_viewport_key},
     icons,
     plugin_view::{PluginPalette, panel_error, render_panel_tree},
     state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
     theme::{Theme, metrics, type_scale},
-    view::{ScrollBarExt, action_button, pane_key},
+    view::{
+        ScrollBarExt, action_button,
+        pane_find::{PaneFind, Replace},
+        pane_key,
+    },
     vim::Notice,
 };
 use rune::{
@@ -118,6 +122,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
     let edited = key.clone();
+    let find_key = key.clone();
     let read_only = file.locked();
     let mut edit = Cow::Borrowed(&file.edit);
     let vim = state.settings.vim_keybindings;
@@ -171,6 +176,16 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         let found = file.vim.matches(&state.vim, &file.edit.text);
         input = input.spans(found.into_iter().map(mark).collect::<Vec<_>>());
     }
+    if state.file_find.open_for(&find_key) {
+        let (start, end) = file.edit.range();
+        let mark = |found: Range<usize>| {
+            let selected = found == (start..end);
+            let alpha = if selected { 0.45 } else { 0.18 };
+            Span::new(found.start, found.end).bg(t.accent.alpha(alpha), 0.)
+        };
+        let found = state.file_find.matches(&file.edit.text);
+        input = input.spans(found.into_iter().map(mark).collect::<Vec<_>>());
+    }
     if block.is_some() {
         let cursor = SelectionStyle::new(t.foreground)
             .ink(t.surface0)
@@ -184,36 +199,72 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     let offset = file.source_offset.clone();
     // Rune forgets where a viewport was once it is hidden. A line link scrolls it itself.
     let left = (!file.scrolls_to_line()).then(|| (key.clone(), offset.get()));
-    body.child(
-        col()
-            .key(key)
-            .on_mount(move |_: &mut State, tx| {
-                if let Some((key, offset)) = left.clone() {
-                    tx.scroll_to_y(key, offset);
-                }
-            })
-            .grow(1.)
-            .shrink()
-            .min_h(0.)
-            .w_full()
-            .scroll(ScrollSpec::default())
-            .on_layout_tx(move |_: &mut State, rect: [f32; 4], tx| {
-                let mut current = layout_viewport.get().unwrap_or_default();
-                current.top = rect[1];
-                current.height = rect[3];
-                layout_viewport.set(Some(current));
-                tx.live_only();
-            })
-            .on_scroll_offset(move |pos| {
-                let mut current = viewport.get().unwrap_or_default();
-                current.offset = pos.offset[1];
-                offset.set(pos.offset[1]);
-                current.height = pos.viewport[1];
-                viewport.set(Some(current));
-            })
-            .child(input)
-            .with_scroll_bar(t),
-    )
+    let source = col()
+        .key(key)
+        .on_mount(move |_: &mut State, tx| {
+            if let Some((key, offset)) = left.clone() {
+                tx.scroll_to_y(key, offset);
+            }
+        })
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .on_layout_tx(move |_: &mut State, rect: [f32; 4], tx| {
+            let mut current = layout_viewport.get().unwrap_or_default();
+            current.top = rect[1];
+            current.height = rect[3];
+            current.right = rect[0] + rect[2];
+            layout_viewport.set(Some(current));
+            tx.live_only();
+        })
+        .on_scroll_offset(move |pos| {
+            let mut current = viewport.get().unwrap_or_default();
+            current.offset = pos.offset[1];
+            offset.set(pos.offset[1]);
+            current.height = pos.viewport[1];
+            viewport.set(Some(current));
+        })
+        .child(input)
+        .with_scroll_bar(t);
+    // The widget floats over the source.
+    let mut over = col().grow(1.).shrink().min_h(0.).w_full().child(source);
+    let active = pane_key(id, "file-editor/input") == state.file_editor_key();
+    if active && state.file_find.open_for(&find_key) {
+        over.push_child(find_panel(state, file, lang, t));
+    }
+    body.child(over)
+}
+
+fn find_panel(state: &State, file: &Model, lang: Lang, t: &Theme) -> El {
+    let find = &state.file_find;
+    let inset = Some(file_find::INSET);
+    let (top, bottom) = if find.bottom {
+        (None, inset)
+    } else {
+        (inset, None)
+    };
+    PaneFind {
+        key: file_find::KEY,
+        placeholder: tr(lang, "ペイン内を検索"),
+        input: &find.input,
+        edit: |state| &mut state.file_find.input,
+        changed: State::file_find_changed,
+        status: find.status(&file.edit, lang),
+        can_navigate: !find.matches(&file.edit.text).is_empty(),
+        step: State::step_file_find,
+        close: State::close_file_find,
+        replace: (!file.locked()).then_some(Replace {
+            expanded: find.replaces,
+            toggle: State::toggle_file_replace,
+            input: &find.replacement,
+            edit: |state| &mut state.file_find.replacement,
+            run: State::replace_in_file,
+        }),
+    }
+    .build(lang, t)
+    .pin(None, top, inset, bottom)
 }
 
 /// The file's size and lines, whether it is saved, the caret, and the switch between the preview and

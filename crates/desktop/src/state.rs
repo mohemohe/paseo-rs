@@ -2710,6 +2710,7 @@ pub struct State {
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
+    pub(crate) file_find: crate::file_find::FileFind,
     pub(crate) history_controls: HistoryControls,
     /// The remote agent view opened from a peer link, while shown.
     pub(crate) reviews: crate::review::Reviews,
@@ -3233,6 +3234,7 @@ impl Default for State {
             timeline_pages: BTreeMap::new(),
             next_timeline_request: 0,
             find: Default::default(),
+            file_find: Default::default(),
             history_controls: Default::default(),
             reviews: Default::default(),
             remote_agent: None,

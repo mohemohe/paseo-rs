@@ -500,6 +500,11 @@ pub(crate) fn binding(id: &str) -> &'static Binding {
         .find(|b| b.id == id)
         .expect("registered shortcut")
 }
+/// Whether the key opens the search of a pane.
+pub(crate) fn finds(state: &State, event: &KeyEvent, tx: &Tx) -> bool {
+    let mut bindings = BINDINGS.iter();
+    bindings.any(|binding| matches!(binding.action, Find) && binding.matches(state, event, tx))
+}
 pub(crate) fn matches(id: &str, state: &State, event: &KeyEvent, tx: &Tx) -> bool {
     !state.shortcut_mismatch && binding(id).matches(state, event, tx)
 }
@@ -756,7 +761,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             "timeline-find-ctrl-f-non-mac"
         },
         GENERAL,
-        "タイムラインを検索",
+        "ペイン内を検索",
         "mod+f",
         Find,
     );
@@ -1043,7 +1048,20 @@ impl Binding {
                     .is_some_and(|owner| tx.focus_within(&state.composer_input_key(&owner)))
                     && state.open_menu.is_none()
             }
-            Find => state.timeline_active() && state.open_menu.is_none(),
+            // Vim scrolls with Ctrl+F.
+            Find if !MAC
+                && state.settings.vim_keybindings
+                && tx.focus_within(&state.file_editor_key()) =>
+            {
+                false
+            }
+            Find => {
+                state.open_menu.is_none()
+                    && state.page == Page::Workspace
+                    && (state.timeline_active()
+                        || state.can_find_in_file()
+                        || crate::terminal::focused_terminal(state).is_some())
+            }
             // A plugin's panel saves the file itself.
             SaveFile => state
                 .shown_file()
@@ -1266,16 +1284,19 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
             state.step_find(event.mods.shift, tx);
             return true;
         }
-        if tx.focus_within("terminal-find-input") {
-            if event.key == Key::Enter {
-                crate::terminal::step_find(state, event.mods.shift, tx);
-                return true;
-            }
-            if event.key == Key::Escape {
-                crate::terminal::close_find(state, tx);
-                return true;
-            }
+    }
+    if tx.focus_within("terminal-find") && !state.terminals.find.input.is_composing() {
+        if event.key == Key::Enter && tx.focus_within("terminal-find-input") {
+            crate::terminal::step_find(state, event.mods.shift, tx);
+            return true;
         }
+        if event.key == Key::Escape {
+            crate::terminal::close_find(state, tx);
+            return true;
+        }
+    }
+    if state.open_menu.is_none() && state.file_find_key(event, tx) {
+        return true;
     }
     let Some(binding) = BINDINGS
         .iter()

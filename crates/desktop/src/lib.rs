@@ -36,6 +36,7 @@ mod editors;
 mod explorer;
 mod external_links;
 mod file_dialog;
+mod file_find;
 mod file_links;
 mod file_panels;
 mod find;
@@ -132,8 +133,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 return false;
             }
             // A focused terminal takes the keyboard. As upstream, only ⌘ chords on macOS and
-            // Ctrl+Shift chords stay app shortcuts.
+            // Ctrl+Shift chords stay app shortcuts, and the one that finds.
             if terminal::focused(tx)
+                && !shortcuts::finds(state, event, tx)
                 && !(event.mods.ctrl && event.mods.shift)
                 && !(cfg!(target_os = "macos") && event.mods.cmd)
             {

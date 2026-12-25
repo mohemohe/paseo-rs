@@ -158,6 +158,8 @@ pub(crate) struct FileViewport {
     /// Vertical scroll offset of the source content.
     pub(crate) offset: f32,
     pub(crate) height: f32,
+    /// Its right edge in window points.
+    pub(crate) right: f32,
 }
 
 /// A line link's scroll into the source viewport, consumed once it is laid out.
@@ -334,6 +336,16 @@ impl Model {
             line: self.edit.line_of_byte(byte) as u64 + 1,
             byte,
             place: Some(place),
+            retries: 0,
+        });
+    }
+
+    /// Scrolls the line of `byte` into view.
+    pub(crate) fn reveal(&mut self, byte: usize) {
+        self.scroll_target = Some(ScrollTarget {
+            line: self.edit.line_of_byte(byte) as u64 + 1,
+            byte,
+            place: None,
             retries: 0,
         });
     }
@@ -947,6 +959,28 @@ impl State {
             file.scroll_target = None;
             let offset = match target.place {
                 Some(place) => Some(placed_offset(viewport, line.rect, place)),
+                None if state.file_find.open_for(&key) => {
+                    // Clear of the widget, which goes to the other side where it cannot be.
+                    let find = &mut state.file_find;
+                    let covered = find.clearance();
+                    let [x, y, ..] = line.rect;
+                    let row = file.edit.text.get(line.start..file.edit.range().1);
+                    let cells = row.map_or(0, |row| {
+                        let row = row.lines().next().unwrap_or_default();
+                        unicode_width::UnicodeWidthStr::width(row)
+                    });
+                    let right = x + cells as f32 * crate::view::terminal::cell_size().0;
+                    let inset = crate::file_find::INSET;
+                    let beside = viewport.right - inset - crate::view::pane_find::WIDTH;
+                    let above = y - viewport.top + viewport.offset;
+                    find.bottom = above < covered && right > beside;
+                    let mut clear = viewport;
+                    clear.height -= covered;
+                    if !find.bottom && right > beside {
+                        clear.top += covered;
+                    }
+                    scroll_offset_for_line(clear, line.rect)
+                }
                 None => scroll_offset_for_line(viewport, line.rect),
             };
             if let Some(offset) = offset {
@@ -1079,7 +1113,7 @@ impl State {
     }
 
     /// The editor key of the workspace's focused pane, matching the view's keying.
-    fn file_editor_key(&self) -> String {
+    pub(crate) fn file_editor_key(&self) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
             (matches!(layout.root, super::SplitNode::Group { .. })
                 && !(self.explorer_open && self.explorer_sheet().is_some()))
@@ -1853,6 +1887,122 @@ mod tests {
     }
 
     #[test]
+    fn finds_and_replaces_in_the_source() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut s = State::default();
+        crate::scenes::explorer_files(&mut s);
+        let (tx, rx) = channel();
+        s.bridge_commands = Some(tx);
+        s.live_mode = true;
+        let spec = crate::spec();
+        let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+        rt.on_key = spec.on_key;
+        rt.poll = spec.poll;
+        rt.frame(0.);
+        rt.click("explorer-row-src/main.rs");
+        let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let open = request(&rx);
+        rt.update(|s, _| content(s, &open, &lines));
+        rt.frame(0.);
+        rt.click("file-editor");
+        let mut now = 2.;
+        let mut press = |rt: &mut Runtime<State>, key: Key, shift: bool| {
+            let cmd = matches!(key, Key::Command(_));
+            let mods = Mods {
+                shift,
+                cmd,
+                ctrl: cmd && !cfg!(target_os = "macos"),
+                ..Default::default()
+            };
+            rt.key(KeyEvent { key, mods });
+            for _ in 0..3 {
+                now += 0.02;
+                rt.frame(now);
+            }
+        };
+        let status = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PATH).unwrap();
+            let status = rt.state.file_find.status(&file.edit, crate::i18n::Lang::Ja);
+            (status, file.edit.selected().to_owned())
+        };
+        let position = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PATH).unwrap();
+            file.position(file.edit.range().0).0
+        };
+        rt.update(|s, _| {
+            let file = s.files.values_mut().next().unwrap();
+            file.edit.set_caret(0);
+        });
+        press(&mut rt, Key::Command('f'), false);
+        assert!(rt.find("file-find").is_some());
+        for key in ["L", "i", "n", "e", " ", "1", "9"] {
+            press(&mut rt, Key::Text(key.into()), false);
+        }
+        assert_eq!(status(&rt), ("1 / 11".into(), "line 19".into()));
+        assert_eq!(position(&rt), 19);
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(position(&rt), 190);
+        // The widget does not cover the match.
+        let viewport = rt.state.file_tab(PATH).unwrap().viewport.get().unwrap();
+        let line = crate::theme::type_scale::code().line_px();
+        let top = EDITOR_PADDING + 189. * line - viewport.offset;
+        assert!(top >= rt.state.file_find.clearance() - 0.5, "{top}");
+        assert!(top + line <= viewport.height + 0.5, "{top}");
+        press(&mut rt, Key::Enter, true);
+        press(&mut rt, Key::Enter, true);
+        assert_eq!(status(&rt).0, "11 / 11");
+        press(&mut rt, Key::Command('g'), false);
+        assert_eq!(status(&rt).0, "1 / 11");
+        // Replacing goes on to the next match.
+        rt.click("file-find-toggle-replace");
+        press(&mut rt, Key::Tab, false);
+        rt.click("file-find-replacement");
+        press(&mut rt, Key::Text("x".into()), false);
+        rt.click("file-find-replace");
+        press(&mut rt, Key::Function(1), false);
+        let text = |rt: &Runtime<State>| rt.state.file_tab(PATH).unwrap().edit.text.clone();
+        assert!(text(&rt).contains("line 18\nx\nline 20\n"));
+        assert_eq!((position(&rt), status(&rt).0), (190, "1 / 10".into()));
+        rt.click("file-find-replace-all");
+        press(&mut rt, Key::Function(1), false);
+        assert!(
+            text(&rt).ends_with("line 189\nx0\nx1\nx2\nx3\nx4\nx5\nx6\nx7\nx8\nx9\nline 200\n")
+        );
+        assert_eq!(status(&rt).0, "一致なし");
+        assert!(rt.state.file_tab(PATH).unwrap().dirty());
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.find("file-find").is_none());
+        assert!(rt.state.file_tab(PATH).unwrap().edit.focused);
+        press(&mut rt, Key::Command('z'), false);
+        assert!(text(&rt).contains("line 190\nline 191\n"));
+        press(&mut rt, Key::Command('z'), false);
+        assert_eq!(text(&rt), lines);
+        // What is selected is searched for, and the widget moves off a match at the top.
+        rt.update(|s, _| {
+            let file = s.files.values_mut().next().unwrap();
+            file.edit.set_selection(0, 6);
+        });
+        press(&mut rt, Key::Command('f'), false);
+        assert_eq!(status(&rt).0, "1 / 111");
+        assert!(!rt.state.file_find.bottom);
+        press(&mut rt, Key::Escape, false);
+        let left = rt.text_line("file-editor/input", 0).unwrap().rect[0];
+        let cell = crate::view::terminal::cell_size().0;
+        let before = ((viewport.right - left) / cell) as usize - 12;
+        let long = format!("{} end\n{lines}", "a".repeat(before));
+        rt.update(|s, _| {
+            let file = s.files.values_mut().next().unwrap();
+            file.edit.set_selection(0, file.edit.text.len());
+            file.edit.insert(&long);
+            file.edit.set_selection(before + 1, before + 4);
+        });
+        press(&mut rt, Key::Command('f'), false);
+        assert_eq!(status(&rt).0, "1 / 1");
+        assert!(rt.state.file_find.bottom);
+    }
+
+    #[test]
     fn vim_keys_edit_the_file_and_show_their_mode() {
         use rune::{Env, Key, KeyEvent, Runtime};
 
@@ -2317,6 +2467,7 @@ mod tests {
             top: 40.0,
             offset: 0.0,
             height: 300.0,
+            right: 0.,
         };
         // Soft wrapping pushed line 120 far below its fixed-height estimate.
         let rect = [12.0, 900.0, 280.0, line_height];
@@ -2357,6 +2508,7 @@ mod tests {
                 top: 40.0,
                 offset: 2000.0,
                 height: 400.0,
+                right: 0.,
             }));
         state.active_tab = ActiveTab::Agent;
         state.open_file_tab_from_link(PATH, Some((120, 120)));

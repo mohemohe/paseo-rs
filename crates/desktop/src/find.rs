@@ -198,6 +198,9 @@ impl State {
         ) {
             return crate::terminal::open_find(self, tx);
         }
+        if self.can_find_in_file() {
+            return self.open_file_find(tx);
+        }
         if !self.timeline_active() {
             return false;
         }

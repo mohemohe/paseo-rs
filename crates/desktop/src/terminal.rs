@@ -45,10 +45,11 @@ fn non_zero(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value).unwrap_or(NonZeroU16::MIN)
 }
 
-/// Whether a terminal view has keyboard focus.
+/// Whether a terminal view has keyboard focus, and not the search widget in it.
 pub(crate) fn focused(tx: &Tx) -> bool {
     tx.focused()
         .is_some_and(|key| key.starts_with("terminal-view-"))
+        && !tx.focus_within("terminal-find")
 }
 
 /// Tracks how many normal-screen scrollback lines were evicted past `SCROLLBACK_LINES` so
@@ -1775,7 +1776,7 @@ pub(crate) fn on_screen(state: &State) -> Option<(Option<String>, String)> {
     Some((remote, terminal_id))
 }
 
-fn focused_terminal(state: &State) -> Option<String> {
+pub(crate) fn focused_terminal(state: &State) -> Option<String> {
     match &state.active_tab {
         ActiveTab::Other(WorkspaceTab::Terminal { terminal_id }) => Some(terminal_id.clone()),
         _ => None,
@@ -3904,6 +3905,55 @@ mod tests {
         );
         assert!(rt.state.terminals.views["term-f"].screen.history().1 > 0);
         rt.update(close_find);
+        assert!(!rt.state.terminals.find.open_for("term-f"));
+    }
+
+    #[test]
+    fn keys_open_step_and_close_the_terminal_find() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut state = State::default();
+        let (commands, sent) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut view = View::new((3, 20));
+        let text = b"needle one\r\nneedle two\r\nneedle".to_vec();
+        view.screen.apply(TerminalStreamEvent::Output(text));
+        state.terminals.views.insert("term-f".into(), view);
+        let tab = WorkspaceTab::Terminal {
+            terminal_id: "term-f".into(),
+        };
+        open_workspace_tab(&mut state, tab);
+        let mut rt = runtime(state);
+        let spec = crate::spec();
+        rt.on_key = spec.on_key;
+        rt.frame(0.);
+        rt.click(&view_key("term-f"));
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        });
+        rt.frame(0.1);
+        assert!(rt.state.terminals.find.open_for("term-f"));
+        for key in "needle".chars() {
+            rt.key(KeyEvent::from(Key::Text(key.into())));
+        }
+        rt.frame(0.2);
+        let status = |rt: &rune::Runtime<State>| {
+            let find = &rt.state.terminals.find;
+            find.status(crate::i18n::Lang::En)
+        };
+        assert_eq!(status(&rt), "1 / 3");
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.3);
+        assert_eq!(status(&rt), "2 / 3");
+        // The shell gets none of these keys.
+        assert!(terminal_commands(&sent).is_empty());
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(0.4);
         assert!(!rt.state.terminals.find.open_for("term-f"));
     }
 
