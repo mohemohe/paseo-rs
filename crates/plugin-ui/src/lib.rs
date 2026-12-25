@@ -27,6 +27,8 @@ mod host;
 mod html_frame;
 #[cfg(test)]
 mod html_frame_tests;
+#[cfg(test)]
+mod intl_tests;
 mod loader;
 mod notification_open;
 mod press;

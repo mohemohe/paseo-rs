@@ -895,12 +895,16 @@ struct ClientWorker {
     timers: crate::timers::Timers,
 }
 
-/// Makes dates read as `locale` writes them.
-fn install_locale(context: &mut Context, locale: &str) -> boa_engine::JsResult<()> {
+/// Makes dates and numbers read as `locale` writes them, and gives plugins `Intl`.
+pub(crate) fn install_locale(context: &mut Context, locale: &str) -> boa_engine::JsResult<()> {
     let install = context.eval(boa_engine::Source::from_bytes(include_str!("locale.js")))?;
     let install = install.as_callable().expect("locale.js is a function");
     let locale = boa_engine::JsString::from(locale);
-    install.call(&JsValue::undefined(), &[locale.into()], context)?;
+    let dates = install.call(&JsValue::undefined(), &[locale.into()], context)?;
+    let install = context.eval(boa_engine::Source::from_bytes(include_str!("intl.js")))?;
+    let install = install.as_callable().expect("intl.js is a function");
+    let formats = crate::translations::native_formats(context);
+    install.call(&JsValue::undefined(), &[dates, formats.into()], context)?;
     Ok(())
 }
 

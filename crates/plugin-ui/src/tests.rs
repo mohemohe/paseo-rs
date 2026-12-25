@@ -5837,7 +5837,7 @@ fn a_new_language_keeps_the_state_of_mounted_components() {
     );
     assert!(
         texts(&tree).contains(
-            &"Ada, a close friend|A friend|-$1,234.50|¥1,235|3.00|¥1,000|$0.13|$1.00|25%|12/25/2026|December 25|See Notes for 1 item"
+            &"Ada, a close friend|A friend|-$1,234.50|¥1,235|3.00|¥1,000|$0.13|$1.01|25%|12/25/2026|December 25|See Notes for 1 item"
                 .to_owned()
         ),
         "{:?}",

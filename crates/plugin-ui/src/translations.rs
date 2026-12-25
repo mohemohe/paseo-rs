@@ -1,7 +1,9 @@
 //! `defineTranslations` and what resolves its messages, as upstream's `translations.tsx` does
 //! with i18next.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::object::{JsObject, ObjectInitializer};
@@ -9,6 +11,10 @@ use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::{
     Context, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, js_string,
 };
+use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
+use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering};
+use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+use icu_locale_core::Locale;
 
 use crate::host::{HostStateHandle, type_error};
 
@@ -451,7 +457,7 @@ fn format_value(
                 .map_or_else(|| name.clone(), |style| style.to_std_string_escaped());
             if style == "percent" {
                 let least = least.unwrap_or(0);
-                let text = grouped(number * 100.0, least, most.unwrap_or(least));
+                let text = grouped(hundredfold(number), least, most.unwrap_or(least));
                 return Ok(format!("{text}%"));
             }
             if style != "currency" {
@@ -654,6 +660,118 @@ fn listed(items: &[String], kind: &str, style: &str, japanese: bool) -> String {
     }
 }
 
+/// The formats of messages, for the `Intl` of intl.js.
+pub(crate) fn native_formats(context: &mut Context) -> JsObject {
+    fn word(args: &[JsValue], index: usize) -> String {
+        let word = args.get(index).and_then(JsValue::as_string);
+        word.map(|word| word.to_std_string_escaped())
+            .unwrap_or_default()
+    }
+    fn number(args: &[JsValue], index: usize) -> f64 {
+        args.get(index)
+            .and_then(JsValue::as_number)
+            .unwrap_or_default()
+    }
+    fn flag(args: &[JsValue], index: usize) -> bool {
+        args.get(index).is_some_and(JsValue::to_boolean)
+    }
+    let decimal = NativeFunction::from_fn_ptr(|_, args, _| {
+        let (least, most) = (number(args, 1) as usize, number(args, 2) as usize);
+        Ok(JsString::from(rounded(number(args, 0), least, most, &word(args, 3))).into())
+    });
+    let whole = NativeFunction::from_fn_ptr(|_, args, _| {
+        Ok(JsString::from(separated(&word(args, 0))).into())
+    });
+    let currency = NativeFunction::from_fn_ptr(|_, args, context| {
+        let (symbol, places) = currency_symbol(&word(args, 0), flag(args, 1));
+        let symbol = JsValue::from(JsString::from(symbol));
+        Ok(JsArray::from_iter([symbol, (places as i32).into()], context).into())
+    });
+    let relative = NativeFunction::from_fn_ptr(|_, args, _| {
+        let (unit, style) = (word(args, 1), word(args, 2));
+        let text = relative_time(number(args, 0), &unit, &style, flag(args, 3), flag(args, 4));
+        Ok(JsString::from(text.unwrap_or_default()).into())
+    });
+    let list = NativeFunction::from_fn_ptr(|_, args, context| {
+        let mut items = Vec::new();
+        if let Some(list) = args.first().and_then(JsValue::as_object) {
+            let length = list
+                .get(js_string!("length"), context)?
+                .to_length(context)?;
+            for index in 0..length {
+                let item = list.get(index, context)?.to_string(context)?;
+                items.push(item.to_std_string_escaped());
+            }
+        }
+        let text = listed(&items, &word(args, 1), &word(args, 2), flag(args, 3));
+        Ok(JsString::from(text).into())
+    });
+    let canonical = NativeFunction::from_fn_ptr(|_, args, _| {
+        Ok(canonical_locale(&word(args, 0))
+            .map_or(JsValue::undefined(), |tag| JsString::from(tag).into()))
+    });
+    let percent = NativeFunction::from_fn_ptr(|_, args, _| Ok(hundredfold(number(args, 0)).into()));
+    let compare = NativeFunction::from_fn_ptr(|_, args, _| {
+        let units = |index: usize| {
+            args.get(index)
+                .and_then(JsValue::as_string)
+                .unwrap_or_default()
+                .to_vec()
+        };
+        let order = compared(&word(args, 0), &units(1), &units(2));
+        Ok((order as i32).into())
+    });
+    ObjectInitializer::new(context)
+        .function(percent, js_string!("percent"), 1)
+        .function(compare, js_string!("compare"), 3)
+        .function(decimal, js_string!("decimal"), 4)
+        .function(whole, js_string!("whole"), 1)
+        .function(currency, js_string!("currency"), 2)
+        .function(relative, js_string!("relative"), 5)
+        .function(list, js_string!("list"), 4)
+        .function(canonical, js_string!("canonical"), 1)
+        .build()
+}
+
+/// Orders two texts as `Intl.Collator` does. `how` is its locale, sensitivity, `caseFirst`,
+/// and the flags it has on, with a space between them.
+fn compared(how: &str, left: &[u16], right: &[u16]) -> Ordering {
+    thread_local! {
+        static COLLATORS: RefCell<HashMap<String, CollatorBorrowed<'static>>> = RefCell::default();
+    }
+    COLLATORS.with_borrow_mut(|collators| {
+        if !collators.contains_key(how) {
+            collators.insert(how.to_owned(), collator(how));
+        }
+        collators[how].compare_utf16(left, right)
+    })
+}
+
+fn collator(how: &str) -> CollatorBorrowed<'static> {
+    let mut words = how.split(' ');
+    let locale = words.next().unwrap_or_default();
+    let locale: Locale = locale.parse().unwrap_or(Locale::UNKNOWN);
+    let mut preferences = CollatorPreferences::from(&locale);
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Tertiary);
+    for word in words {
+        match word {
+            "base" => options.strength = Some(Strength::Primary),
+            "accent" => options.strength = Some(Strength::Secondary),
+            "case" => {
+                options.strength = Some(Strength::Primary);
+                options.case_level = Some(CaseLevel::On);
+            }
+            "upper" => preferences.case_first = Some(CollationCaseFirst::Upper),
+            "lower" => preferences.case_first = Some(CollationCaseFirst::Lower),
+            "numeric" => preferences.numeric_ordering = Some(CollationNumericOrdering::True),
+            "punctuation" => options.alternate_handling = Some(AlternateHandling::Shifted),
+            _ => {}
+        }
+    }
+    Collator::try_new(preferences, options).expect("compiled ICU collation data")
+}
+
 /// The `Intl.DateTimeFormat` options that choose what a date shows.
 const DATE_PARTS: &[&str] = &[
     "weekday",
@@ -683,12 +801,14 @@ fn currency_symbol(code: &str, japanese: bool) -> (String, usize) {
         ("GBP", _) => "£",
         ("JPY", true) => "￥",
         ("JPY", false) => "¥",
-        ("CNY", true) => "元",
+        ("CNY", true) => "元\u{a0}",
         ("CNY", false) => "CN¥",
         ("KRW", _) => "₩",
         ("INR", _) => "₹",
         ("CAD", _) => "CA$",
         ("AUD", _) => "A$",
+        ("NZD", _) => "NZ$",
+        ("MXN", _) => "MX$",
         ("BRL", _) => "R$",
         ("TWD", _) => "NT$",
         ("HKD", _) => "HK$",
@@ -698,27 +818,62 @@ fn currency_symbol(code: &str, japanese: bool) -> (String, usize) {
     (symbol.to_owned(), places)
 }
 
-/// `Intl.NumberFormat` as English and Japanese write a number: `1,234.568`.
-fn grouped(number: f64, least: usize, most: usize) -> String {
-    let mut number = number;
-    // `format!` rounds an exact half to even, `Intl.NumberFormat` away from zero.
-    let exact = format!("{:.1074}", number.abs());
-    let dropped = exact
-        .split_once('.')
-        .and_then(|(_, fraction)| fraction.get(most..))
-        .and_then(|dropped| dropped.strip_prefix('5'));
-    if dropped.is_some_and(|rest| rest.bytes().all(|digit| digit == b'0')) {
-        number = number.abs().next_up().copysign(number);
-    }
-    let text = format!("{:.*}", most, number.abs());
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut result = String::from(if number < 0.0 { "-" } else { "" });
+/// Digits with a comma after each three.
+fn separated(whole: &str) -> String {
+    let mut result = String::new();
     for (index, digit) in whole.chars().enumerate() {
-        if index > 0 && (whole.len() - index) % 3 == 0 {
+        if index > 0 && (whole.len() - index).is_multiple_of(3) {
             result.push(',');
         }
         result.push(digit);
     }
+    result
+}
+
+/// A ratio in percent, without the noise of multiplying a binary fraction.
+fn hundredfold(number: f64) -> f64 {
+    format!("{number}e2").parse().unwrap_or(number * 100.0)
+}
+
+/// `Intl.NumberFormat` as English and Japanese write a number: `1,234.568`.
+fn grouped(number: f64, least: usize, most: usize) -> String {
+    rounded(number, least, most, "halfExpand")
+}
+
+/// [`grouped`] with a `roundingMode` that does not depend on the sign.
+fn rounded(number: f64, least: usize, most: usize, mode: &str) -> String {
+    // Rounds the digits a person sees, so that 1.005 becomes 1.01.
+    let shown = number.abs().to_string();
+    let (whole, fraction) = shown.split_once('.').unwrap_or((&shown, ""));
+    let mut digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+    let dropped = fraction.as_bytes().get(most..).unwrap_or_default();
+    let rest = dropped.iter().skip(1).any(|digit| *digit != b'0');
+    let half = dropped.first().map(|digit| digit.cmp(&b'5'));
+    let up = match (mode, half) {
+        (_, None) | ("trunc", _) => false,
+        ("expand", _) => dropped.iter().any(|digit| *digit != b'0'),
+        ("halfTrunc", Some(Ordering::Equal)) => rest,
+        ("halfEven", Some(Ordering::Equal)) => rest || digits[whole.len() + most - 1] % 2 == 1,
+        (_, Some(half)) => half.is_ge(),
+    };
+    digits.resize(whole.len() + most, b'0');
+    if up {
+        let nines = digits
+            .iter()
+            .rev()
+            .take_while(|digit| **digit == b'9')
+            .count();
+        let end = digits.len() - nines;
+        digits[end..].fill(b'0');
+        match end.checked_sub(1) {
+            Some(last) => digits[last] += 1,
+            None => digits.insert(0, b'1'),
+        }
+    }
+    let text = String::from_utf8_lossy(&digits);
+    let (whole, fraction) = text.split_at(text.len() - most);
+    let mut result = String::from(if number < 0.0 { "-" } else { "" });
+    result.push_str(&separated(whole));
     let mut fraction = fraction;
     while fraction.len() > least && fraction.ends_with('0') {
         fraction = &fraction[..fraction.len() - 1];

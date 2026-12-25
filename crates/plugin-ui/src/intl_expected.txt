@@ -1,0 +1,78 @@
+1,234,567.891
+￥1,235
+-$1,234.50
+$12
+25.6%
+26%
+12,345,678,901,234,567,890
+["999","1.2K","12K","1M","1.5M","2.5B","0.12","0","11K"]
+["999","1234","1.2万","1.2億","1億"]
+["1.2K","1K","45.7K"]
+1.2 million
+$1.2M
+123,000
+1.50
+0.012
+05
+12345
+["+5","-5","0"]
++0
+3.00
+3
+EUR 9.50
+2.00 US dollars
+$2.00
+($2.00)
+CHF 2.00
+["1 MB","2.5 MB","1MB","2.5MB","1 megabyte","2.5 megabytes","1 MB","2.5 MB","1MB","2.5MB","1 メガバイト","2.5 メガバイト","1 byte","2.5 byte","1B","2.5B","1 byte","2.5 bytes","1 byte","2.5 byte","1B","2.5B","1 バイト","2.5 バイト","1 sec","2.5 sec","1s","2.5s","1 second","2.5 seconds","1 秒","2.5 秒","1s","2.5s","1 秒","2.5 秒","1 day","2.5 days","1d","2.5d","1 day","2.5 days","1 日","2.5 日","1d","2.5d","1 日","2.5 日","1°C","2.5°C","1°C","2.5°C","1 degree Celsius","2.5 degrees Celsius","1°C","2.5°C","1°C","2.5°C","摂氏 1 度","摂氏 2.5 度","1 km/h","2.5 km/h","1km/h","2.5km/h","1 kilometer per hour","2.5 kilometers per hour","1 km/h","2.5 km/h","1km/h","2.5km/h","時速 1 キロメートル","時速 2.5 キロメートル","1%","2.5%","1%","2.5%","1 percent","2.5 percent","1%","2.5%","1%","2.5%","1 パーセント","2.5 パーセント"]
+1.235E5
+120E-6
+["NaN","-∞","-0"]
+[{"type":"minusSign","value":"-"},{"type":"currency","value":"$"},{"type":"integer","value":"1"},{"type":"group","value":","},{"type":"integer","value":"234"},{"type":"decimal","value":"."},{"type":"fraction","value":"50"}]
+[{"type":"integer","value":"1"},{"type":"decimal","value":"."},{"type":"fraction","value":"2"},{"type":"compact","value":"万"}]
+2
+TypeError
+RangeError
+["1/1/2024","1/1/1970","1/1/1970"]
+12/25/2026
+2026/12/25 14:05
+December 25 at 2 PM
+Fri 09:05
+["Fri 2:05 PM","25, 2:05 PM","25 Fri, 2:05 PM","December at 2:05 PM","Friday, December 25 at 2:05 PM","Fri 14:05","25, 14:05","Fri 25, 14:05","December at 14:05","Friday 25 December at 14:05","14:05 (金)","25日 14:05","25日(金) 14:05","12月 14:05","12月25日金曜日 14:05"]
+["Friday, December 25, 2026 at 2:05:00 PM Coordinated Universal Time","December 25, 2026 at 2:05:00 PM UTC","Dec 25, 2026, 2:05:00 PM","12/25/26, 2:05 PM","Friday, 25 December 2026 at 14:05:00 Coordinated Universal Time","25 December 2026 at 14:05:00 UTC","25 Dec 2026, 14:05:00","25/12/2026, 14:05","2026年12月25日金曜日 14時05分00秒 協定世界時","2026年12月25日 14:05:00 UTC","2026/12/25 14:05:00","2026/12/25 14:05"]
+["2:05 PM Coordinated Universal Time","2:05 PM Coordinated Universal Time","11:05 PM Japan Standard Time","11:05 PM Japan Standard Time","9:05 AM Eastern Standard Time","10:05 AM Eastern Daylight Time","7:05 AM Mountain Standard Time","8:05 AM Mountain Daylight Time","14:05 Coordinated Universal Time","14:05 Coordinated Universal Time","23:05 Japan Standard Time","23:05 Japan Standard Time","09:05 Eastern Standard Time","10:05 Eastern Daylight Time","07:05 Mountain Standard Time","08:05 Mountain Daylight Time","14:05 協定世界時","14:05 協定世界時","23:05 日本標準時","23:05 日本標準時","9:05 米国東部標準時","10:05 米国東部夏時間","7:05 米国山岳標準時","8:05 米国山岳夏時間"]
+午前12:00:00 協定世界時
+[{"type":"weekday","value":"Friday"},{"type":"literal","value":", "},{"type":"month","value":"December"},{"type":"literal","value":" "},{"type":"day","value":"25"},{"type":"literal","value":", "},{"type":"year","value":"2026"}]
+[{"type":"year","value":"2026"},{"type":"literal","value":"/"},{"type":"month","value":"12"},{"type":"literal","value":"/"},{"type":"day","value":"25"},{"type":"literal","value":" "},{"type":"hour","value":"04"},{"type":"literal","value":":"},{"type":"minute","value":"05"}]
+[{"type":"hour","value":"2"},{"type":"literal","value":":"},{"type":"minute","value":"05"},{"type":"literal","value":" "},{"type":"dayPeriod","value":"PM"},{"type":"literal","value":" "},{"type":"timeZoneName","value":"UTC"}]
+Asia/Tokyo
+RangeError
+RangeError
+["yesterday","3 hours ago","5分後"]
+[{"type":"integer","value":"3","unit":"hour"},{"type":"literal","value":" hours ago"}]
+RangeError
+["a, b, and c","aまたはb"]
+[{"type":"element","value":"a"},{"type":"literal","value":" and "},{"type":"element","value":"b"}]
+["other","one","other","other"]
+["one","two","few","other","other","other","one","other"]
+other
+["_x","10","9","a","A","b","B","e","é","f"]
+[["!","10","2","a","Ａ","B","ァ","ア","あ","ｱ","い","カ","か","が","こうひ","コーヒー","亜","漢字","京","東"],["!","10","2","a","Ａ","B","あ","ァ","ア","ｱ","い","か","カ","が","コーヒー","こうひ","亜","京","東","漢字"]]
+["a","o","z","ö"]
+["A","a","B","b"]
+["ab","a-c","a d"]
+[[0,0,0],[-1,0,0],[0,-1,0],[-1,-1,0]]
+["$1.01","$0.29","$2.68","$10.00","$0.01","$100.00","$1,000,000,000,000,000,000,000.00","-$1.01"]
+[["29%","28.5%"],["7%","7%"],["12%","12.3%"],["100%","99.5%"],["0%","0%"]]
+[["1","2","3","3","2","-1","-2","1"],["0","1","2","2","2","-2","-3","0"],["1","2","3","3","2","-2","-3","1"],["0","1","2","2","2","-1","-2","0"],["1","2","3","3","2","-1","-2","0"],["1","1","2","3","2","-2","-2","0"],["1","2","3","3","2","-2","-2","0"],["1","1","2","3","2","-1","-2","0"],["1","2","2","3","2","-2","-2","0"]]
+99%
+["1,234,567,890,123,456,789,000%","$12,345,678,901,234,567,890.00","12,345,678,901,234,567,890"]
+["1","2","3","10"]
+["file1","File2","file10"]
+["apple","Mango","Zebra"]
+[0,-1,-1]
+["en-US","ja-JP"]
+RangeError
+["en-US","ja"]
+["ja","Jpan","JP","ja-Jpan-JP"]
+[object Intl]

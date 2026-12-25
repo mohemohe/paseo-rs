@@ -101,7 +101,7 @@ pub(crate) fn plugin_panel_tab(
 
 /// Scrolling can bring a control under a pointer that does not move, and Rune does not tell the
 /// control where that is.
-fn keep_pointer(state: &mut State, pointer: rune::PointerEvent, tx: &mut Tx) {
+pub(crate) fn keep_pointer(state: &mut State, pointer: rune::PointerEvent, tx: &mut Tx) {
     state.plugin_pointer = Some([pointer.window_x, pointer.window_y]);
     tx.live_only();
 }
@@ -1916,14 +1916,20 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 state.plugin_hover_points.insert(moved.clone(), point);
                 tx.live_only();
             })
-            .on_hover_change(move |state: &mut State, on, _| {
+            .on_hover_change(move |state: &mut State, on, tx| {
                 let point = if on {
                     state.plugin_hover_points.get(&hovered).copied()
                 } else {
                     state.plugin_hover_points.remove(&hovered)
                 };
-                let point = point.or_else(|| state.plugin_pointer.map(|[x, y]| [x, y, 0.0, 0.0]));
-                changed(state, on, point);
+                let Some([x, y]) = state.plugin_pointer.filter(|_| point.is_none()) else {
+                    return changed(state, on, point);
+                };
+                let changed = changed.clone();
+                tx.read_layout(hovered.clone(), move |state: &mut State, rect, _| {
+                    let [left, top] = rect.map_or([x, y], |[left, top, ..]| [left, top]);
+                    changed(state, on, Some([x, y, x - left, y - top]));
+                });
             });
     }
     if let Some(changed) = state_changed(paseo_plugin_ui::FOCUSED_EVENT) {
@@ -3754,8 +3760,8 @@ mod tests {
             crate::bridge::BridgeCommand::DispatchPluginUiEvent { payload, .. } => payload,
             _ => None,
         });
-        let at = |on| json!({"on": on, "x": 10.0, "y": 50.0, "localX": 0.0, "localY": 0.0});
-        assert_eq!(told.collect::<Vec<_>>(), [at(true), at(false)]);
+        let at = |on, local_y: f32| json!({"on": on, "x": 10.0, "y": 50.0, "localX": 10.0, "localY": local_y});
+        assert_eq!(told.collect::<Vec<_>>(), [at(true, 50.0), at(false, -50.0)]);
     }
 
     #[test]

@@ -5201,6 +5201,8 @@ dependencies = [
  "base64",
  "boa_engine",
  "boa_gc",
+ "icu_collator",
+ "icu_locale_core",
  "paseo-plugin-compiler",
  "paseo-plugin-runtime",
  "serde",

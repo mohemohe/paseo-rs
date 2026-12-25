@@ -470,6 +470,7 @@ Covered by `crates/desktop/tests/it/composer_bridge.rs` (our daemon with the fak
 | Provider icons | `ProviderIcon` from `@getpaseo/plugin/client/ui` | `partial`: the desktop looks up the provider in the built-in logos, the daemon snapshot (`iconSvg`) and the ACP catalog, in that order, with Bot as the fallback. Rune omits SVG `<text>` lettering in the CodeWhale, Dirac and VT Code catalog logos. Only hex values accepted by the plugin style parser override the inherited color |
 | Console | `console.error` on agent observation failure | 設定 → プラグイン shows the client runtime’s latest 200 entries, up to 16 KiB of message text in total. Output survives reloads. |
 | Runtime intrinsics | `Map`, promise continuations, `AbortController`/`AbortSignal` (`aborted`, `reason`, `onabort`, `addEventListener`/`removeEventListener` with `{ once }`, `throwIfAborted`, `dispatchEvent`, `AbortSignal.abort`/`timeout`/`any`), timers, and `queueMicrotask` | `implemented` |
+| Client `Intl` | `NumberFormat`, `DateTimeFormat`, `RelativeTimeFormat`, `ListFormat`, `PluralRules`, `Collator`, `Locale`, `getCanonicalLocales`, and the `toLocale*String` and `localeCompare` methods | `partial`: writes English and Japanese as a browser does, and other locales in English. Most time zones are named by their offset. `Segmenter`, `DisplayNames` and `DurationFormat` are missing |
 
 ## Verified fixture behavior
 

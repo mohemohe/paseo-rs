@@ -14,6 +14,8 @@ path = "src/lib.rs"
 base64 = "0.23"
 boa_engine = { workspace = true }
 boa_gc = "=0.22.0"
+icu_collator = { version = "=2.3.1", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "=2.3.0", features = ["alloc"] }
 paseo-plugin-compiler = { path = "../plugin-compiler" }
 paseo-plugin-runtime = { path = "../plugin-runtime" }
 serde = { workspace = true }

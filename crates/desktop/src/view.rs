@@ -405,6 +405,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             // itself if needed. Avoid rebuilding autofocus overlays on first paint.
             tx.live_only();
         })
+        .on_pointer_move_local(crate::plugin_view::keep_pointer)
         .role("main")
         .label("Paseo desktop")
         .w_full()
