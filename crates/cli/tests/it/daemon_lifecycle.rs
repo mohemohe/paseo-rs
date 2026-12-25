@@ -163,6 +163,53 @@ fn pairing_needs_the_relay() {
 }
 
 #[test]
+fn onboarding_starts_the_daemon_and_keeps_a_running_one() {
+    let home = Home::new();
+    let onboard = |args: &[&str]| {
+        let output = home
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first = onboard(&[]);
+    let status = home.json(&["status"]);
+    let listen = status["listen"].as_str().unwrap();
+    assert!(
+        first.starts_with(&format!(
+            "Daemon ready on {listen}\nDaemon is running with relay off.\n"
+        )),
+        "{first}"
+    );
+    assert!(first.contains("CLI quick reference:"), "{first}");
+    assert!(!first.contains("#offer="), "{first}");
+
+    let again = onboard(&["--relay"]);
+    let pid = status["workerPid"].as_u64().unwrap();
+    assert!(
+        again.starts_with(&format!(
+            "Daemon already running (PID {pid}); retaining its supervisor.\nConfiguration reloaded.\n"
+        )),
+        "{again}"
+    );
+    assert!(
+        again.contains("\nPairing link:\nhttps://app.paseo.sh/#offer="),
+        "{again}"
+    );
+
+    let without = onboard(&["onboard", "--no-relay", "--no-mcp"]);
+    assert!(without.contains("Relay pairing skipped"), "{without}");
+    let config = fs::read_to_string(home.0.path().join("config.json")).unwrap();
+    let daemon = &serde_json::from_str::<Value>(&config).unwrap()["daemon"];
+    assert_eq!(daemon["relay"]["enabled"], false);
+    assert_eq!(daemon["mcp"]["enabled"], false);
+    assert_eq!(daemon["listen"], "127.0.0.1:0");
+}
+
+#[test]
 fn invalid_start_timeout() {
     let home = Home::new();
     let result = home.run(&["start", "--timeout", "0", "--json"]);

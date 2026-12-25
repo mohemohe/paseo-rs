@@ -18,11 +18,13 @@ mod daemon_password;
 pub mod hooks;
 pub mod host;
 pub mod hub;
+pub mod onboard;
 pub mod permit;
 pub mod plugin;
 mod plugin_scaffold;
 mod plugin_update;
 pub mod project;
+mod prompts;
 pub mod provider;
 pub mod schedule;
 pub mod script;
@@ -104,6 +106,7 @@ pub fn root_command() -> Command {
         .subcommand(hooks::command())
         .subcommand(host::command())
         .subcommand(hub::command())
+        .subcommand(onboard::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
         .subcommand(schedule::command())

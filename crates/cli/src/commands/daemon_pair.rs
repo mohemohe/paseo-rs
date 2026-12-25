@@ -26,7 +26,7 @@ pub fn command() -> Command {
 }
 
 /// How to pair with a daemon whose relay is on.
-struct Pairing {
+pub(super) struct Pairing {
     url: String,
     qr: Option<String>,
 }
@@ -80,7 +80,10 @@ fn offline(home: &Path, enable_relay: bool) -> Result<Option<Pairing>, CliError>
     }))
 }
 
-async fn running(target: &DaemonTarget, enable_relay: bool) -> Result<Option<Pairing>, CliError> {
+pub(super) async fn running(
+    target: &DaemonTarget,
+    enable_relay: bool,
+) -> Result<Option<Pairing>, CliError> {
     let connection = resolve_connection_target(target)?;
     let mut client =
         DaemonClient::connect(&connection.listen, &connection.client_home, RPC_TIMEOUT)
@@ -160,7 +163,11 @@ fn relay_disabled(global: &GlobalOptions) -> ! {
     std::process::exit(1);
 }
 
-fn instructions(pairing: &Pairing, connection_uri: Option<&str>, columns: Option<u16>) -> String {
+pub(super) fn instructions(
+    pairing: &Pairing,
+    connection_uri: Option<&str>,
+    columns: Option<u16>,
+) -> String {
     let uri = connection_uri.map_or(String::new(), |uri| format!("\n\nConnection URI:\n{uri}"));
     format!(
         "\nScan to pair:\n{}\n\nPairing link:\n{}{uri}\n\n\

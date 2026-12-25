@@ -126,7 +126,7 @@ fn ensure_followed_supervisor(home: &Path, original: &PidLockInfo) -> Result<(),
     }
 }
 
-fn seconds(name: &'static str, default: &'static str) -> Arg {
+pub(super) fn seconds(name: &'static str, default: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
         .value_name("seconds")
@@ -171,7 +171,7 @@ pub(super) fn stop_command() -> Command {
         )
 }
 
-fn timeout(args: &ArgMatches, name: &str) -> Result<Duration, CliError> {
+pub(super) fn timeout(args: &ArgMatches, name: &str) -> Result<Duration, CliError> {
     let seconds = args
         .get_one::<String>(name)
         .and_then(|raw| raw.parse::<f64>().ok())
@@ -232,6 +232,76 @@ fn spawn(home: &Path, path: &Path) -> std::io::Result<Child> {
         .spawn()
 }
 
+/// Starts the daemon of `home` unless one runs, and tells whether it did.
+/// The one that already ran may still have no listener.
+pub(super) async fn ensure_started(
+    home: &Path,
+    limit: Duration,
+) -> Result<(PidLockInfo, bool), CliError> {
+    if let Some(lock) = live_lock(home)? {
+        return Ok((lock, false));
+    }
+    let path = home.join("daemon.log");
+    let failed = |reason: String| {
+        let log = fs::read_to_string(&path).unwrap_or_default();
+        let mut tail = log.lines().rev().take(30).collect::<Vec<_>>();
+        tail.reverse();
+        CliError::new(
+            "DAEMON_START_FAILED",
+            format!(
+                "Daemon failed to start ({reason}). Logs: {}\n{}",
+                path.display(),
+                tail.join("\n")
+            ),
+        )
+    };
+    let mut child = spawn(home, &path).map_err(|e| failed(e.to_string()))?;
+    let started_at = Instant::now();
+    loop {
+        let lock = live_lock(home)?;
+        if let Some(other) = lock.as_ref().filter(|r| r.pid != u64::from(child.id())) {
+            return Ok((other.clone(), false));
+        }
+        if let Some(exit) = child.try_wait().map_err(|e| failed(e.to_string()))? {
+            return Err(failed(format!("exit {}", exit.code().unwrap_or(1))));
+        }
+        if let Some(ready) = lock.filter(|r| r.listen.as_ref().is_some_and(|s| !s.is_empty())) {
+            return Ok((ready, true));
+        }
+        if started_at.elapsed() >= limit {
+            return Err(not_ready(home, u64::from(child.id())));
+        }
+        sleep(POLL).await;
+    }
+}
+
+fn not_ready(home: &Path, pid: u64) -> CliError {
+    CliError::new(
+        "DAEMON_NOT_READY",
+        format!(
+            "Daemon PID {pid} is still running but not ready for {}. Logs: {}",
+            home.display(),
+            home.join("daemon.log").display()
+        ),
+    )
+}
+
+/// Returns where the running daemon of `home` listens.
+pub(super) async fn wait_until_listening(home: &Path, limit: Duration) -> Result<String, CliError> {
+    let started_at = Instant::now();
+    loop {
+        let lock = live_lock(home)?
+            .ok_or_else(|| CliError::new("DAEMON_NOT_RUNNING", daemon_not_running_message(home)))?;
+        if let Some(listen) = lock.listen.filter(|listen| !listen.is_empty()) {
+            return Ok(listen);
+        }
+        if started_at.elapsed() >= limit {
+            return Err(not_ready(home, lock.pid));
+        }
+        sleep(POLL).await;
+    }
+}
+
 pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let DaemonTarget::Instance { home } = select_daemon_target(global, true)? else {
         return Err(CliError::new(
@@ -239,51 +309,8 @@ pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(
             "Start requires a local home",
         ));
     };
-    let limit = timeout(args, "timeout")?;
+    let (lock, started) = ensure_started(&home, timeout(args, "timeout")?).await?;
     let path = home.join("daemon.log");
-    let (lock, started) = if let Some(lock) = live_lock(&home)? {
-        (lock, false)
-    } else {
-        let failed = |reason: String| {
-            let log = fs::read_to_string(&path).unwrap_or_default();
-            let mut tail = log.lines().rev().take(30).collect::<Vec<_>>();
-            tail.reverse();
-            CliError::new(
-                "DAEMON_START_FAILED",
-                format!(
-                    "Daemon failed to start ({reason}). Logs: {}\n{}",
-                    path.display(),
-                    tail.join("\n")
-                ),
-            )
-        };
-        let mut child = spawn(&home, &path).map_err(|e| failed(e.to_string()))?;
-        let started_at = Instant::now();
-        loop {
-            let lock = live_lock(&home)?;
-            if let Some(other) = lock.as_ref().filter(|r| r.pid != u64::from(child.id())) {
-                break (other.clone(), false);
-            }
-            if let Some(exit) = child.try_wait().map_err(|e| failed(e.to_string()))? {
-                return Err(failed(format!("exit {}", exit.code().unwrap_or(1))));
-            }
-            if let Some(ready) = lock.filter(|r| r.listen.as_ref().is_some_and(|s| !s.is_empty())) {
-                break (ready, true);
-            }
-            if started_at.elapsed() >= limit {
-                return Err(CliError::new(
-                    "DAEMON_NOT_READY",
-                    format!(
-                        "Daemon PID {} is still running but not ready for {}. Logs: {}",
-                        child.id(),
-                        home.display(),
-                        path.display()
-                    ),
-                ));
-            }
-            sleep(POLL).await;
-        }
-    };
     let (action, label) = if started {
         ("started", "Started")
     } else {

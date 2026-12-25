@@ -8,9 +8,9 @@ use yaml_serde::Value as Yaml;
 
 use super::api::{HubError, ManualRun, Organization, Problem, Trigger, is_name};
 use super::deploy::current_dir;
-use super::prompts::{Prompts, can_ask};
 use super::{Authority, print_rows, progress};
 use crate::client::new_request_id;
+use crate::commands::prompts::{Prompts, can_ask};
 use crate::home::GlobalOptions;
 use crate::output::CliError;
 

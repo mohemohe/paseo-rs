@@ -227,6 +227,7 @@ Global options (accepted at any subcommand level):
 
 Subcommands (you can omit `agent` before `ls`, `run`, `import`, `send`, `wait`, `stop`, `inspect`, `logs`, `attach`, `archive` and `delete`, and `daemon` before `start`, `status`, `restart`, `reload` and `pair`):
 
+- `onboard [--listen <address> | --port <port>] [--relay | --no-relay] [--no-mcp] [--hostnames <hosts>] [--timeout <seconds>] [--voice ask|enable|disable]` saves these choices, starts the daemon of the local home and prints how to connect. `paseo-rs` without a command does the same
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
 - `daemon run`, `daemon restart [--timeout <seconds>]`, `daemon status`
 - `daemon pair [--relay]`

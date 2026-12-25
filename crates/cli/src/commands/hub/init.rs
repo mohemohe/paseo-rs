@@ -20,9 +20,9 @@ use tokio::time::{Instant, sleep};
 use super::api::{Organization, Resources};
 use super::credentials::{Credentials, Login, normalize_origin};
 use super::deploy::{TRIGGERS, current_dir};
-use super::prompts::{Prompts, can_ask};
 use super::{Authority, DEFAULT_ORIGIN, Daemon, authorize, connect_daemon, permission_name};
 use crate::client::{ClientError, new_request_id};
+use crate::commands::prompts::{Prompts, can_ask};
 use crate::home::{GlobalOptions, env_var_raw};
 use crate::output::CliError;
 

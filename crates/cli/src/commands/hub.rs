@@ -4,7 +4,6 @@ mod api;
 mod credentials;
 mod deploy;
 mod init;
-mod prompts;
 mod run;
 
 use std::io::{self, IsTerminal as _};
@@ -23,9 +22,9 @@ use crate::client::{ClientError, DaemonClient, new_request_id};
 use crate::home::{GlobalOptions, env_var_raw};
 use crate::output::{CliError, QuietId, print_output, print_table};
 
+use super::prompts::{Prompts, can_ask};
 use api::{Organization, Poll};
 use credentials::{Credentials, Login, normalize_origin};
-use prompts::{Prompts, can_ask};
 
 const DEFAULT_ORIGIN: &str = "https://hub.paseo.sh";
 const RESOLUTION: &str = "Hub origin precedence: command origin/--hub, PASEO_HUB_URL, active \

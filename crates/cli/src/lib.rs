@@ -8,6 +8,7 @@ mod hidden_input;
 mod home;
 mod output;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -22,7 +23,8 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run the CLI with the process arguments.
 pub fn run() -> ExitCode {
-    let matches = match commands::root_command().try_get_matches() {
+    let arguments = or_onboard(std::env::args_os().collect());
+    let matches = match commands::root_command().try_get_matches_from(arguments) {
         Ok(matches) => matches,
         Err(error) => {
             let _ = error.print();
@@ -72,6 +74,16 @@ pub fn run() -> ExitCode {
     exit_code
 }
 
+/// Without a command, the first thing to do is to set up.
+fn or_onboard(mut arguments: Vec<OsString>) -> Vec<OsString> {
+    let first = arguments.get(1).map(|first| first.to_string_lossy());
+    if first.is_none_or(|first| matches!(&*first, "--relay" | "--no-relay")) {
+        let at = arguments.len().min(1);
+        arguments.insert(at, "onboard".into());
+    }
+    arguments
+}
+
 async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     match matches.subcommand() {
         Some(("agent", submatches)) => commands::agent::run(submatches, global).await,
@@ -86,6 +98,7 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
         Some((name @ ("start" | "status" | "restart" | "reload" | "pair"), args)) => {
             commands::daemon::run_command(name, args, global).await
         }
+        Some(("onboard", m)) => commands::onboard::run(m, global).await,
         Some(("hub", m)) => commands::hub::run(m, global).await,
         Some(("permit", m)) => commands::permit::run(m, global).await,
         Some(("provider", m)) => commands::provider::run(m, global).await,
@@ -174,6 +187,24 @@ fn flag_at_any_level(matches: &ArgMatches, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_command_means_onboard() {
+        let given = |arguments: &[&str]| {
+            let arguments = arguments.iter().map(OsString::from).collect();
+            or_onboard(arguments)
+                .into_iter()
+                .map(|argument| argument.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(given(&["paseo-rs"]), ["paseo-rs", "onboard"]);
+        assert_eq!(
+            given(&["paseo-rs", "--no-relay"]),
+            ["paseo-rs", "onboard", "--no-relay"]
+        );
+        assert_eq!(given(&["paseo-rs", "--help"]), ["paseo-rs", "--help"]);
+        assert_eq!(given(&["paseo-rs", "ls"]), ["paseo-rs", "ls"]);
+    }
 
     #[test]
     fn default_output_is_table() -> Result<(), Box<dyn std::error::Error>> {
