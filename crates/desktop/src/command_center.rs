@@ -10,7 +10,7 @@ use crate::preferences::ThemeSetting;
 use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
-use crate::state::{HistoryEntry, Page, State, Workspace, select_agent};
+use crate::state::{HistoryEntry, Page, State, Workspace, select_agent, split_host_plugin};
 use crate::theme_variants::VARIANTS;
 use crate::{composer, plugin_shortcuts, sidebar_actions};
 use rune::{TextEdit, Tx};
@@ -565,9 +565,9 @@ fn actions(state: &State) -> Vec<CommandAction> {
             &["search files", "find open quick path"],
         );
     }
-    let location = plugin_shortcuts::location(state);
-    for snapshot in &state.plugin_runtime_snapshots {
+    for snapshot in state.window_plugins() {
         let plugin_id = &snapshot.plugin_id;
+        let location = state.plugin_location(plugin_id);
         let name = plugin_name(state, plugin_id);
         for item in &snapshot.command_center_items {
             let runs = |action: &String| plugin_shortcuts::can_run(state, plugin_id, action);
@@ -577,7 +577,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
                 continue;
             }
             list.push(CommandAction {
-                id: format!("{plugin_id}:{}", item.id),
+                id: format!("{}:{}", split_host_plugin(plugin_id).0, item.id),
                 label: item.title.clone(),
                 keywords: &[],
                 always_visible: true,
@@ -598,12 +598,9 @@ fn actions(state: &State) -> Vec<CommandAction> {
 
 /// What a plugin is called next to something it contributes.
 pub(crate) fn plugin_name<'a>(state: &'a State, plugin_id: &'a str) -> &'a str {
-    let mut plugins = state.plugins.iter();
-    plugins
-        .find(|plugin| plugin.id == plugin_id)
-        .map(|plugin| plugin.title.as_str())
-        .filter(|title| !title.is_empty())
-        .unwrap_or(plugin_id)
+    let name = state.plugin_name(plugin_id);
+    name.filter(|title| !title.is_empty())
+        .unwrap_or(split_host_plugin(plugin_id).0)
 }
 
 fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
@@ -797,7 +794,7 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
                 let sent = if let Some(action) = action {
                     plugin_shortcuts::run(state, plugin_id, action)
                 } else {
-                    let target = plugin_shortcuts::location(state);
+                    let target = state.plugin_location(plugin_id);
                     let command = crate::bridge::BridgeCommand::SelectPluginCommand {
                         plugin_id: plugin_id.clone(),
                         item_id: item_id.clone(),

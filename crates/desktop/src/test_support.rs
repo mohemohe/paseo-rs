@@ -67,6 +67,11 @@ pub fn enter_live_mode(state: &mut State) {
     state.enter_live_mode()
 }
 
+/// Restore and save the tab layouts in `path`.
+pub fn set_layout_store_path(state: &mut State, path: &std::path::Path) {
+    state.set_layout_store_path(path);
+}
+
 /// Return the selected agent's queue notice.
 pub fn selected_notice(state: &State) -> Option<&str> {
     crate::composer::selected_notice(state)

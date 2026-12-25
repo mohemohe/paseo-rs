@@ -13,7 +13,7 @@ use crate::bridge::BridgeCommand;
 use crate::explorer::ExplorerTab;
 use crate::plugin_panel::{SIDEBAR_POPOVER, SIDEBAR_VIEW};
 use crate::shortcuts::Stroke;
-use crate::state::{ActiveTab, Page, PluginRuntimeSnapshot, WorkspaceTab};
+use crate::state::{ActiveTab, Page, PluginRuntimeSnapshot, WorkspaceTab, split_host_plugin};
 
 /// What one plugin registered, in registration order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,7 +60,8 @@ fn bindings<'a>(
         keybindings,
     } = &plugin.shortcuts;
     keybindings.iter().filter_map(move |binding| {
-        let id = format!("plugin-{}/{}", plugin.plugin_id, binding.id);
+        let plugin_id = split_host_plugin(&plugin.plugin_id).0;
+        let id = format!("plugin-{plugin_id}/{}", binding.id);
         let action = actions.iter().find(|action| action.id == binding.action)?;
         let user = state.prefs.shortcut_overrides();
         let user = user.and_then(|overrides| overrides.get(&id));
@@ -84,24 +85,18 @@ fn bindings<'a>(
 }
 
 fn all_bindings(state: &State) -> impl Iterator<Item = PluginBinding<'_>> {
-    let plugins = state.plugin_runtime_snapshots.iter();
+    let plugins = state.window_plugins();
     plugins.flat_map(move |plugin| bindings(state, plugin))
 }
 
 pub(crate) fn sections(state: &State) -> Vec<PluginSection<'_>> {
-    let plugins = state.plugin_runtime_snapshots.iter();
-    let sections = plugins.map(|plugin| {
+    let sections = state.window_plugins().map(|plugin| {
         let actions = &plugin.shortcuts.actions;
         let mut rows: Vec<_> = bindings(state, plugin).collect();
         rows.sort_by_key(|row| actions.iter().position(|action| *action == *row.action));
-        let mut installed = state.plugins.iter();
-        let title = installed
-            .find(|installed| installed.id == plugin.plugin_id)
-            .map(|installed| installed.title.as_str())
-            .filter(|title| !title.is_empty());
         PluginSection {
             plugin_id: &plugin.plugin_id,
-            title: title.unwrap_or(&plugin.plugin_id),
+            title: crate::command_center::plugin_name(state, &plugin.plugin_id),
             rows,
         }
     });
@@ -267,7 +262,7 @@ fn takes(state: &State, plugin_id: &str, action: &str, surfaces: &[&NeutralUiTre
     let handles = |tree: &&NeutralUiTree| tree.shortcuts.handlers.contains(&action.id);
     state.is_connected()
         && (surfaces.iter().any(handles)
-            || (action.runs && available(&action.context, &location(state))))
+            || (action.runs && available(&action.context, &state.plugin_location(plugin_id))))
 }
 
 /// Runs the action for the screen beneath the command center.
@@ -294,7 +289,7 @@ fn ask(state: &mut State, plugin_id: &str, action: &str, surfaces: Vec<u64>) -> 
         plugin_id: plugin_id.to_owned(),
         action: action.to_owned(),
         surfaces,
-        target: location(state),
+        target: state.plugin_location(plugin_id),
     };
     let sent = state.bridge_commands.as_ref();
     state.is_connected() && sent.is_some_and(|commands| commands.send(command).is_ok())

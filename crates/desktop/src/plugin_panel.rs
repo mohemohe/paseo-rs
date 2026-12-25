@@ -147,6 +147,7 @@ const EVENT_POLL: Duration = Duration::from_millis(20);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(650);
 const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(900);
 
+#[derive(Clone)]
 pub(crate) enum PluginPanelCommand {
     TimelineRows(PluginRows),
     TransformTimeline(Box<crate::timeline_transform::TransformRequest>),
@@ -239,6 +240,7 @@ pub(crate) enum PluginPanelCommand {
 }
 
 /// A command center item with an `onSelect`, a slash command, or an action.
+#[derive(Clone)]
 pub(crate) enum PluginCommandRef {
     Item(String),
     Slash {

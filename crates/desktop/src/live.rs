@@ -1457,7 +1457,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 workspace_id,
                 server_id,
             } => {
-                if crate::state::host_id(state) == Some(server_id.as_str())
+                if crate::state::displayed_host(state) == Some(server_id.as_str())
                     && state.plugin_allowed(&plugin_id)
                     && state.workspaces.iter().any(|ws| ws.id == workspace_id)
                     && let Some(url) = crate::browser::validated_url(&url)
@@ -1515,7 +1515,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::PluginComposerCall(call) => {
-                if state.plugin_allowed(&call.plugin_id) {
+                if !state.plugin_on_display(&call.plugin_id) {
+                    let error = "The plugin's host is not displayed.";
+                    let error = paseo_plugin_ui::HostCallError::new(error);
+                    call.reply.complete(Err(error));
+                } else if state.plugin_allowed(&call.plugin_id) {
                     crate::plugin_composers::run(state, tx, *call);
                 }
             }

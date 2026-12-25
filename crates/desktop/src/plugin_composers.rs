@@ -284,6 +284,8 @@ pub(crate) fn run(state: &mut State, tx: &mut Tx, call: PluginComposerCall) {
         request: PluginComposerRequest { composer, command },
         reply,
     } = call;
+    // Attachments name the plugin as its host does.
+    let plugin_id = crate::state::split_host_plugin(&plugin_id).0;
     let done = match command {
         Command::SetIsolation { .. }
         | Command::SetBaseRef { .. }
@@ -296,7 +298,7 @@ pub(crate) fn run(state: &mut State, tx: &mut Tx, call: PluginComposerCall) {
                     Err(LOCKED.into())
                 } else {
                     let Some(done) =
-                        change_composer(state, tx, &plugin_id, &key, command, reply.clone())
+                        change_composer(state, tx, plugin_id, &key, command, reply.clone())
                     else {
                         return;
                     };

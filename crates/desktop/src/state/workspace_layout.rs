@@ -152,7 +152,8 @@ impl TabId {
                 agent_id,
             }) => Some(Self::Panel {
                 agent_id: agent_id.clone(),
-                plugin_id: plugin_id.clone(),
+                // The layout is the host's already.
+                plugin_id: super::split_host_plugin(plugin_id).0.to_owned(),
                 panel_id: panel_id.clone(),
             }),
             WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id }) => {
@@ -359,6 +360,7 @@ impl State {
             return false;
         }
         let fallback_host = super::displayed_host_id(self);
+        let plugin_host = self.active_host.clone();
         let mut restored_hosts = BTreeSet::new();
         let Some(store) = &mut self.layout.store else {
             return false;
@@ -396,6 +398,12 @@ impl State {
                         .entry(browser_id.clone())
                         .or_insert_with(paseo_client::new_request_id)
                         .clone();
+                }
+                if let WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { plugin_id, .. }) =
+                    &mut slot
+                    && let Some(host) = &plugin_host
+                {
+                    *plugin_id = super::host_plugin_id(host, plugin_id);
                 }
                 slot
             };

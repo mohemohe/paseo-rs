@@ -8147,7 +8147,7 @@ async fn run_connected(
     }
 
     let _ = control_commands.try_send(ControlCommand::LoadPluginSettings);
-    let mut plugin_panels = match PluginPanelSupervisor::spawn(
+    let plugin_panels = match PluginPanelSupervisor::spawn(
         control_commands.clone(),
         events.clone(),
         waker.clone(),
@@ -8341,7 +8341,7 @@ async fn run_connected(
     let mcp_requests = mcp_server.iter().flat_map(mcp_server::Follow::requests);
     for message in initial_requests.into_iter().chain(mcp_requests).flatten() {
         if let Err(error) = events_client.send(message).await {
-            if let Some(mut supervisor) = plugin_panels.take() {
+            if let Some(mut supervisor) = plugin_panels {
                 supervisor.shutdown(Duration::from_secs(1));
             }
             control_task.abort();
@@ -8368,6 +8368,8 @@ async fn run_connected(
         waker.clone(),
     );
     let mut plugin_hosts = plugin_hosts::PluginHosts::new(
+        plugin_panels,
+        host.clone(),
         checkout_connector.clone(),
         cache.role,
         events.clone(),
@@ -8439,10 +8441,8 @@ async fn run_connected(
                                 }
                             }
                             ManagerEvent::Status(payload) => {
-                                if let Some(command) = plugin_settings_changed_command(&payload)
-                                    && let Some(supervisor) = &plugin_panels
-                                {
-                                    supervisor.send(command);
+                                if let Some(command) = plugin_settings_changed_command(&payload) {
+                                    plugin_hosts.send_own(command);
                                 }
                                 if payload.status == "daemon_config_changed"
                                     && let Some(config) = payload.fields.get("config")
@@ -8633,9 +8633,8 @@ async fn run_connected(
                                         // `ManagerEvent::Status` instead.
                                         if host.is_none()
                                             && let Some(command) = plugin_settings_changed_command(payload)
-                                            && let Some(supervisor) = &plugin_panels
                                         {
-                                            supervisor.send(command);
+                                            plugin_hosts.send_own(command);
                                         }
                                         if payload.status == "daemon_config_changed"
                                             && let Some(config) = payload.fields.get("config")
@@ -8779,7 +8778,7 @@ async fn run_connected(
                                     }
                                 }
                                 live.request_visible_history(viewed, &timeline_commands, &mut directory, events, waker);
-                                tell_plugins(&directory, plugin_panels.as_ref(), !streamed);
+                                tell_plugins(&directory, &mut plugin_hosts, !streamed);
                             }
                             // A retry or timeout may have retired the request. A late
                             // error belongs to the retired probe or file search.
@@ -9143,25 +9142,17 @@ async fn run_connected(
                                         .into_iter()
                                         .map(plugin_installation)
                                         .collect::<Vec<_>>();
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::PluginsReplaced(
-                                            plugins.clone(),
-                                        ));
-                                    }
+                                    plugin_hosts.send_own(PluginPanelCommand::PluginsReplaced(plugins.clone()));
                                     if !emit(events, waker, BridgeEvent::PluginList { plugins }) {
                                         break 'connected LoopExit::Shutdown;
                                     }
                                 }
                             }
                             Some(ControlEvent::PluginCatalogLoaded { plugins }) => {
-                                if let Some(supervisor) = &plugin_panels {
-                                    supervisor.send(PluginPanelCommand::CatalogLoaded(plugins));
-                                }
+                                plugin_hosts.send_own(PluginPanelCommand::CatalogLoaded(plugins));
                             }
                             Some(ControlEvent::PluginCatalogFailed { code, message }) => {
-                                if let Some(supervisor) = &plugin_panels {
-                                    supervisor.send(PluginPanelCommand::CatalogFailed { code, message });
-                                }
+                                plugin_hosts.send_own(PluginPanelCommand::CatalogFailed { code, message });
                             }
                             Some(ControlEvent::PluginListFailed { code, message }) => {
                                 initial_plugin_sync = None;
@@ -9182,13 +9173,11 @@ async fn run_connected(
                                 action,
                                 outcome,
                             }) => {
-                                if let Some(supervisor) = &plugin_panels {
-                                    supervisor.send(PluginPanelCommand::PluginActionFinished {
-                                        plugin_id: plugin_id.clone(),
-                                        action,
-                                        outcome: outcome.clone(),
-                                    });
-                                }
+                                plugin_hosts.send_own(PluginPanelCommand::PluginActionFinished {
+                                    plugin_id: plugin_id.clone(),
+                                    action,
+                                    outcome: outcome.clone(),
+                                });
                                 if !emit(
                                     events,
                                     waker,
@@ -9240,7 +9229,7 @@ async fn run_connected(
                                     | BridgeEvent::AgentCreateFailed { workspace_id, draft_id, .. }
                                         if directory.creating.remove(&(workspace_id.clone(), draft_id.clone())).is_some() =>
                                     {
-                                        show_creation(&mut directory, plugin_panels.as_ref(), events, waker);
+                                        show_creation(&mut directory, &mut plugin_hosts, events, waker);
                                     }
                                     _ => {}
                                 }
@@ -9626,7 +9615,7 @@ async fn run_connected(
                                     if !directory_members(&directory).any(|(workspace, _)| workspace == request.workspace_id) {
                                         let draft = (request.workspace_id.clone(), request.draft_id.clone());
                                         directory.creating.insert(draft, crate::locale_time::iso8601_now());
-                                        show_creation(&mut directory, plugin_panels.as_ref(), events, waker);
+                                        show_creation(&mut directory, &mut plugin_hosts, events, waker);
                                     }
                                     queue_composer_command(
                                         lang.get(),
@@ -9817,8 +9806,8 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::SetPluginApprovals { server_id, allowed, bypass }) => {
-                                    if server_id == checkout_connector.manager_id && let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
+                                    if server_id == checkout_connector.manager_id {
+                                        plugin_hosts.send_own(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
                                     }
                                 }
                                 Ok(BridgeCommand::RunHostPlugins(wanted)) => plugin_hosts.sync(wanted),
@@ -9916,34 +9905,24 @@ async fn run_connected(
                                     );
                                 }
                                 Ok(BridgeCommand::PluginCompact(compact)) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::CompactChanged(compact));
-                                    }
+                                    plugin_hosts.show(PluginPanelCommand::CompactChanged(compact));
                                 }
                                 Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen, hidden_items, sidebar_view }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::NavigationChanged {
+                                    plugin_hosts.show(PluginPanelCommand::NavigationChanged {
                                             sidebar_visible,
                                             current_screen,
                                             hidden_items,
                                             sidebar_view,
                                         });
-                                    }
                                 }
                                 Ok(BridgeCommand::PluginTimelineRows(rows)) => {
                                     plugin_hosts.show_rows(rows.clone());
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::TimelineRows(rows));
-                                    }
+                                    plugin_hosts.send_own(PluginPanelCommand::TimelineRows(rows));
                                 }
                                 Ok(BridgeCommand::TransformTimeline(request)) => {
                                     let server_id = request.server_id.clone();
                                     let command = PluginPanelCommand::TransformTimeline(request);
-                                    if plugin_hosts.runs(&server_id) {
-                                        plugin_hosts.send(&server_id, command);
-                                    } else if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(command);
-                                    }
+                                    plugin_hosts.send(Some(&server_id), command);
                                 }
                                 Ok(BridgeCommand::PluginWorkspaceInput {
                                     theme,
@@ -9955,15 +9934,13 @@ async fn run_connected(
                                     // The UI replays this selection on reconnect and directory changes,
                                     // including workspaces without a selected agent or plugin panel.
                                     sidebar.select_checkout(directory.workspaces.get(&workspace_id));
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                    plugin_hosts.show(PluginPanelCommand::WorkspaceChanged {
                                             theme,
                                             host_label,
                                             workspace_id,
                                             workspace_name,
                                             open_panels,
                                         });
-                                    }
                                 }
                                 Ok(BridgeCommand::DispatchPluginUiEvent {
                                     plugin_id,
@@ -9972,90 +9949,58 @@ async fn run_connected(
                                     handler_id,
                                     payload,
                                 }) => {
-                                    let (plugin, host) = crate::state::split_host_plugin(&plugin_id);
-                                    let command = PluginPanelCommand::DispatchUiEvent {
-                                        plugin_id: plugin.to_owned(),
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::DispatchUiEvent {
+                                        plugin_id,
                                         panel_id,
                                         revision,
                                         handler_id,
                                         payload,
-                                    };
-                                    if let Some(host) = host {
-                                        plugin_hosts.send(host, command);
-                                    } else if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(command);
-                                    }
+                                    });
                                 }
                                 Ok(BridgeCommand::RunPluginSlashCommand { plugin_id, name, args, target }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        let command = PluginCommandRef::Slash { name, args };
-                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
-                                    }
+                                    let command = PluginCommandRef::Slash { name, args };
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RunCommand { plugin_id, command, target });
                                 }
                                 Ok(BridgeCommand::OpenPluginNotification { plugin_id, opened }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::OpenNotification { plugin_id, opened });
-                                    }
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::OpenNotification { plugin_id, opened });
                                 }
                                 Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id, target }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        let command = PluginCommandRef::Item(item_id);
-                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
-                                    }
+                                    let command = PluginCommandRef::Item(item_id);
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RunCommand { plugin_id, command, target });
                                 }
                                 Ok(BridgeCommand::RunPluginAction { run_id, plugin_id, action, surfaces, target }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        let command = PluginCommandRef::Action { run_id, id: action, surfaces };
-                                        supervisor.send(PluginPanelCommand::RunCommand { plugin_id, command, target });
-                                    }
+                                    let command = PluginCommandRef::Action { run_id, id: action, surfaces };
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RunCommand { plugin_id, command, target });
                                 }
                                 Ok(BridgeCommand::PressPluginComposerPill {
                                     plugin_id,
                                     pill_key,
                                     path,
                                 }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::PressComposerPill {
-                                            plugin_id,
-                                            pill_key,
-                                            path,
-                                        });
-                                    }
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::PressComposerPill {
+                                        plugin_id,
+                                        pill_key,
+                                        path,
+                                    });
                                 }
                                 Ok(BridgeCommand::PluginFilePanels(mounts)) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::FilePanelsChanged(mounts));
-                                    }
+                                    plugin_hosts.show(PluginPanelCommand::FilePanelsChanged(mounts));
                                 }
                                 Ok(BridgeCommand::PluginPanelTabClosed { plugin_id, tab }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        let command = PluginPanelCommand::PanelTabClosed { plugin_id, tab };
-                                        supervisor.send(command);
-                                    }
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::PanelTabClosed { plugin_id, tab });
                                 }
                                 Ok(BridgeCommand::ClosePluginSidebarPopover(plugin_id)) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        let command = PluginPanelCommand::CloseSidebarPopover { plugin_id };
-                                        supervisor.send(command);
-                                    }
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::CloseSidebarPopover { plugin_id });
                                 }
                                 Ok(BridgeCommand::PluginHtmlFrame { plugin_id, frame, event }) => {
-                                    let (plugin, host) = crate::state::split_host_plugin(&plugin_id);
-                                    let command = PluginPanelCommand::HtmlFrame {
-                                        plugin_id: plugin.to_owned(),
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::HtmlFrame {
+                                        plugin_id,
                                         frame,
                                         event,
-                                    };
-                                    if let Some(host) = host {
-                                        plugin_hosts.send(host, command);
-                                    } else if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(command);
-                                    }
+                                    });
                                 }
                                 Ok(BridgeCommand::PluginComposer(mount)) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::ComposerChanged(mount));
-                                    }
+                                    plugin_hosts.show(PluginPanelCommand::ComposerChanged(mount));
                                 }
                                 Ok(BridgeCommand::WatchSetup(reply)) => {
                                     directory.setup_reply = Some(reply);
@@ -10840,9 +10785,7 @@ async fn run_connected(
         }
         cache.labels.insert(directory.server_id, labels.replica);
     }
-    if let Some(mut supervisor) = plugin_panels.take() {
-        supervisor.shutdown(Duration::from_secs(1));
-    }
+    plugin_hosts.shutdown();
     if let Some(task) = manager_hosts_task {
         task.abort();
     }
@@ -15247,7 +15190,7 @@ fn emit_directory(
 /// Shows that an agent is being created in a workspace, or no longer is.
 fn show_creation(
     directory: &mut DirectoryState,
-    plugins: Option<&PluginPanelSupervisor>,
+    plugins: &mut plugin_hosts::PluginHosts,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) {
@@ -15260,13 +15203,13 @@ fn show_creation(
 /// Tells plugins which workspaces and agents there are, and with `entities` what they look like.
 fn tell_plugins(
     directory: &DirectoryState,
-    plugins: Option<&PluginPanelSupervisor>,
+    plugins: &mut plugin_hosts::PluginHosts,
     entities: bool,
 ) {
-    let Some(plugins) = plugins.filter(|_| directory.ready()) else {
+    if !directory.ready() {
         return;
-    };
-    plugins.send(PluginPanelCommand::DirectoryChanged {
+    }
+    plugins.show(PluginPanelCommand::DirectoryChanged {
         panel_workspaces: directory_members(directory)
             .map(|(workspace, agent)| (agent.id.clone(), workspace))
             .collect(),

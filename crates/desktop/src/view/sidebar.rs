@@ -30,11 +30,11 @@ use crate::sidebar_model::{
 };
 use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
 use crate::sidebar_project_menu as project_menu;
-use crate::state::update_settings;
 use crate::state::{
     ConnectionStatus, Page, ShellMenu, State, Workspace, WorkspaceKind, open_settings,
     set_open_menu, toggle_sidebar,
 };
+use crate::state::{split_host_plugin, update_settings};
 use crate::theme::{Theme, metrics, type_scale};
 use crate::{icons, sidebar_archive as archive, sidebar_labels, sidebar_rows};
 
@@ -256,7 +256,7 @@ enum NavSource<'a> {
 pub(super) fn nav_items(state: &State) -> Vec<NavItem<'_>> {
     // Without a stored order, follow installation order. Within a plugin its `addSidebarItem`
     // rows lead, each kind in registration order.
-    let legacy = state.plugin_runtime_snapshots.iter().flat_map(|plugin| {
+    let legacy = state.window_plugins().flat_map(|plugin| {
         plugin.sidebar_items.iter().map(|item| {
             let source = NavSource::Legacy(item);
             (plugin.plugin_id.as_str(), &item.id, &item.title, source)
@@ -265,7 +265,7 @@ pub(super) fn nav_items(state: &State) -> Vec<NavItem<'_>> {
     let panels = state
         .plugin_surfaces
         .iter()
-        .filter(|panel| panel.location == "sidebar")
+        .filter(|panel| panel.location == "sidebar" && state.plugin_in_window(&panel.plugin_id))
         .map(|panel| {
             let source = NavSource::Panel(panel);
             (
@@ -291,7 +291,7 @@ pub(super) fn footer_items(state: &State) -> Vec<NavItem<'_>> {
             matches!(
                 panel.location.as_str(),
                 "sidebarFooter" | "sidebarFooterIcon"
-            )
+            ) && state.plugin_in_window(&panel.plugin_id)
         })
         .map(|panel| {
             let source = NavSource::Panel(panel);
@@ -336,7 +336,7 @@ fn arrange<'a>(
 ) -> Vec<NavItem<'a>> {
     let mut items: Vec<_> = items
         .map(|(plugin_id, id, title, source)| {
-            let key = format!("plugin:{plugin_id}:{id}");
+            let key = format!("plugin:{}:{id}", split_host_plugin(plugin_id).0);
             let visible = stored
                 .iter()
                 .find(|item| item.key == key)
@@ -352,7 +352,7 @@ fn arrange<'a>(
         .collect();
     items.sort_by_key(|item| {
         let place = stored.iter().position(|stored| stored.key == item.key);
-        let installed = state.plugins.iter().position(|p| p.id == item.plugin_id);
+        let installed = state.plugin_place(item.plugin_id);
         (place.unwrap_or(usize::MAX), installed)
     });
     items
@@ -717,7 +717,7 @@ fn show_page(state: &State, t: &Theme) -> Vec<MenuEntry> {
     entries.push(MenuEntry::Separator);
     let plugin_items: Vec<_> = plugin_row_badges(state)
         .map(|(plugin, badge)| {
-            let key = format!("{plugin}/{}", badge.item.id);
+            let key = format!("{}/{}", split_host_plugin(plugin).0, badge.item.id);
             MenuEntry::item(
                 MenuItem::new(badge.item.title.clone())
                     .key(format!(
@@ -1586,11 +1586,10 @@ fn plugin_row_badges(
     state: &State,
 ) -> impl Iterator<Item = (&str, &crate::state::PluginRowBadgeSnapshot)> {
     let mut plugins: Vec<_> = state
-        .plugin_runtime_snapshots
-        .iter()
+        .workspace_plugins()
         .filter(|plugin| !plugin.row_badges.is_empty())
         .collect();
-    plugins.sort_by_key(|plugin| state.plugins.iter().position(|p| p.id == plugin.plugin_id));
+    plugins.sort_by_key(|plugin| state.plugin_place(&plugin.plugin_id));
     plugins.into_iter().flat_map(|plugin| {
         let id = plugin.plugin_id.as_str();
         plugin.row_badges.iter().map(move |badge| (id, badge))
@@ -1761,10 +1760,10 @@ fn meta_row(
                 .children(chips),
         );
     }
-    // Plugins run for the managing host, so only its rows carry their badges.
-    if crate::state::host_id(state).is_none_or(|manager| manager == host) {
+    // Only the plugins of the displayed host know its workspaces.
+    if crate::state::displayed_host(state).is_none_or(|displayed| displayed == host) {
         for (plugin, badge) in plugin_row_badges(state) {
-            let key = format!("{plugin}/{}", badge.item.id);
+            let key = format!("{}/{}", split_host_plugin(plugin).0, badge.item.id);
             if state.settings.plugin_row_badge_visible(&key)
                 && let Some(tree) = badge.trees.get(&workspace.id)
             {

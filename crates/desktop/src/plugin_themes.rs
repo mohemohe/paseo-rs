@@ -12,7 +12,9 @@ use rune::color::{hex, srgb_decode, srgb_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::preferences::ThemeSetting;
-use crate::state::{PluginInstallation, PluginStatus, State, host_id, update_settings};
+use crate::state::{
+    PluginInstallation, PluginStatus, State, host_id, split_host_plugin, update_settings,
+};
 use crate::theme::{Palette, Theme, built_in};
 
 /// A contributed theme as the settings keep it, so a start can paint it before any plugin has
@@ -39,7 +41,7 @@ pub(crate) fn options(state: &State) -> Vec<PluginThemeSnapshot> {
     let Some(server_id) = host_id(state) else {
         return Vec::new();
     };
-    let plugins = state.plugin_runtime_snapshots.iter();
+    let plugins = state.plugins_on(server_id);
     let themes = plugins.flat_map(|plugin| {
         let own = plugin.themes.iter().flatten();
         own.map(|theme| PluginThemeSnapshot {
@@ -89,7 +91,8 @@ pub(crate) fn reconcile(state: &mut State, listed: bool) {
     if listed {
         // The clients of the plugins that were removed or turned off stop a little later.
         for plugin in &mut state.plugin_runtime_snapshots {
-            if !is_on(&state.plugins, &plugin.plugin_id) {
+            let own = split_host_plugin(&plugin.plugin_id).1.is_none();
+            if own && !is_on(&state.plugins, &plugin.plugin_id) {
                 plugin.themes = None;
             }
         }

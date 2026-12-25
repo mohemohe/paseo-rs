@@ -2663,7 +2663,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
                 .child(crate::plugin_view::render_panel_tree(
                     state,
                     tree,
-                    &state.plugin_id_on(&key.server, &key.plugin),
+                    &plugin.plugin_id,
                     &crate::plugin_view::PluginPalette::new(t),
                     &format!("{path}-plugin"),
                 ))
@@ -2690,10 +2690,8 @@ fn plugin_row_input<'a>(
     let server = session
         .server_id
         .or_else(|| crate::state::displayed_host(state))?;
-    let plugin = state
-        .plugins_on(server)
-        .iter()
-        .find(|p| p.plugin_id == item.plugin_id)?;
+    let id = state.plugin_id_on(server, &item.plugin_id);
+    let plugin = state.plugins_on(server).find(|p| p.plugin_id == id)?;
     let key = crate::state::PluginRowKey {
         server: server.into(),
         agent: session.agent_id.into(),

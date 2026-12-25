@@ -23,7 +23,9 @@ use crate::composer::{
 };
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
-use crate::state::{ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, set_open_menu};
+use crate::state::{
+    ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, set_open_menu, split_host_plugin,
+};
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::view::ScrollBarExt;
 
@@ -1159,9 +1161,8 @@ fn attachment_icon<'a>(
     label: &str,
 ) -> Option<&'a paseo_plugin_ui::PluginIcon> {
     let mut sources = state
-        .plugin_runtime_snapshots
-        .iter()
-        .filter(|plugin| plugin.plugin_id == provider)
+        .workspace_plugins()
+        .filter(|plugin| split_host_plugin(&plugin.plugin_id).0 == provider)
         .flat_map(|plugin| &plugin.attachment_sources);
     let source = if let Some(id) = source_id {
         sources.find(|source| source.id == id)?
@@ -2020,15 +2021,13 @@ fn attach_menu(
                 }),
         );
     }
-    for plugin in &state.plugin_runtime_snapshots {
+    for plugin in state.workspace_plugins() {
+        let plugin_id = split_host_plugin(&plugin.plugin_id).0;
         for source in &plugin.attachment_sources {
-            let entry = Source::Plugin(plugin.plugin_id.clone(), Box::new(source.clone()));
+            let entry = Source::Plugin(plugin_id.to_owned(), Box::new(source.clone()));
             menu = menu.item(
                 MenuItem::new(trf(lang, "{0}を添付", &[&source.title]))
-                    .key(format!(
-                        "composer-attach-plugin-{}-{}",
-                        plugin.plugin_id, source.id
-                    ))
+                    .key(format!("composer-attach-plugin-{plugin_id}-{}", source.id))
                     .lead(attachment_glyph(
                         state,
                         source.icon.as_ref(),

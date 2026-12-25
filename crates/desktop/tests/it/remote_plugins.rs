@@ -1,4 +1,5 @@
-//! The plugins of a connected host draw rows in the conversations with its agents.
+//! The plugins of a connected host draw rows in the conversations with its agents, and what
+//! plugins add to the window while it is displayed.
 
 use crate::remote_agent_live::{
     WAIT, create_workspace_and_agent, pump_until, start_host, test_tokio,
@@ -33,7 +34,8 @@ export const greeting = defineRpc({
 });"#;
 
 /// Draws every prompt as a card that greets through the plugin's server when it is pressed.
-const CLIENT: &str = r#"import { useRpc } from "@getpaseo/plugin/client";
+const CLIENT: &str = r#"import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
+import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { Pressable, Text } from "react-native";
 import { z } from "zod";
@@ -48,7 +50,39 @@ function Card({ item, host }) {
   );
 }
 
+function Board({ workspaceId, host }) {
+  const name = useWorkspace(workspaceId, (workspace) => workspace.name);
+  const greet = useMutation({ mutationFn: useRpc(greeting) });
+  return (
+    <Pressable accessibilityLabel="Cheer" onPress={() => greet.mutate({ name })}>
+      <Text>{greet.data?.message ?? "Board of " + name + " on " + host.label}</Text>
+    </Pressable>
+  );
+}
+
 export default function contribute(client) {
+  client.addWorkspacePanel({
+    id: "board",
+    title: "Board",
+    icon: "Blocks",
+    context: "workspace",
+    locations: ["workspace"],
+    Component: Board,
+  });
+  client.addWorkspaceRowBadgeItem({
+    id: "mark",
+    title: "Mark",
+    icon: "Blocks",
+    Component: () => <Text>Peer mark</Text>,
+  });
+  client.addScreen({ id: "corner", title: "Corner", Component: () => <Text>The corner</Text> });
+  client.addSidebarHeaderItem({
+    id: "corner",
+    title: "Peer corner",
+    Component: ({ openScreen }) => (
+      <SidebarRow icon="Blocks" onPress={() => openScreen({ screenId: "corner" })} />
+    ),
+  });
   client.addTimelineRenderer({ kind: "card", version: 1, schema: z.string(), Component: Card });
   client.addTimelineTransformer({
     id: "cards",
@@ -81,8 +115,14 @@ fn write_peer(home: &Path, fake_claude: &Path) {
     std::fs::write(home.join("config.json"), config.to_string()).unwrap();
 }
 
+fn press(rt: &mut Runtime<State>, label: &str) {
+    let mut elements = rt.elements().into_iter();
+    let element = elements.find(|e| e.label.as_deref() == Some(label));
+    rt.click(&element.and_then(|e| e.key).unwrap());
+}
+
 #[test]
-fn a_hosts_plugins_draw_the_rows_of_its_agents() {
+fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
     let fake_claude = fake_claude::find().expect("the fake Claude is built");
     let tokio = test_tokio();
     let manager_home = tempfile::tempdir().unwrap();
@@ -107,6 +147,7 @@ fn a_hosts_plugins_draw_the_rows_of_its_agents() {
     .unwrap();
     let mut state = State::default();
     support::enter_live_mode(&mut state);
+    support::set_layout_store_path(&mut state, &manager_home.path().join("layout.json"));
     support::attach_bridge(&mut state, handle.commands.clone(), handle.events);
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
     let started = Instant::now();
@@ -179,13 +220,48 @@ fn a_hosts_plugins_draw_the_rows_of_its_agents() {
     pump_until(&mut rt, started, "the card", |rt| {
         shows(rt, "Card on Peer: Ada")
     });
-    let elements = rt.elements();
-    let card = elements
-        .iter()
-        .find(|e| e.label.as_deref() == Some("Greet"));
-    rt.click(card.unwrap().key.as_deref().unwrap());
+    press(&mut rt, "Greet");
     pump_until(&mut rt, started, "the peer's answer", |rt| {
         shows(rt, "Peer greets Ada")
+    });
+    assert!(rt.state.available_plugin_panels().is_empty());
+    assert!(!shows(&rt, "Peer corner"));
+
+    // On display, the peer's plugins have all their places in the window.
+    rt.update(|state, _| support::select_host(state, &server_id));
+    pump_until(&mut rt, started, "the peer's panels", |rt| {
+        !rt.state.available_plugin_panels().is_empty() && shows(rt, "Peer corner")
+    });
+    pump_until(&mut rt, started, "the peer's badge", |rt| {
+        shows(rt, "Peer mark")
+    });
+    let panel = rt.state.available_plugin_panels().remove(0);
+    assert_eq!(panel.title, "Board");
+    rt.update(|state, _| support::open_plugin_panel_tab(state, &panel.plugin_id, &panel.panel_id));
+    let workspace = rt.state.selected_workspace.clone();
+    let mut workspaces = rt.state.workspaces.iter();
+    let name = workspaces.find(|ws| ws.id == workspace).unwrap();
+    let name = name.name.clone();
+    pump_until(&mut rt, started, "the board", |rt| {
+        shows(rt, &format!("Board of {name} on Peer"))
+    });
+    press(&mut rt, "Cheer");
+    pump_until(&mut rt, started, "the peer's answer to the board", |rt| {
+        shows(rt, &format!("Peer greets {name}"))
+    });
+    // The tab comes back with the peer.
+    let manager = support::host_id(&rt.state).unwrap().to_owned();
+    rt.update(|state, _| support::select_host(state, &manager));
+    pump_until(&mut rt, started, "the manager", |rt| {
+        support::directory_loaded(&rt.state) && !shows(rt, "Peer corner")
+    });
+    rt.update(|state, _| support::select_host(state, &server_id));
+    pump_until(&mut rt, started, "the board again", |rt| {
+        shows(rt, &format!("Board of {name} on Peer"))
+    });
+    press(&mut rt, "Peer corner");
+    pump_until(&mut rt, started, "the peer's screen", |rt| {
+        shows(rt, "The corner")
     });
 
     handle

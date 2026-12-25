@@ -1,5 +1,6 @@
 //! Transient attachment search. A reply belongs to one open picker and one query only.
 use super::*;
+use crate::state::split_host_plugin;
 use paseo_plugin_ui::AttachmentSourceContribution;
 use paseo_protocol::{ForgeSearchItem, ForgeSearchRequest};
 use std::time::{Duration, Instant};
@@ -209,9 +210,10 @@ impl Resources {
                                 None => {
                                     meta.provider_label == source.title
                                         && !state
-                                            .plugin_runtime_snapshots
-                                            .iter()
-                                            .filter(|plugin| plugin.plugin_id == *id)
+                                            .workspace_plugins()
+                                            .filter(|plugin| {
+                                                split_host_plugin(&plugin.plugin_id).0 == id
+                                            })
                                             .flat_map(|plugin| &plugin.attachment_sources)
                                             .any(|other| {
                                                 other.title == source.title && other.id != source.id

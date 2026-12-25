@@ -1,11 +1,18 @@
-//! The client plugins of the hosts other than the manager.
+//! The client plugins of the manager and of the other hosts.
 //!
-//! The plugins of each host run on their own panel supervisor and connections. What they tell
-//! the UI passes [`told`], as the same plugin may run for several hosts.
+//! The plugins of each host run on their own panel supervisor and connections. What those of
+//! the other hosts tell the UI passes [`told`], as the same plugin may run for several hosts.
 use super::*;
-use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id};
+use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id, split_host_plugin};
 
 pub(super) struct PluginHosts {
+    /// Runs the plugins of the manager.
+    own: Option<PluginPanelSupervisor>,
+    /// The host on display, when it is not the manager. Its plugins draw around its workspaces.
+    displayed: Option<String>,
+    /// What the UI shows, which a host that joins has not heard of.
+    shown: Kept,
+    labels: BTreeMap<String, String>,
     hosts: BTreeMap<String, Host>,
     connector: ComposerConnector,
     role: crate::live::WindowRole,
@@ -22,12 +29,18 @@ struct Host {
 
 impl PluginHosts {
     pub(super) fn new(
+        own: Option<PluginPanelSupervisor>,
+        displayed: Option<String>,
         connector: ComposerConnector,
         role: crate::live::WindowRole,
         events: Sender<BridgeEvent>,
         waker: BridgeWaker,
     ) -> Self {
         Self {
+            own,
+            displayed,
+            shown: Kept::default(),
+            labels: BTreeMap::new(),
             hosts: BTreeMap::new(),
             connector,
             role,
@@ -40,6 +53,12 @@ impl PluginHosts {
     /// Runs the plugins of the hosts in `wanted`, and stops those of the others.
     pub(super) fn sync(&mut self, wanted: HostPluginsWanted) {
         self.hosts.retain(|id, _| wanted.approved.contains_key(id));
+        if self.labels != wanted.labels {
+            self.labels = wanted.labels;
+            if let Some(input) = self.shown.of(&WORKSPACE_INPUT) {
+                self.tell_all(&input);
+            }
+        }
         for (server_id, approved) in wanted.approved {
             let approvals = (approved, wanted.bypass);
             if let Some(host) = self.hosts.get_mut(&server_id) {
@@ -68,21 +87,154 @@ impl PluginHosts {
                 commands,
                 approvals,
             };
+            if self.displayed.as_ref() != Some(&server_id) {
+                // Their sidebar items are not shown, so they need not be drawn.
+                let _ = host.commands.send(PluginPanelCommand::NavigationChanged {
+                    current_screen: None,
+                    sidebar_visible: false,
+                    hidden_items: Default::default(),
+                    sidebar_view: Default::default(),
+                });
+            }
             host.approve();
             let rows = PluginPanelCommand::TimelineRows(self.rows.clone());
             let _ = host.commands.send(rows);
+            for command in self.shown.0.values() {
+                if let Some(command) = self.for_host(command, Some(&server_id)) {
+                    let _ = host.commands.send(command);
+                }
+            }
             self.hosts.insert(server_id, host);
         }
     }
 
-    pub(super) fn runs(&self, server_id: &str) -> bool {
-        self.hosts.contains_key(server_id)
+    pub(super) fn shutdown(&mut self) {
+        self.hosts.clear();
+        if let Some(mut own) = self.own.take() {
+            own.shutdown(Duration::from_secs(1));
+        }
     }
 
-    pub(super) fn send(&self, server_id: &str, command: PluginPanelCommand) {
-        if let Some(host) = self.hosts.get(server_id) {
-            let _ = host.commands.send(command);
+    /// Tells the plugins of the manager.
+    pub(super) fn send_own(&self, command: PluginPanelCommand) {
+        if let Some(own) = &self.own {
+            own.send(command);
         }
+    }
+
+    /// Tells the plugins of `server_id`, or of the manager.
+    pub(super) fn send(&self, server_id: Option<&str>, command: PluginPanelCommand) {
+        match server_id.and_then(|id| self.hosts.get(id)) {
+            Some(host) => {
+                let _ = host.commands.send(command);
+            }
+            None if server_id.is_none_or(|id| id.is_empty() || id == self.connector.manager_id) => {
+                self.send_own(command);
+            }
+            None => {}
+        }
+    }
+
+    /// Tells the plugin that has `id` in the window.
+    pub(super) fn send_to(&self, id: &str, command: impl FnOnce(String) -> PluginPanelCommand) {
+        let (plugin, server) = split_host_plugin(id);
+        self.send(server, command(plugin.to_owned()));
+    }
+
+    /// Tells the plugins what the UI shows: those of the displayed host all of it, and the
+    /// others what is not about its workspaces.
+    pub(super) fn show(&mut self, command: PluginPanelCommand) {
+        let of_workspaces = matches!(
+            command,
+            PluginPanelCommand::DirectoryChanged { .. }
+                | PluginPanelCommand::ComposerChanged(_)
+                | PluginPanelCommand::FilePanelsChanged(_)
+        );
+        if of_workspaces && self.displayed.is_none() {
+            return self.send_own(command);
+        }
+        self.tell_all(&command);
+        self.shown.note(command);
+    }
+
+    fn tell_all(&self, command: &PluginPanelCommand) {
+        if let Some(command) = self.for_host(command, None) {
+            self.send_own(command);
+        }
+        for (id, host) in &self.hosts {
+            if let Some(command) = self.for_host(command, Some(id)) {
+                let _ = host.commands.send(command);
+            }
+        }
+    }
+
+    /// What the plugins of `host` hear of what the UI shows, under their own ids.
+    fn for_host(
+        &self,
+        command: &PluginPanelCommand,
+        host: Option<&str>,
+    ) -> Option<PluginPanelCommand> {
+        use PluginPanelCommand as Command;
+        let displayed = host == self.displayed.as_deref();
+        let own = |id: &str| {
+            let (plugin, server) = split_host_plugin(id);
+            (server == host).then(|| plugin.to_owned())
+        };
+        let mut command = command.clone();
+        match &mut command {
+            Command::CompactChanged(_) => {}
+            Command::NavigationChanged {
+                current_screen,
+                sidebar_visible,
+                sidebar_view,
+                ..
+            } => {
+                *current_screen = current_screen.take().and_then(|mut screen| {
+                    screen.plugin_id = own(&screen.plugin_id)?;
+                    Some(screen)
+                });
+                if host.is_some() {
+                    // Only the manager's plugins stand in for the workspace list.
+                    *sidebar_view = Default::default();
+                    *sidebar_visible &= displayed;
+                }
+            }
+            Command::WorkspaceChanged {
+                host_label,
+                workspace_id,
+                workspace_name,
+                open_panels,
+                ..
+            } => {
+                let panels = std::mem::take(open_panels).into_iter();
+                let panels = panels.filter(|(_, _, place)| displayed || place == "settings");
+                *open_panels = panels
+                    .filter_map(|(plugin, target, place)| Some((own(&plugin)?, target, place)))
+                    .collect();
+                if !displayed {
+                    let id = host.unwrap_or(&self.connector.manager_id);
+                    *host_label = self.labels.get(id).cloned().unwrap_or_default();
+                    workspace_id.clear();
+                    workspace_name.clear();
+                }
+            }
+            _ if !displayed => return None,
+            Command::ComposerChanged(mount) => {
+                for open in [&mut mount.popover, &mut mount.menu] {
+                    *open = open
+                        .take()
+                        .and_then(|(plugin, surface)| Some((own(&plugin)?, surface)));
+                }
+            }
+            Command::FilePanelsChanged(mounts) => {
+                mounts.panels.retain_mut(|panel| {
+                    let id = own(&panel.plugin_id);
+                    id.map(|id| panel.plugin_id = id).is_some()
+                });
+            }
+            _ => {}
+        }
+        Some(command)
     }
 
     pub(super) fn show_rows(&mut self, rows: crate::state::PluginRows) {
@@ -136,8 +288,7 @@ fn told(
     (sender, Arc::new(hand_on))
 }
 
-/// What another host's plugins may tell the UI: they draw rows of its agents and act for them,
-/// but have no place of their own in the window.
+/// What another host's plugins may tell the UI, under the ids they have in the window.
 fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
     let update = |update| BridgeEvent::HostPlugins {
         server_id: server_id.to_owned(),
@@ -162,12 +313,63 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             frame,
             text,
         },
-        BridgeEvent::PluginComposerCall(call) => {
-            let error = HostCallError::new("Composers are unavailable");
-            call.reply.complete(Err(error));
-            return None;
+        BridgeEvent::PluginComposerCall(mut call) => {
+            call.plugin_id = host_plugin_id(server_id, &call.plugin_id);
+            BridgeEvent::PluginComposerCall(call)
         }
+        BridgeEvent::PluginComposer(mut event) => {
+            if let crate::plugin_composer::PluginComposerEvent::Popover { plugin_id, .. } =
+                &mut event
+            {
+                *plugin_id = host_plugin_id(server_id, plugin_id);
+            }
+            BridgeEvent::PluginComposer(event)
+        }
+        BridgeEvent::PluginFileTab(mut update) => {
+            update.plugin_id = host_plugin_id(server_id, &update.plugin_id);
+            BridgeEvent::PluginFileTab(update)
+        }
+        BridgeEvent::OpenPluginScreen(mut route) => {
+            route.plugin_id = host_plugin_id(server_id, &route.plugin_id);
+            BridgeEvent::OpenPluginScreen(route)
+        }
+        BridgeEvent::PluginNotificationOpened {
+            plugin_id,
+            notification_id,
+            handled,
+        } => BridgeEvent::PluginNotificationOpened {
+            plugin_id: host_plugin_id(server_id, &plugin_id),
+            notification_id,
+            handled,
+        },
+        BridgeEvent::OpenPluginPanel {
+            plugin_id,
+            panel_id,
+            workspace_id,
+            agent_id,
+            agent_panel,
+            location,
+        } => BridgeEvent::OpenPluginPanel {
+            plugin_id: host_plugin_id(server_id, &plugin_id),
+            panel_id,
+            workspace_id,
+            agent_id,
+            agent_panel,
+            location,
+        },
+        BridgeEvent::OpenPluginBrowser {
+            plugin_id,
+            url,
+            workspace_id,
+            server_id: target,
+        } => BridgeEvent::OpenPluginBrowser {
+            plugin_id: host_plugin_id(server_id, &plugin_id),
+            url,
+            workspace_id,
+            server_id: target,
+        },
         event @ (BridgeEvent::TimelineTransformed(_)
+        | BridgeEvent::PluginActionDeclined(_)
         | BridgeEvent::OpenPluginUrl(_)
         | BridgeEvent::OpenPluginAgent { .. }
         | BridgeEvent::OpenPluginWorkspace { .. }) => event,
@@ -175,35 +377,44 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
     })
 }
 
-/// What a supervisor has to hear again when the host's connection comes back.
+const WORKSPACE_INPUT: u8 = 4;
+
+/// The last command of each kind that tells a state, which a supervisor has to hear again when
+/// it starts late or anew.
 #[derive(Default)]
-struct Kept {
-    approvals: (BTreeSet<String>, bool),
-    rows: crate::state::PluginRows,
-}
+struct Kept(BTreeMap<u8, PluginPanelCommand>);
 
 impl Kept {
-    fn note(&mut self, command: &PluginPanelCommand) {
-        match command {
-            PluginPanelCommand::SetPluginApprovals { allowed, bypass } => {
-                self.approvals = (allowed.clone(), *bypass);
-            }
-            PluginPanelCommand::TimelineRows(rows) => self.rows = rows.clone(),
-            _ => {}
+    fn of(&self, kind: &u8) -> Option<PluginPanelCommand> {
+        self.0.get(kind).cloned()
+    }
+
+    fn note(&mut self, mut command: PluginPanelCommand) {
+        use PluginPanelCommand as Command;
+        let kind = match &command {
+            Command::NavigationChanged { .. } => 0,
+            Command::CompactChanged(_) => 1,
+            Command::SetPluginApprovals { .. } => 2,
+            Command::DirectoryChanged { .. } => 3,
+            Command::WorkspaceChanged { .. } => WORKSPACE_INPUT,
+            Command::ComposerChanged(_) => 5,
+            Command::FilePanelsChanged(_) => 6,
+            Command::TimelineRows(_) => 7,
+            _ => return,
+        };
+        if let Command::DirectoryChanged { entities, .. } = &mut command
+            && entities.is_none()
+            && let Some(Command::DirectoryChanged { entities: last, .. }) = self.0.get_mut(&kind)
+        {
+            *entities = last.take();
         }
+        self.0.insert(kind, command);
     }
 
     fn tell(&self, supervisor: &PluginPanelSupervisor) {
-        // Their sidebar items are not shown, so they need not be drawn.
-        supervisor.send(PluginPanelCommand::NavigationChanged {
-            current_screen: None,
-            sidebar_visible: false,
-            hidden_items: Default::default(),
-            sidebar_view: Default::default(),
-        });
-        let (allowed, bypass) = self.approvals.clone();
-        supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
-        supervisor.send(PluginPanelCommand::TimelineRows(self.rows.clone()));
+        for command in self.0.values() {
+            supervisor.send(command.clone());
+        }
     }
 }
 
@@ -285,7 +496,7 @@ async fn run(
             tokio::select! {
                 _ = &mut timer => break,
                 command = commands.recv() => match command {
-                    Some(command) => kept.note(&command),
+                    Some(command) => kept.note(command),
                     None => return,
                 },
             }
@@ -324,7 +535,7 @@ async fn serve(
                 let Some(command) = command else {
                     return (true, supervisor);
                 };
-                kept.note(&command);
+                kept.note(command.clone());
                 supervisor.send(command);
             }
             reply = replies.recv() => match reply {

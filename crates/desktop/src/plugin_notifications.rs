@@ -39,7 +39,7 @@ impl PluginNotificationTarget {
 
 /// The notification the user opened last, until something has come of it.
 pub(crate) struct OpenedNotification {
-    target: PluginNotificationTarget,
+    pub(crate) target: PluginNotificationTarget,
     /// When to stop waiting for the plugin. Set once its host is there.
     deadline: Option<Instant>,
     /// The handlers are running.
@@ -62,11 +62,13 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) -> bool {
     if opened.running || host.is_none() || !state.is_connected() {
         return false;
     }
-    let plugin_id = &opened.target.plugin_id;
-    // Only the plugins of the managing host run here.
-    let can_run = host == Some(opened.target.server_id.as_str())
-        && state.plugin_allowed(plugin_id)
-        && (state.plugins.is_empty() || crate::plugin_themes::is_on(&state.plugins, plugin_id));
+    let plugin_id = &state.plugin_id_on(&opened.target.server_id, &opened.target.plugin_id);
+    let on = if host == Some(opened.target.server_id.as_str()) {
+        state.plugins.is_empty() || crate::plugin_themes::is_on(&state.plugins, plugin_id)
+    } else {
+        state.runs_plugins_of(&opened.target.server_id)
+    };
+    let can_run = on && state.plugin_allowed(plugin_id);
     if can_run {
         let mut plugins = state.plugin_runtime_snapshots.iter();
         let started = plugins.any(|plugin| plugin.plugin_id == *plugin_id && plugin.started());
@@ -104,7 +106,7 @@ pub(crate) fn finished(state: &mut State, plugin_id: &str, notification_id: &str
     let opened = state.opened_plugin_notification.as_ref();
     if !opened.is_some_and(|opened| {
         opened.running
-            && opened.target.plugin_id == plugin_id
+            && state.plugin_id_on(&opened.target.server_id, &opened.target.plugin_id) == plugin_id
             && opened.target.notification_id == notification_id
     }) {
         return;
@@ -138,11 +140,11 @@ fn show_named_place(state: &mut State) {
             open_loaded_workspace(state, &server_id, &workspace_id, None);
         }
         Some(PluginNotificationOpen::Screen { screen_id, params })
-            if host_id(state) == Some(server_id.as_str()) =>
+            if host_id(state) == Some(server_id.as_str()) || state.runs_plugins_of(&server_id) =>
         {
             close_settings(state);
             state.open_plugin_screen(PluginScreenRoute {
-                plugin_id,
+                plugin_id: state.plugin_id_on(&server_id, &plugin_id),
                 screen_id,
                 sidebar_item: None,
                 params: params.unwrap_or_default(),

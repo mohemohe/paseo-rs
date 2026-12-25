@@ -4009,7 +4009,20 @@ impl State {
         };
         let bypass = self.prefs.plugin_approval_bypass();
         let approved = self.prefs.approved_plugin_ids(&server_id);
-        let allowed = |id: &String| bypass || approved.contains(id);
+        let of_hosts: BTreeMap<_, _> = self
+            .host_plugins
+            .hosts()
+            .map(|id| (id.to_owned(), self.prefs.approved_plugin_ids(id)))
+            .collect();
+        let allowed = |id: &String| {
+            let (plugin, host) = split_host_plugin(id);
+            bypass
+                || match host {
+                    // The tabs of a host that is not displayed stay until it is.
+                    Some(host) => of_hosts.get(host).is_none_or(|own| own.contains(plugin)),
+                    None => approved.contains(plugin),
+                }
+        };
         // A revoked plugin must also lose its open panels, including in inactive workspaces.
         self.plugin_runtime_details.retain(|id, _| allowed(id));
         self.plugin_surfaces
@@ -4403,6 +4416,11 @@ impl State {
         &mut self,
         snapshots: Vec<PluginRuntimeSnapshot>,
     ) {
+        self.replace_plugins_of(None, snapshots);
+    }
+
+    /// Takes what the plugins of the manager or of `host` draw now, under their ids in the window.
+    fn replace_plugins_of(&mut self, host: Option<&str>, snapshots: Vec<PluginRuntimeSnapshot>) {
         if self.live_mode {
             // A snapshot queued before a denial must not bring back a panel or pill.
             let mut snapshots = snapshots;
@@ -4410,10 +4428,14 @@ impl State {
                 snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
             }
             let previous = self.explorer_tab();
-            self.plugin_runtime_details
-                .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
+            if host.is_none() {
+                self.plugin_runtime_details
+                    .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
+            }
+            let others = |id: &str| split_host_plugin(id).1 != host;
             // Settings lists all non-settings panels. Keep navigation surfaces separate.
-            self.plugin_surfaces.clear();
+            self.plugin_surfaces
+                .retain(|panel| others(&panel.plugin_id));
             for plugin in &mut snapshots {
                 self.plugin_surfaces
                     .extend(plugin.panels.extract_if(.., |panel| {
@@ -4421,7 +4443,15 @@ impl State {
                             || crate::plugin_panel::is_sidebar(&panel.location)
                     }));
             }
-            self.plugin_runtime_snapshots = snapshots;
+            let mut rest = std::mem::take(&mut self.plugin_runtime_snapshots);
+            rest.retain(|plugin| others(&plugin.plugin_id));
+            if host.is_none() {
+                snapshots.append(&mut rest);
+                self.plugin_runtime_snapshots = snapshots;
+            } else {
+                rest.append(&mut snapshots);
+                self.plugin_runtime_snapshots = rest;
+            }
             crate::plugin_themes::reconcile(self, false);
             self.reconcile_plugin_pill();
             self.reconcile_file_panels();
@@ -4445,10 +4475,13 @@ impl State {
     /// queued or stale snapshot can never show (or accept presses on) another workspace's tree.
     fn retain_selected_workspace_plugin_panels(&mut self) {
         let selected = self.selected_workspace.as_str();
+        let displayed = self.active_host.as_deref();
         for plugin in &mut self.plugin_runtime_snapshots {
+            let displayed = split_host_plugin(&plugin.plugin_id).1 == displayed;
             plugin.panels.retain(|panel| {
                 panel.location == "settings"
-                    || (matches!(panel.location.as_str(), "workspace" | "explorer")
+                    || (displayed
+                        && matches!(panel.location.as_str(), "workspace" | "explorer")
                         && panel.workspace_id == selected)
             });
         }
@@ -6258,13 +6291,7 @@ impl State {
         }
         self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
             .map(PluginWorkspacePanelSnapshot::tab_title)
-            .or_else(|| {
-                self.plugins
-                    .iter()
-                    .find(|plugin| plugin.id == plugin_id)
-                    .map(|plugin| plugin.title.clone())
-            })
-            .unwrap_or_else(|| plugin_id.to_owned())
+            .unwrap_or_else(|| crate::command_center::plugin_name(self, plugin_id).to_owned())
     }
 
     pub(crate) fn available_editors(&self) -> impl Iterator<Item = &EditorTarget> {
@@ -9160,6 +9187,10 @@ pub(crate) fn open_requested_panel(
     location: &str,
 ) {
     if host_id(state).is_some() && !state.plugin_allowed(plugin_id) {
+        return;
+    }
+    if !state.plugin_on_display(plugin_id) {
+        eprintln!("Ignoring openPanel for {plugin_id}/{panel_id}: its host is not displayed");
         return;
     }
     // The legacy command helper implicitly operates on the selected workspace.

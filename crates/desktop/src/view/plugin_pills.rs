@@ -38,7 +38,7 @@ pub(super) fn append(
     layer: &mut Vec<El>,
     pills: &mut Vec<El>,
 ) {
-    for plugin in &state.plugin_runtime_snapshots {
+    for plugin in state.workspace_plugins() {
         for item in &plugin.composer.items {
             item_pills(state, plugin, item, agent, pane, t, layer, pills);
         }
@@ -57,7 +57,7 @@ pub(super) fn chat_footers(
     t: &Theme,
 ) -> Option<El> {
     let mut items = Vec::new();
-    for plugin in &state.plugin_runtime_snapshots {
+    for plugin in state.workspace_plugins() {
         let id = &plugin.plugin_id;
         for item in &plugin.composer.chat_footer_items {
             let surface = ComposerSurface::ChatFooter {
@@ -463,8 +463,8 @@ pub(super) type Button<'a> = (&'a PluginRuntimeSnapshot, &'a ComposerPillContrib
 /// The buttons of the workspace on screen for `agent`, or for its header, in the order the plugins
 /// registered them.
 fn buttons<'a>(state: &'a State, agent: Option<&str>) -> Vec<Button<'a>> {
-    let plugins = state.plugin_runtime_snapshots.iter();
-    let mut buttons: Vec<_> = plugins
+    let mut buttons: Vec<_> = state
+        .workspace_plugins()
         .flat_map(|plugin| plugin.composer_pills.iter().map(move |pill| (plugin, pill)))
         .filter(|(_, button)| {
             button.agent() == agent

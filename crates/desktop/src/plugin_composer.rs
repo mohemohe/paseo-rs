@@ -217,14 +217,14 @@ impl State {
         if !self.live_mode || !self.is_connected() {
             return;
         }
-        let plugins = &self.plugin_runtime_snapshots;
-        let used = plugins.iter().any(|plugin| {
+        let used = self.workspace_plugins().any(|plugin| {
             !plugin.composer_pills.is_empty()
                 || !plugin.composer.items.is_empty()
                 || !plugin.composer.chat_footer_items.is_empty()
         });
         let any = |test: fn(&ComposerSnapshot) -> bool| {
-            plugins.iter().any(|plugin| test(&plugin.composer))
+            let mut plugins = self.workspace_plugins();
+            plugins.any(|plugin| test(&plugin.composer))
         };
         let toolbar = any(|composer| !composer.toolbar_items.is_empty());
         let screen = any(|composer| !composer.new_workspace_items.is_empty());

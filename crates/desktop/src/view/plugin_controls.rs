@@ -58,7 +58,7 @@ pub(super) fn parts(state: &State, fields: bool) -> Vec<Part<'_>> {
         plugin_composers::shown(state).map(|key| plugin_composers::composer_id(&key))
     };
     let Some(shown) = shown else { return parts };
-    for plugin in &state.plugin_runtime_snapshots {
+    for plugin in state.workspace_plugins() {
         let composer = &plugin.composer;
         let ids = if fields {
             &composer.new_workspace_items

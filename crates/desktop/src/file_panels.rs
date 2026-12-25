@@ -19,7 +19,9 @@ use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::i18n::{Lang, tr, trf};
 use crate::state::file_tab::Model;
-use crate::state::{ActiveTab, Page, WorkspaceTab, WorkspaceTabSlot, update_settings};
+use crate::state::{
+    ActiveTab, Page, WorkspaceTab, WorkspaceTabSlot, split_host_plugin, update_settings,
+};
 use crate::theme::{Theme, type_scale};
 use crate::{icons, plugin_icons, view::action_button};
 
@@ -209,7 +211,9 @@ impl FilePanel<'_> {
             Self::Rendered(Preview::Html) => "builtin:html".into(),
             Self::Image => "builtin:image".into(),
             Self::Source => "builtin:source".into(),
-            Self::Plugin(plugin, panel) => format!("plugin:{plugin}/{}", panel.id),
+            Self::Plugin(plugin, panel) => {
+                format!("plugin:{}/{}", split_host_plugin(plugin).0, panel.id)
+            }
         }
     }
 
@@ -223,7 +227,7 @@ impl FilePanel<'_> {
             Self::Rendered(Preview::Html) => ("HTML", "Paseo"),
             Self::Image => (tr(lang, "画像"), "Paseo"),
             Self::Source => (tr(lang, "ソース"), "Paseo"),
-            Self::Plugin(plugin, panel) => (panel.title.as_str(), *plugin),
+            Self::Plugin(plugin, panel) => (panel.title.as_str(), split_host_plugin(plugin).0),
         };
         format!("{title} — {owner}")
     }
@@ -376,7 +380,7 @@ fn absolute_path(target: &PluginFileTarget) -> String {
 
 impl State {
     fn plugin_file_panels(&self) -> impl Iterator<Item = FilePanel<'_>> {
-        self.plugin_runtime_snapshots.iter().flat_map(|plugin| {
+        self.workspace_plugins().flat_map(|plugin| {
             let panels = plugin.file_panels.panels.iter();
             panels.map(|panel| FilePanel::Plugin(&plugin.plugin_id, panel))
         })

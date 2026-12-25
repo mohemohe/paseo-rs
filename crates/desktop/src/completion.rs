@@ -124,14 +124,10 @@ fn plugin_commands<'a>(
         .get(owner)
         .and_then(|draft| draft.fork.as_ref())
         .is_some_and(|fork| fork.new_workspace.is_some());
-    let plugins = &state.plugin_runtime_snapshots;
-    let plugins = &plugins[..if owner.is_remote() || new_workspace {
-        0
-    } else {
-        plugins.len()
-    }];
+    let here = !owner.is_remote() && !new_workspace;
     let draft = owner.is_draft();
-    plugins.iter().flat_map(move |plugin| {
+    let plugins = state.workspace_plugins().filter(move |_| here);
+    plugins.flat_map(move |plugin| {
         let commands = plugin.composer.slash_commands.iter();
         commands
             .filter(move |command| !draft || command.context != "agent")

@@ -286,18 +286,22 @@ pub(crate) fn sync(
 ) -> Arc<Replacements> {
     let mut store = state.timeline_transforms.borrow_mut();
     let plugins = state.plugins_on(server_id);
-    if plugins.is_empty() && !store.0.contains_key(server_id) {
+    if plugins.clone().next().is_none() && !store.0.contains_key(server_id) {
         return Arc::default();
     }
     let store = store.0.entry(server_id.to_owned()).or_default();
-    let transformers = plugins.iter().flat_map(|plugin| {
+    let transformers = plugins.flat_map(|plugin| {
+        let id = crate::state::split_host_plugin(&plugin.plugin_id).0;
         let own = plugin.timeline_transformers.iter();
-        own.map(|transformer| (&plugin.plugin_id, transformer))
+        own.map(move |transformer| (id, transformer))
     });
-    let known = store.transformers.iter().map(|(id, own)| (id, own));
+    let known = store
+        .transformers
+        .iter()
+        .map(|(id, own)| (id.as_str(), own));
     if !transformers.clone().eq(known) {
         store.transformers = transformers
-            .map(|(id, own)| (id.clone(), own.clone()))
+            .map(|(id, own)| (id.to_owned(), own.clone()))
             .collect();
         store.generation += 1;
         store.timelines.clear();
