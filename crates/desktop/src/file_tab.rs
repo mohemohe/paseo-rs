@@ -6,6 +6,7 @@ use crate::bridge::{
 use crate::file_panels::{FileKind, unread_kind};
 use crate::i18n::{LangHandle, tr};
 use crate::preferences::OpenSource;
+use crate::vim::{Place, Vim};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
 use rune::{Image, ImageCache, ImageLimits, TextEdit, Tx};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
@@ -166,6 +167,8 @@ struct ScrollTarget {
     line: u64,
     /// First byte of the linked logical line.
     byte: usize,
+    /// Where the line goes; otherwise it is only brought into view.
+    place: Option<Place>,
     /// Layout attempts made while waiting for the source panel to mount.
     retries: u8,
 }
@@ -200,6 +203,7 @@ pub(crate) struct Model {
     cwd: String,
     path: String,
     pub(crate) edit: TextEdit,
+    pub(crate) vim: Vim,
     // The last acknowledged text, never the contents of a dirty editor.
     base: Option<(Stamp, String)>,
     /// The image when the daemon classified the file as an image.
@@ -253,15 +257,32 @@ impl Model {
         (size as u64, lines)
     }
 
-    /// The line and column of the caret, from 1. A column is a UTF-16 unit, as upstream counts.
-    pub(crate) fn caret(&self) -> (usize, usize) {
-        let line = self.edit.line_of_byte(self.edit.focus);
+    /// The line and column of `byte`, from 1. A column is a UTF-16 unit, as upstream counts.
+    pub(crate) fn position(&self, byte: usize) -> (usize, usize) {
+        let line = self.edit.line_of_byte(byte);
         let start = self.edit.line_range(line).start;
-        let before = self.edit.text.get(start..self.edit.focus);
+        let before = self.edit.text.get(start..byte);
         (
             line + 1,
             before.map_or(0, |text| text.encode_utf16().count()) + 1,
         )
+    }
+
+    /// Scrolls the line of the cursor to `place`.
+    pub(crate) fn place_cursor(&mut self, place: Place) {
+        let byte = self.vim.caret(&self.edit);
+        self.scroll_target = Some(ScrollTarget {
+            line: self.edit.line_of_byte(byte) as u64 + 1,
+            byte,
+            place: Some(place),
+            retries: 0,
+        });
+    }
+
+    /// How many lines the source viewport shows.
+    pub(crate) fn visible_lines(&self) -> usize {
+        let height = self.viewport.get().map_or(0., |viewport| viewport.height);
+        (height / crate::theme::type_scale::code().line_px()) as usize
     }
 
     /// Whether a line link is still to scroll the source.
@@ -418,6 +439,7 @@ impl Model {
         self.scroll_target = Some(ScrollTarget {
             line: first as u64 + 1,
             byte: from,
+            place: None,
             retries: 0,
         });
     }
@@ -859,7 +881,11 @@ impl State {
                 return;
             };
             file.scroll_target = None;
-            if let Some(offset) = scroll_offset_for_line(viewport, line.rect) {
+            let offset = match target.place {
+                Some(place) => Some(placed_offset(viewport, line.rect, place)),
+                None => scroll_offset_for_line(viewport, line.rect),
+            };
+            if let Some(offset) = offset {
                 tx.scroll_to_y(viewport_key, offset);
             }
         });
@@ -1117,6 +1143,16 @@ fn scroll_offset_for_line(viewport: FileViewport, line_rect: [f32; 4]) -> Option
     Some((content_y - SCROLL_MARGIN_LINES * line_height).max(0.0))
 }
 
+/// Scroll offset that puts a laid-out line rect at `place`.
+fn placed_offset(viewport: FileViewport, line_rect: [f32; 4], place: Place) -> f32 {
+    let above = match place {
+        Place::Top => 0.,
+        Place::Center => (viewport.height - line_rect[3]) / 2.,
+        Place::Bottom => viewport.height - line_rect[3],
+    };
+    (line_rect[1] - viewport.top + viewport.offset - above).max(0.)
+}
+
 pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
     s.open_file_tab(path);
     let file = s
@@ -1306,13 +1342,12 @@ mod tests {
 
     #[test]
     fn the_caret_counts_from_one_in_utf16_units() {
-        let mut file = Model {
+        let file = Model {
             edit: TextEdit::new("ab\n😀c\n"),
             ..Default::default()
         };
         for (byte, at) in [(0, (1, 1)), (2, (1, 3)), (7, (2, 3)), (9, (3, 1))] {
-            file.edit.set_selection(0, byte);
-            assert_eq!(file.caret(), at);
+            assert_eq!(file.position(byte), at);
         }
         assert_eq!(file.extent(), (0, 3));
     }
@@ -1533,6 +1568,102 @@ mod tests {
         assert!(rt.state.file_tab(PATH).unwrap().reloading);
         content(&mut rt.state, &request(&rx), "changed");
         assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "changed");
+    }
+
+    #[test]
+    fn vim_keys_edit_the_file_and_show_their_mode() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+
+        let mut s = State::default();
+        crate::scenes::explorer_files(&mut s);
+        let (tx, rx) = channel();
+        s.bridge_commands = Some(tx);
+        s.live_mode = true;
+        crate::state::update_settings(&mut s, |s| s.vim_keybindings = true);
+        let spec = crate::spec();
+        let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+        rt.on_key = spec.on_key;
+        rt.poll = spec.poll;
+        rt.frame(0.);
+        rt.click("explorer-row-src/main.rs");
+        let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let open = request(&rx);
+        rt.update(|s, _| content(s, &open, &lines));
+        rt.frame(0.);
+        rt.click("file-editor");
+        let mut now = 2.;
+        let mut keys = |rt: &mut Runtime<State>, keys: &str| {
+            for key in keys.chars() {
+                rt.key(KeyEvent::from(match key {
+                    '\u{1b}' => Key::Escape,
+                    '\n' => Key::Enter,
+                    key => Key::Text(key.into()),
+                }));
+                now += 0.02;
+                rt.frame(now);
+                rt.frame(now);
+            }
+        };
+        let shown = |rt: &Runtime<State>, key: &str| {
+            let tree = rt.accessibility_tree();
+            let mut nodes = tree.nodes.iter();
+            nodes
+                .find(|(_, node)| node.author_id() == Some(key))
+                .and_then(|(_, node)| node.label().map(str::to_owned))
+        };
+        let file = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PATH).unwrap();
+            let first = file.edit.text.lines().next().unwrap().to_owned();
+            (first, file.position(file.vim.caret(&file.edit)).0)
+        };
+        let mode = "file-vim-mode";
+        assert_eq!(shown(&rt, mode).unwrap(), "Vim モード NORMAL");
+        keys(&mut rt, "ggdw");
+        assert_eq!(file(&rt), ("1".into(), 1));
+        assert!(rt.state.file_tab(PATH).unwrap().dirty());
+        keys(&mut rt, "ia");
+        assert_eq!(shown(&rt, mode).unwrap(), "Vim モード INSERT");
+        keys(&mut rt, "\u{1b}");
+        assert!(rt.state.file_tab(PATH).unwrap().edit.focused);
+        assert_eq!(file(&rt), ("a1".into(), 1));
+        keys(&mut rt, "v");
+        assert_eq!(shown(&rt, mode).unwrap(), "Vim モード VISUAL");
+        keys(&mut rt, "\u{1b}");
+        rt.ime(rune::Ime::Commit("あ".into()));
+        rt.frame(1.9);
+        assert_eq!(file(&rt), ("a1".into(), 1));
+        rt.paste("bc");
+        rt.frame(1.9);
+        assert_eq!(shown(&rt, mode).unwrap(), "Vim モード INSERT");
+        keys(&mut rt, "\u{1b}");
+        assert_eq!(file(&rt), ("abc1".into(), 1));
+        keys(&mut rt, "u");
+        // The page does not take the keys of a search, and the cursor stays in view.
+        keys(&mut rt, "?line 150");
+        let prompt = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PATH).unwrap();
+            file.vim.prompt().map(str::to_owned)
+        };
+        assert_eq!(prompt(&rt).as_deref(), Some("?line 150"));
+        assert!(rt.find("file-vim-search").is_some());
+        keys(&mut rt, "\n");
+        assert_eq!(file(&rt).1, 150);
+        let offset = |rt: &Runtime<State>| {
+            let viewport = rt.state.file_tab(PATH).unwrap().viewport.get().unwrap();
+            (viewport.offset, viewport.height)
+        };
+        let line = crate::theme::type_scale::code().line_px();
+        let top = |line_number: f32| EDITOR_PADDING + (line_number - 1.) * line;
+        let (at, height) = offset(&rt);
+        assert!(at <= top(150.) && top(151.) <= at + height, "{at} {height}");
+        keys(&mut rt, "zt");
+        assert!((offset(&rt).0 - top(150.)).abs() < 1.5, "{:?}", offset(&rt));
+        keys(&mut rt, "u");
+        assert_eq!(file(&rt).0, "1");
+        crate::state::update_settings(&mut rt.state, |s| s.vim_keybindings = false);
+        rt.update(|_, _| {});
+        rt.frame(9.);
+        assert_eq!(shown(&rt, mode), None);
     }
 
     #[test]

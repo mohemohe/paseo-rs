@@ -155,6 +155,15 @@ pub(super) fn chat_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &m
         t,
         |state| update_settings(state, |s| s.chat_outline_enabled = !s.chat_outline_enabled),
     );
+    let vim_label = tr(lang, "Vim キーバインド");
+    let vim = switch(
+        "settings-vim-keybindings",
+        vim_label,
+        s.vim_keybindings,
+        false,
+        t,
+        |state| update_settings(state, |s| s.vim_keybindings = !s.vim_keybindings),
+    );
     let pull_request_label = tr(
         lang,
         "エクスプローラーサイドバーのプルリクエストをクリックしたとき",
@@ -286,6 +295,16 @@ pub(super) fn chat_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &m
                 ])
                 .collect(),
             t,
+        )))
+        .child(section("settings-editor", tr(lang, "エディター"), t).child(card(
+            "settings-editor-card",
+            vec![setting_row(
+                vim_label,
+                Some(tr(lang, "Web とデスクトップのソースファイルに適用されます。").into()),
+                Some(vim),
+                t,
+            )],
+            t,
         )));
     if files.is_empty() {
         return content;
@@ -349,6 +368,8 @@ mod tests {
         rt.click("settings-chat-outline");
         assert!(!rt.state.settings.chat_outline_enabled);
         assert!(!rt.state.prefs.app_settings().chat_outline_enabled);
+        rt.click("settings-vim-keybindings");
+        assert!(rt.state.prefs.app_settings().vim_keybindings);
         let before = rt.state.settings.auto_expand_reasoning;
         rt.click("settings-auto-expand-reasoning");
         assert_ne!(before, rt.state.settings.auto_expand_reasoning);

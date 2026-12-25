@@ -9,8 +9,9 @@ use crate::{
     theme::{Theme, metrics, type_scale},
     view::{ScrollBarExt, action_button, pane_key},
 };
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, El, KeyEvent, ScrollSpec, SelectionStyle, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics};
+use std::borrow::Cow;
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
@@ -46,10 +47,10 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     let preview = state.file_preview(path).filter(|_| file.loaded());
     if file.loaded() && file.image.is_none() {
         body.push_child(toolbar(
+            state,
             path,
             file,
             preview.map(|(_, shown)| shown),
-            lang,
             t,
             kit,
             id,
@@ -114,22 +115,67 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
     let edited = key.clone();
-    let input = TextArea::new(&file.edit)
+    let read_only = file.reloading || file.read_only();
+    let mut edit = Cow::Borrowed(&file.edit);
+    let vim = state.settings.vim_keybindings;
+    let block = vim.then(|| file.vim.block(&file.edit)).flatten();
+    if let Some(block) = &block {
+        // Only what is drawn selects the character under the cursor.
+        edit.to_mut().set_selection(block.end, block.start);
+    }
+    let mut input = TextArea::new(&edit)
         .plain()
         .label(path.to_owned())
         .width(None)
         .spellcheck(false)
         .return_inserts_newline(true)
-        .read_only(file.reloading || file.read_only())
+        .read_only(read_only)
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
         .on_change(move |s: &mut State, _| {
             if let Some(file) = s.files.get_mut(&edited) {
+                if vim {
+                    let lines = file.visible_lines();
+                    let taken = file.vim.typed(&mut s.vim, &mut file.edit, read_only, lines);
+                    if taken.is_some_and(|outcome| !outcome.edited) {
+                        return;
+                    }
+                }
                 file.edited = true;
             }
             s.publish_unsaved();
-        })
-        .build(&kit)
-        .key(pane_key(id, "file-editor"));
+        });
+    if vim {
+        let key = (state.selected_workspace.clone(), path.to_owned());
+        input = input.on_key(move |s: &mut State, event: &KeyEvent, _| {
+            let Some(file) = s.files.get_mut(&key) else {
+                return false;
+            };
+            let lines = file.visible_lines();
+            let outcome = file
+                .vim
+                .key(&mut s.vim, &mut file.edit, event, read_only, lines);
+            if let Some(place) = outcome.place {
+                file.place_cursor(place);
+            }
+            if outcome.edited {
+                file.edited = true;
+                s.publish_unsaved();
+            }
+            outcome.consumed
+        });
+        let key = (state.selected_workspace.clone(), path.to_owned());
+        input = input.on_input_paste(move |s: &mut State, content, _| {
+            let file = s.files.get_mut(&key);
+            file.is_some_and(|file| file.vim.paste(&mut file.edit, content.text()))
+        });
+    }
+    if block.is_some() {
+        let cursor = SelectionStyle::new(t.foreground)
+            .ink(t.surface0)
+            .inactive(t.surface4, None);
+        input = input.selection_style(cursor);
+    }
+    let input = input.build(&kit).key(pane_key(id, "file-editor"));
     let viewport = file.viewport.clone();
     let layout_viewport = file.viewport.clone();
     let key = source_viewport_key(&state.selected_workspace, path);
@@ -171,14 +217,15 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
 /// The file's size and lines, whether it is saved, the caret, and the switch between the preview and
 /// the source (upstream `TextFileToolbar`).
 fn toolbar(
+    state: &State,
     path: &str,
     file: &Model,
     preview: Option<bool>,
-    lang: Lang,
     t: &Theme,
     kit: &Kit,
     id: Option<u64>,
 ) -> El {
+    let lang = state.settings.lang();
     let faint = |value: String, label: String| {
         text(value)
             .label(label)
@@ -224,7 +271,17 @@ fn toolbar(
         );
     }
     if preview != Some(true) {
-        let (line, column) = file.caret();
+        let mut caret = file.edit.focus;
+        if state.settings.vim_keybindings {
+            caret = file.vim.caret(&file.edit);
+            if let Some(prompt) = file.vim.prompt() {
+                toolbar.push_child(muted(prompt).key(pane_key(id, "file-vim-search")));
+            }
+            let mode = file.vim.mode(&file.edit);
+            let label = trf(lang, "Vim モード {0}", &[mode]);
+            toolbar.push_child(faint(mode.to_owned(), label).key(pane_key(id, "file-vim-mode")));
+        }
+        let (line, column) = file.position(caret);
         let (line, column) = (line.to_string(), column.to_string());
         let label = trf(lang, "{0} 行、{1} 列", &[&line, &column]);
         toolbar.push_child(faint(format!("Ln {line}, Col {column}"), label));

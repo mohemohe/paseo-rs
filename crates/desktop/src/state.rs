@@ -2509,6 +2509,7 @@ pub struct State {
     pub(crate) quit_guard: crate::tab_menu::QuitGuard,
     pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
+    pub(crate) vim: crate::vim::Memory,
     pub(crate) file_discard: Option<file_tab::Discard>,
     /// The Explorer tab to ask about before it closes with unsaved changes, and its workspace.
     pub(crate) explorer_discard: Option<(String, (String, PluginPanelTarget))>,
@@ -3058,6 +3059,7 @@ impl Default for State {
             quit_guard: Default::default(),
             quit_confirmation: None,
             files: Default::default(),
+            vim: Default::default(),
             file_discard: None,
             explorer_discard: None,
             file_events: None,
@@ -9129,6 +9131,11 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
     if state.settings != before {
         state.bridge_lang.set(state.settings.lang());
         state.prefs.set_app_settings(&state.settings);
+        if state.settings.vim_keybindings != before.vim_keybindings {
+            for file in state.files.values_mut() {
+                file.vim = Default::default();
+            }
+        }
     }
     sync_theme(state);
 }

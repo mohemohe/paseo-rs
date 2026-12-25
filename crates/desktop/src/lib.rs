@@ -107,6 +107,7 @@ mod tracks;
 mod tracks_tests;
 mod updates;
 mod view;
+mod vim;
 mod workspace_switcher;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
