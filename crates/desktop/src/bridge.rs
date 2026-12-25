@@ -3404,6 +3404,10 @@ pub enum BridgeEvent {
     /// What plugins draw in place of the rows of a [`BridgeCommand::TransformTimeline`].
     TimelineTransformed(Box<crate::timeline_transform::TransformedRows>),
     PluginComposer(crate::plugin_composer::PluginComposerEvent),
+    PluginToast {
+        plugin_id: String,
+        toast: paseo_plugin_ui::PluginToast,
+    },
     /// A plugin changes a composer or the New workspace screen.
     PluginComposerCall(Box<crate::plugin_composers::PluginComposerCall>),
     /// A file panel changed how its tab is labelled.

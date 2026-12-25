@@ -1024,6 +1024,7 @@ fn neutralize_element(
     }
     // The states it is drawn from. None when the host can draw every state on its own.
     let mut live_states = 0;
+    let mut child_opacity = None;
 
     for key_name in props_object.own_property_keys(context)? {
         let name = match &key_name {
@@ -1188,12 +1189,37 @@ fn neutralize_element(
                 style.insert("opacity".into(), opacity.unwrap_or(0.2).into());
             }
         }
+        if type_name == "TouchableHighlight"
+            && ["onPress", "onPressIn", "onPressOut", "onLongPress"]
+                .iter()
+                .any(|name| events.contains_key(*name))
+        {
+            live_states |= press::PRESSED;
+            if pressed_states & press::PRESSED != 0 {
+                let underlay = props.get("underlayColor").cloned();
+                style.insert(
+                    "backgroundColor".into(),
+                    underlay.unwrap_or_else(|| "black".into()),
+                );
+                let opacity = props.get("activeOpacity").and_then(Value::as_f64);
+                child_opacity = Some(opacity.unwrap_or(0.85));
+            }
+        }
+        let long_press = events.remove("onLongPress");
+        let long_press = long_press.and_then(|id| event_handlers.remove(&id));
+        let delay = |name: &str, least: f64, default: f64| {
+            let delay = props.get(name).and_then(Value::as_f64);
+            delay.unwrap_or(default).max(least)
+        };
+        // As long as react-native-web waits.
+        let wait = delay("delayLongPress", 10.0, 450.0) + delay("delayPressIn", 0.0, 50.0);
         let events = &mut events;
         press::listen(
             instance_id,
             path,
             live_states,
             pressed_states,
+            long_press.map(|handler| (wait, handler)),
             events,
             event_handlers,
             context,
@@ -1293,6 +1319,11 @@ fn neutralize_element(
     }
     if dialog {
         with_shortcuts(context, crate::shortcuts::MountedShortcuts::leave_dialog)?;
+    }
+    if let (Some(opacity), Some(NeutralNode::Element { style, .. })) =
+        (child_opacity, children.first_mut())
+    {
+        style.insert("opacity".into(), opacity.into());
     }
     children.extend(trailing_children);
 

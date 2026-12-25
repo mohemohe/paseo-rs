@@ -8450,7 +8450,8 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
     if target == state.active_host {
         return;
     }
-    if state.files.values().any(file_tab::Model::unsaved) {
+    // Plugin panels close with their host too.
+    if state.publish_unsaved() > 0 {
         let lang = state.settings.lang();
         state.visible_error = Some(VisibleError {
             title: tr(lang, "未保存の変更").to_owned(),

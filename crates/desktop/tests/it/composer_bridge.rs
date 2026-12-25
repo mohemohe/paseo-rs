@@ -1090,16 +1090,13 @@ async fn composer_queues_and_withdraws_during_a_running_turn() {
         .unwrap();
     wait_until(|| {
         rt.update(poll);
-        rt.state.compose.provider_toast.as_ref().map(|_| ())
+        rt.state.compose.toast.as_ref().map(|_| ())
     });
-    let toast = rt.state.compose.provider_toast.as_ref().unwrap();
-    assert_eq!(
-        toast.notice.level,
-        paseo_desktop::timeline::NoticeLevel::Warning
-    );
-    assert_eq!(toast.notice.message, "Thinking level applies next turn");
+    let toast = rt.state.compose.toast.as_ref().unwrap();
+    assert_eq!(toast.variant, paseo_plugin_ui::ToastVariant::Warning);
+    assert_eq!(toast.message, "Thinking level applies next turn");
     rt.frame(0.0);
-    assert!(rt.find("provider-toast").is_some());
+    assert!(rt.find("app-toast").is_some());
     assert!(rt.find("composer-notice").is_none());
     rt.click("composer");
     rt.key(KeyEvent::from(Key::Text("local queue".into())));

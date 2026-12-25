@@ -1114,9 +1114,9 @@ fn live_control_change_is_optimistic_and_reverts_on_a_refusal() {
     assert_eq!(
         state
             .compose
-            .provider_toast
+            .toast
             .as_ref()
-            .map(|toast| toast.notice.message.as_str()),
+            .map(|toast| toast.message.as_str()),
         Some("Thinking level applies next turn")
     );
 }
@@ -1140,7 +1140,7 @@ fn provider_toast_durations_and_expiry() {
             assert!(!expire_notice(state, 100.0, tx));
             assert!(!expire_notice(state, 100.0 + seconds - 0.001, tx));
             assert!(expire_notice(state, 100.0 + seconds, tx));
-            assert!(state.compose.provider_toast.is_none());
+            assert!(state.compose.toast.is_none());
         });
     }
 }
@@ -1184,19 +1184,18 @@ fn provider_toast_replaces_across_agents_and_ignores_empty_responses() {
             }),
         );
         assert!(!expire_notice(state, 2.2, tx));
-        let toast = state.compose.provider_toast.as_ref().unwrap();
-        assert_eq!(toast.seq, 2);
-        assert_eq!(toast.notice.level, Warning);
-        assert_eq!(toast.notice.message, "second");
+        let toast = state.compose.toast.as_ref().unwrap();
+        assert_eq!(toast.variant, ToastVariant::Warning);
+        assert_eq!(toast.message, "second");
         assert_eq!(toast.shown_until, Some(6.0));
         assert!(state.compose.notices.is_empty());
     });
     rt.frame(0.016);
-    assert!(rt.find("provider-toast").is_some());
+    assert!(rt.find("app-toast").is_some());
     assert!(rt.find("composer-notice").is_none());
     rt.update(|state, tx| assert!(expire_notice(state, 6.0, tx)));
     rt.frame(0.032);
-    assert!(rt.find("provider-toast").is_none());
+    assert!(rt.find("app-toast").is_none());
 }
 
 #[test]

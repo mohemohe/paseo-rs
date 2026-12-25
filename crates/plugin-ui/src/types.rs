@@ -1051,6 +1051,24 @@ impl PluginSessionRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastVariant {
+    #[default]
+    Default,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// A message over the app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginToast {
+    pub message: String,
+    pub variant: ToastVariant,
+    pub seconds: f64,
+}
+
 /// Host services needed by the local-plugin compatibility subset. Methods are
 /// called on the Boa worker thread, but implementations must complete through
 /// the supplied owned handles and may use their own threads.
@@ -1078,6 +1096,9 @@ pub trait PluginClientHost: Send + Sync + 'static {
     fn write_device_settings(&self, _id: &str, _value: Value) -> Result<(), String> {
         Err("Device settings storage is unavailable".into())
     }
+
+    /// Shows the message for a while, for `useToast` in the plugin UI kit.
+    fn show_toast(&self, _toast: PluginToast) {}
 
     /// Copies plain text to the client clipboard for `copyText` in the plugin UI kit.
     fn copy_text(&self, _text: &str) -> Result<(), String> {

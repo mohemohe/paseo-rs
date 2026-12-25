@@ -2960,6 +2960,13 @@ impl PluginClientHost for DesktopPluginHost {
         lock(&self.settings).save_device_setting(self.settings_key(id), value)
     }
 
+    fn show_toast(&self, toast: paseo_plugin_ui::PluginToast) {
+        if let Some((events, waker)) = &self.ui {
+            let plugin_id = self.plugin_id.clone();
+            emit(events, waker, BridgeEvent::PluginToast { plugin_id, toast });
+        }
+    }
+
     fn copy_text(&self, text: &str) -> Result<(), String> {
         rune::clipboard::clipboard_write_formats(rune::ClipboardOffer::new().text(text.to_owned()))
             .map_err(|error| error.to_string())

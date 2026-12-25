@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use paseo_plugin_ui::HostCallError;
+use paseo_plugin_ui::{HostCallError, PluginToast, ToastVariant};
 pub use paseo_protocol::AgentActiveTurnBehavior as SendBehavior;
 use paseo_protocol::{
     AgentAttachment, AgentConfigApply, EntityMetadata, NonEmptyString, OptionalNullable,
@@ -683,12 +683,37 @@ impl ProviderNotice {
     }
 }
 
-/// One per window. Replacing the control response also discards its frame-clock deadline.
+/// One per window. A new one also discards the frame-clock deadline of the one it replaces.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProviderToast {
-    pub seq: u64,
-    pub notice: ProviderNotice,
+pub struct Toast {
+    pub message: String,
+    pub variant: ToastVariant,
+    seconds: f64,
     shown_until: Option<f64>,
+}
+
+impl Toast {
+    pub(crate) fn new(toast: PluginToast) -> Self {
+        Self {
+            message: toast.message,
+            variant: toast.variant,
+            seconds: toast.seconds,
+            shown_until: None,
+        }
+    }
+
+    fn of_provider(notice: ProviderNotice) -> Self {
+        use crate::timeline::NoticeLevel;
+        Self::new(PluginToast {
+            seconds: notice.duration(),
+            variant: match notice.level {
+                NoticeLevel::Info => ToastVariant::Info,
+                NoticeLevel::Warning => ToastVariant::Warning,
+                NoticeLevel::Error => ToastVariant::Error,
+            },
+            message: notice.message,
+        })
+    }
 }
 
 /// Inline feedback for an agent's queue withdrawal.
@@ -1602,7 +1627,7 @@ pub struct ComposerStore {
     pub creating: BTreeMap<ComposerDraftKey, Creation>,
     /// The agent id each draft's last creation asked for, with that request's fingerprint.
     creation_ids: BTreeMap<ComposerDraftKey, (u64, String)>,
-    pub provider_toast: Option<ProviderToast>,
+    pub toast: Option<Toast>,
     /// Inline queue feedback by agent.
     pub notices: BTreeMap<String, ComposerNotice>,
     /// A created agent to select once the directory lists it.
@@ -1671,7 +1696,7 @@ impl Default for ComposerStore {
             restored: BTreeMap::new(),
             creating: BTreeMap::new(),
             creation_ids: BTreeMap::new(),
-            provider_toast: None,
+            toast: None,
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
@@ -1795,7 +1820,7 @@ impl ComposerStore {
         self.restored.clear();
         self.creating.clear();
         self.creation_ids.clear();
-        self.provider_toast = None;
+        self.toast = None;
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
@@ -3000,11 +3025,7 @@ pub(crate) fn finish_remote_config_change(
         }
     }
     if let Some(notice) = notice.filter(|notice| !notice.message.trim().is_empty()) {
-        state.compose.provider_toast = Some(ProviderToast {
-            seq,
-            notice,
-            shown_until: None,
-        });
+        state.compose.toast = Some(Toast::of_provider(notice));
     }
     if accepted {
         ensure_remote_controls(state);
@@ -3068,11 +3089,7 @@ pub(crate) fn finish_config_change(
         }
     }
     if let Some(notice) = notice.filter(|notice| !notice.message.trim().is_empty()) {
-        state.compose.provider_toast = Some(ProviderToast {
-            seq,
-            notice,
-            shown_until: None,
-        });
+        state.compose.toast = Some(Toast::of_provider(notice));
     }
 }
 
@@ -3092,12 +3109,10 @@ pub(crate) fn show_notice(state: &mut State, agent_id: &str, notice: ProviderNot
 pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut expired = false;
     let mut next = None;
-    if let Some(toast) = &mut state.compose.provider_toast {
-        let until = *toast
-            .shown_until
-            .get_or_insert(now + toast.notice.duration());
+    if let Some(toast) = &mut state.compose.toast {
+        let until = *toast.shown_until.get_or_insert(now + toast.seconds);
         if now >= until {
-            state.compose.provider_toast = None;
+            state.compose.toast = None;
             expired = true;
         } else {
             next = Some(until);

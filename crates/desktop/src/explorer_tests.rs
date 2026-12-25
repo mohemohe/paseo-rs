@@ -993,6 +993,11 @@ fn explorer_plugin_agent_tabs_stay_mounted_until_closed() {
     assert_eq!(s.explorer_tab(), tab("b"));
     let quit = crate::tab_menu::request_quit(&mut s);
     assert_eq!(quit, rune::QuitResponse::Defer);
+    // Another host would close the panel.
+    let host = s.active_host.clone();
+    crate::state::select_host(&mut s, "peer");
+    assert_eq!(s.active_host, host);
+    assert!(s.visible_error.take().is_some());
     let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
     rt.state.quit_confirmation = None;
     rt.frame(0.);

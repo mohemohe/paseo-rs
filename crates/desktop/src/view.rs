@@ -388,8 +388,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    if let Some(toast) = &state.compose.provider_toast {
-        layer.push(provider_toast(&toast.notice, t));
+    if let Some(toast) = &state.compose.toast {
+        layer.push(message_toast(toast, t));
     }
     let root = col()
         .key("paseo-root")
@@ -436,30 +436,42 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// The archive undo card stays at the bottom, including when the sidebar is hidden.
-fn provider_toast(notice: &crate::composer::ProviderNotice, t: &Theme) -> El {
+fn message_toast(toast: &crate::composer::Toast, t: &Theme) -> El {
     use crate::{icons, timeline::NoticeLevel};
-    let glyph = match notice.level {
-        NoticeLevel::Info => &icons::INFO,
-        NoticeLevel::Warning => &icons::TRIANGLE_ALERT,
-        NoticeLevel::Error => &icons::CIRCLE_X,
+    use paseo_plugin_ui::ToastVariant;
+    let ink = |level| theme::notice_colors(t, level).1;
+    let (glyph, border) = match toast.variant {
+        ToastVariant::Default => (None, t.border),
+        ToastVariant::Info => (
+            Some((&icons::INFO, ink(NoticeLevel::Info))),
+            ink(NoticeLevel::Info),
+        ),
+        ToastVariant::Success => (Some((&icons::CIRCLE_CHECK, t.foreground)), t.border),
+        ToastVariant::Warning => {
+            let ink = ink(NoticeLevel::Warning);
+            (Some((&icons::TRIANGLE_ALERT, ink)), ink)
+        }
+        ToastVariant::Error => {
+            let ink = ink(NoticeLevel::Error);
+            (Some((&icons::TRIANGLE_ALERT, ink)), ink)
+        }
     };
-    let (_, ink) = theme::notice_colors(t, notice.level);
     col()
         .pin(Some(12.0), Some(48.0), Some(12.0), None)
         .items_center()
         .child(
             crate::sidebar_archive::toast_card(t)
-                .key("provider-toast")
+                .key("app-toast")
                 .role("alert")
-                .label(notice.message.clone())
+                .label(toast.message.clone())
                 .max_w(480.0)
                 .px(14.0)
                 .py(10.0)
                 .gap(8.0)
-                .border(1.0, ink)
-                .child(icon(glyph, metrics::ICON_MD).color(ink))
+                .border(1.0, border)
+                .children(glyph.map(|(glyph, ink)| icon(glyph, metrics::ICON_MD).color(ink)))
                 .child(
-                    text(notice.message.clone())
+                    text(toast.message.clone())
                         .font(type_scale::base())
                         .color(t.foreground)
                         .shrink()

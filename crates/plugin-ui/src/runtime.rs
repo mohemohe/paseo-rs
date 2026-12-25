@@ -1457,6 +1457,9 @@ impl ClientWorker {
             state
                 .press_states
                 .retain(|(id, path), _| *id != instance_id || pressables.contains(path));
+            state
+                .long_presses
+                .retain(|(id, path), _| *id != instance_id || pressables.contains(path));
             let Some(instance) = state.instances.get_mut(&instance_id) else {
                 return Err(PluginError::job(
                     "workspace panel render",

@@ -68,10 +68,10 @@ pub use types::{
     PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget,
     PluginIcon, PluginLegacySidebarItem, PluginPanelTab, PluginScreen, PluginSessionRequest,
     PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange, PluginTextSelection,
-    PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent, PluginWorkspaceRowBadgeItem,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY,
-    SlashCommandContribution, SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration,
-    WorkspacePanelContribution,
+    PluginToast, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
+    PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    SETTINGS_SECTION_TRAILING_KEY, SlashCommandContribution, SurfaceShortcuts, TimelineRenderInput,
+    TimelineRendererRegistration, ToastVariant, WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

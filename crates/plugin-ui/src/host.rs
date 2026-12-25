@@ -5,9 +5,10 @@ use crate::types::{
     AttachmentSourceContribution, CommandCenterItemContribution, ComposerPillBehavior,
     ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface, ConsoleStream,
     HostCompletion, PanelRenderInput, PluginClientHost, PluginContributions, PluginIcon,
-    PluginUiEvent, RpcEventSink, RpcInvocation, RpcSubscriptionEvent, SettingsScreenContribution,
-    SharedStateHandle, TimelineRenderInput, TimelineRendererRegistration,
-    WorkspacePanelContribution, emit_event, replace_composer_pills, replace_contributions,
+    PluginToast, PluginUiEvent, RpcEventSink, RpcInvocation, RpcSubscriptionEvent,
+    SettingsScreenContribution, SharedStateHandle, TimelineRenderInput,
+    TimelineRendererRegistration, ToastVariant, WorkspacePanelContribution, emit_event,
+    replace_composer_pills, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -516,6 +517,8 @@ pub(crate) struct PluginClientHostState {
     pub html_frames: BTreeMap<String, JsFunction>,
     /// The states of `crate::press` each `Pressable` is in, by its instance and path.
     pub press_states: BTreeMap<(u64, String), u8>,
+    /// What a press that goes on calls once it is long, with the number of its timer.
+    pub long_presses: BTreeMap<(u64, String), (u64, JsFunction)>,
     /// The states a function of a `Pressable` read.
     pub press_reads: u8,
     /// What each mounted pill or sidebar item last passed to `openPopover`, by its instance.
@@ -604,6 +607,7 @@ impl PluginClientHostState {
             file_panel_exports: None,
             html_frames: BTreeMap::new(),
             press_states: BTreeMap::new(),
+            long_presses: BTreeMap::new(),
             press_reads: 0,
             item_popovers: BTreeMap::new(),
             pending_cleanups: Vec::new(),
@@ -832,6 +836,7 @@ impl PluginClientHostState {
         let _ = self.instances.remove(&id);
         self.item_popovers.remove(&id);
         self.press_states.retain(|(instance, _), _| *instance != id);
+        self.long_presses.retain(|(instance, _), _| *instance != id);
         let scopes: Vec<_> = self
             .hooks
             .keys()
@@ -2499,7 +2504,7 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
     let html_frame = crate::html_frame::component(context)?;
     module.set_export(&js_string!("HtmlFrame"), html_frame)?;
     let factory = context.eval(boa_engine::Source::from_bytes(
-        r#"((createElement, copyNative, useState, useRef, reportFailure) => {
+        r#"((createElement, copyNative, useState, useRef, reportFailure, showToast) => {
             // The pending state and error toast around a pill's press.
             function ComposerPill({ icon, label, title, disabled = false, onPress }) {
                 const pendingRef = useRef(false);
@@ -2543,10 +2548,11 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
                 if (typeof icon?.svg === "string") return createElement("Icon", { icon: { svg: icon.svg }, size, color });
                 return null;
             }
-            function useToast() {
-                const show = (message) => { console.log(message); };
-                return { show, error: (message) => console.error(message) };
-            }
+            const toast = {
+                show: (message, options) => showToast(message, options?.variant, options?.durationMs),
+                error: (message) => showToast(message, "error", 3200),
+            };
+            const useToast = () => toast;
             function copyText(text) {
                 return copyNative(String(text ?? ""));
             }
@@ -2561,6 +2567,8 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
     let ref_hook = NativeFunction::from_copy_closure(use_ref).to_js_function(context.realm());
     let report_failure =
         NativeFunction::from_copy_closure(composer_pill_failed).to_js_function(context.realm());
+    let show_toast =
+        NativeFunction::from_copy_closure(client_show_toast).to_js_function(context.realm());
     let helpers = factory
         .as_callable()
         .ok_or_else(|| type_error("client UI helper factory is not callable"))?
@@ -2572,6 +2580,7 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
                 JsValue::from(state_hook),
                 JsValue::from(ref_hook),
                 JsValue::from(report_failure),
+                JsValue::from(show_toast),
             ],
             context,
         )?;
@@ -2641,6 +2650,33 @@ fn is_external_http_url(url: &str) -> bool {
         None => host_port,
     };
     !host.is_empty() && !host.contains(['[', ']', '<', '>', '^', '|'])
+}
+
+fn client_show_toast(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let text = |index: usize| {
+        let value = args.get(index).and_then(JsValue::as_string);
+        value.map(|value| value.to_std_string_escaped())
+    };
+    let message = text(0).unwrap_or_default();
+    if message.trim().is_empty() {
+        return Ok(JsValue::undefined());
+    }
+    let variant = match text(1).as_deref() {
+        Some("info") => ToastVariant::Info,
+        Some("success") => ToastVariant::Success,
+        Some("warning") => ToastVariant::Warning,
+        Some("error") => ToastVariant::Error,
+        _ => ToastVariant::Default,
+    };
+    let duration = args.get(2).and_then(JsValue::as_number);
+    let duration = duration.filter(|duration| duration.is_finite());
+    let host = HostStateHandle::get(context)?.0.borrow().host.clone();
+    host.show_toast(PluginToast {
+        message,
+        variant,
+        seconds: duration.unwrap_or(2200.0) / 1000.0,
+    });
+    Ok(JsValue::undefined())
 }
 
 fn client_copy_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

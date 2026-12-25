@@ -1515,6 +1515,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.timeline_transforms.get_mut().apply(*rows)
             }
             BridgeEvent::PluginComposer(event) => state.apply_plugin_composer(event),
+            BridgeEvent::PluginToast { plugin_id, toast } => {
+                if state.plugin_allowed(&plugin_id) {
+                    state.compose.toast = Some(composer::Toast::new(toast));
+                }
+            }
             BridgeEvent::PluginComposerCall(call) => {
                 if state.plugin_allowed(&call.plugin_id) {
                     crate::plugin_composers::run(state, tx, *call);

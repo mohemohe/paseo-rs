@@ -25,6 +25,12 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    fn add(&mut self, timer: Timer) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.entries.insert(self.next_id, timer);
+        self.next_id
+    }
+
     fn earliest(&self) -> Option<(u32, Instant)> {
         self.entries
             .iter()
@@ -60,6 +66,18 @@ impl Schedule {
     }
 }
 
+/// Runs `callback` once after `delay`, unless the plugin stops first.
+pub(crate) fn once(context: &Context, delay: Duration, callback: JsFunction) {
+    if let Some(timers) = context.get_data::<Timers>() {
+        let due = Instant::now() + delay;
+        timers.borrow_mut().add(Timer {
+            due,
+            period: None,
+            callback,
+        });
+    }
+}
+
 pub(crate) fn install(context: &mut Context) -> Result<Timers, PluginError> {
     let timers: Timers = Rc::new(RefCell::new(Schedule::default()));
     context.insert_data(timers.clone());
@@ -71,16 +89,11 @@ pub(crate) fn install(context: &mut Context) -> Result<Timers, PluginError> {
         let delay =
             Duration::from_millis((args[1].to_number(context)? as u64).clamp(1, i32::MAX as u64));
         let mut timers = context.get_data::<Timers>().unwrap().borrow_mut();
-        timers.next_id = timers.next_id.wrapping_add(1);
-        let id = timers.next_id;
-        timers.entries.insert(
-            id,
-            Timer {
-                callback,
-                due: Instant::now() + delay,
-                period: args[2].to_boolean().then_some(delay),
-            },
-        );
+        let id = timers.add(Timer {
+            callback,
+            due: Instant::now() + delay,
+            period: args[2].to_boolean().then_some(delay),
+        });
         Ok(JsValue::from(id))
     })
     .to_js_function(context.realm());

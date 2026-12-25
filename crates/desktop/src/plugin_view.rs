@@ -1842,8 +1842,18 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         let revision = tree.revision;
         element = element
             .focusable(true)
-            .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
-                dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, handler_id);
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                let point = tx.press_point();
+                let payload = point.filter(|_| component == HostComponentKind::Pressable);
+                let payload = payload.map(|point| {
+                    serde_json::json!({
+                        "x": point.window_x, "y": point.window_y,
+                        "localX": point.x, "localY": point.y,
+                    })
+                });
+                dispatch_plugin_ui_event_with_payload(
+                    state, &plugin_id, &panel_id, revision, handler_id, payload,
+                );
             });
     }
     // A state that began before the control was disabled still ends.
@@ -1852,27 +1862,34 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         let plugin_id = plugin_id.to_owned();
         let panel_id = tree.panel_id.clone();
         let revision = tree.revision;
-        Some(move |state: &mut State, on: bool| {
-            if on && pressable_disabled {
-                return;
-            }
-            dispatch_plugin_ui_event_with_payload(
-                state,
-                &plugin_id,
-                &panel_id,
-                revision,
-                handler_id,
-                Some(on.into()),
-            );
-        })
+        Some(
+            move |state: &mut State, on: bool, point: Option<[f32; 4]>| {
+                if on && pressable_disabled {
+                    return;
+                }
+                dispatch_plugin_ui_event_with_payload(
+                    state,
+                    &plugin_id,
+                    &panel_id,
+                    revision,
+                    handler_id,
+                    Some(match point {
+                        Some([x, y, local_x, local_y]) => serde_json::json!({
+                            "on": on, "x": x, "y": y, "localX": local_x, "localY": local_y,
+                        }),
+                        None => on.into(),
+                    }),
+                );
+            },
+        )
     };
     if let Some(changed) = state_changed(paseo_plugin_ui::HOVERED_EVENT) {
-        element = element.on_hover_change(move |state: &mut State, on, _| changed(state, on));
+        element = element.on_hover_change(move |state: &mut State, on, _| changed(state, on, None));
     }
     if let Some(changed) = state_changed(paseo_plugin_ui::FOCUSED_EVENT) {
         element = element
             .focusable(!pressable_disabled)
-            .on_focus_change(move |state: &mut State, on, _| changed(state, on));
+            .on_focus_change(move |state: &mut State, on, _| changed(state, on, None));
     }
     // Space presses it, and holds it until the key comes up.
     for on in [true, false] {
@@ -1884,7 +1901,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             // Keys of a control inside it come here too. A release may come after focus moved.
             let own = !on || tx.focused() == Some(&path);
             if own && key.key == rune::Key::Text(" ".into()) && !tx.key_repeat() {
-                changed(state, on);
+                changed(state, on, None);
             }
             false
         };
@@ -1904,7 +1921,9 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             if let Some(changed) = &pressed
                 && drag.phase != rune::Phase::Move
             {
-                changed(state, drag.phase == rune::Phase::Down);
+                let [x, y] = drag.window_point();
+                let point = [x, y, drag.x, drag.y];
+                changed(state, drag.phase == rune::Phase::Down, Some(point));
             }
             let Some(handler_id) = pan else {
                 return;
@@ -3704,16 +3723,24 @@ mod tests {
             commands.collect::<Vec<_>>()
         };
         let state = |handler, on: bool| (handler, Some(json!(on)));
+        // The pointer comes with its place.
+        let at = |on| {
+            let mut point = json!({"x": 10.0, "y": 18.0, "localX": 10.0, "localY": 18.0});
+            if let Some(on) = on {
+                point["on"] = json!(on);
+            }
+            Some(point)
+        };
         rt.frame(0.0);
         rt.pointer_move(10.0, 18.0);
         rt.frame(0.016);
         assert_eq!(sent(), [state(4, true)]);
         rt.pointer_down(10.0, 18.0);
         rt.frame(0.016);
-        assert_eq!(sent(), [state(3, true), state(2, true)]);
+        assert_eq!(sent(), [state(3, true), (2, at(Some(true)))]);
         rt.pointer_up(10.0, 18.0);
         rt.frame(0.016);
-        assert_eq!(sent(), [state(2, false), (1, None)]);
+        assert_eq!(sent(), [(2, at(Some(false))), (1, at(None))]);
 
         let space = || rune::KeyEvent::from(rune::Key::Text(" ".into()));
         rt.key(space());
@@ -3745,7 +3772,12 @@ mod tests {
         rt.pointer_down(10.0, 18.0);
         rt.pointer_up(10.0, 18.0);
         rt.frame(0.016);
-        assert!(!sent().iter().any(|(_, on)| *on == Some(json!(true))));
+        let sent_disabled = sent();
+        let began = |payload: &Option<Value>| {
+            let payload = payload.as_ref().unwrap_or(&Value::Null);
+            *payload == json!(true) || payload["on"] == json!(true)
+        };
+        assert!(!sent_disabled.iter().any(|(_, payload)| began(payload)));
 
         // One that only shows its states takes focus too.
         rt.update(|state, _| {

@@ -1,14 +1,16 @@
 use serde_json::{Value, json};
 
+use std::time::{Duration, Instant};
+
 use crate::tests::start_synthetic;
 use crate::{
     FOCUSED_EVENT, HOVERED_EVENT, NeutralNode, NeutralUiTree, PRESSED_EVENT, PanelRenderInput,
-    PluginUiRuntime,
+    PluginUiEvent, PluginUiRuntime,
 };
 
 const PANEL: &str = r#"
 import {createElement as h, useState} from "react";
-import {Pressable, Text, TouchableOpacity, View} from "react-native";
+import {Pressable, Text, TouchableHighlight, TouchableOpacity, View} from "react-native";
 const Label = ({state}) => h(Text, null, state.hovered ? (state.pressed ? "both" : "over")
     : state.focused ? "focus" : "rest");
 export default client => {
@@ -24,7 +26,17 @@ export default client => {
             h(Pressable, {style: ({focused, hovered}) =>
                 ({borderColor: focused ? "red" : hovered ? "green" : "blue"})}),
             h(TouchableOpacity, {onPressIn: note("in"), onPressOut: note("out")}),
-            h(Text, null, log.join()));
+            h(Text, null, log.join()),
+            h(Pressable, {onPress: note("short"), onLongPress: () => note("long" + log.length)(),
+                onPressIn: note("down"), delayLongPress: 10, delayPressIn: 0}),
+            h(TouchableHighlight, {onPress: note("lit"), underlayColor: "red"}, h(Text, null, "a")),
+            h(TouchableHighlight, null, "b"),
+            h(Pressable, {delayLongPress: 10, delayPressIn: 0, ...Object.fromEntries(
+                ["onPress", "onPressIn", "onLongPress"].map(name => [name, event => {
+                    event.stopPropagation();
+                    const {pageX, locationY} = event.nativeEvent;
+                    note(`${name}:${pageX}:${locationY}`)();
+                }]))}));
     }});
     return () => {};
 };"#;
@@ -89,15 +101,80 @@ impl Panel {
     }
 
     fn send(&mut self, index: usize, event: &str, payload: Option<bool>) {
+        self.send_json(index, event, payload.map(Value::from));
+    }
+
+    /// Waits for what a timer draws.
+    fn wait_for_text(&mut self, index: usize, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.text(index) != text {
+            assert!(Instant::now() < deadline, "{}", self.text(index));
+            for event in self.runtime.drain_events() {
+                if let PluginUiEvent::PanelRendered { tree } = event {
+                    self.tree = tree;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn send_json(&mut self, index: usize, event: &str, payload: Option<Value>) {
         let events = self.events(index);
         let (_, id) = events.iter().find(|(name, _)| *name == event).unwrap();
-        let payload = payload.map(Value::from);
         let revision = self.tree.revision;
         let tree = self
             .runtime
             .dispatch_ui_event_with_payload(revision, *id, payload);
         self.tree = tree.unwrap();
     }
+}
+
+#[test]
+fn a_long_press_is_not_a_click() {
+    let mut panel = Panel::new();
+    assert_eq!(panel.names(6), ["onPress", PRESSED_EVENT]);
+    panel.send_json(6, PRESSED_EVENT, Some(json!({"on": true})));
+    // The handler of the last render runs, which knows of the press.
+    panel.wait_for_text(5, "down,long1");
+    panel.send(6, PRESSED_EVENT, Some(false));
+    panel.send(6, "onPress", None);
+    assert_eq!(panel.text(5), "down,long1");
+
+    panel.send_json(6, PRESSED_EVENT, Some(json!({"on": true})));
+    panel.send_json(6, PRESSED_EVENT, Some(json!({"on": false})));
+    panel.send(6, "onPress", None);
+    std::thread::sleep(Duration::from_millis(30));
+    let input = PanelRenderInput::new("wks", "Workspace");
+    panel.tree = panel.runtime.render_workspace_panel("page", input).unwrap();
+    assert_eq!(panel.text(5), "down,long1,down,short");
+    panel.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn press_handlers_take_the_point_of_the_pointer() {
+    let mut panel = Panel::new();
+    let at = |x: i32| json!({"on": true, "x": x, "y": 2, "localX": 3, "localY": 4});
+    panel.send_json(9, "onPress", Some(at(5)));
+    panel.send(9, "onPress", None);
+    panel.send_json(9, PRESSED_EVENT, Some(at(6)));
+    let log = "onPress:5:4,onPress:0:0,onPressIn:6:4,onLongPress:6:4";
+    panel.wait_for_text(5, log);
+    panel.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_touchable_highlight_shows_its_underlay_while_pressed() {
+    let mut panel = Panel::new();
+    assert_eq!(panel.names(8), [""; 0]);
+    panel.send(7, PRESSED_EVENT, Some(true));
+    assert_eq!(panel.style(7)["backgroundColor"], "red");
+    let NeutralNode::Element { children, .. } = panel.child(7) else {
+        panic!("{:?}", panel.child(7));
+    };
+    assert!(matches!(&children[0], NeutralNode::Element { style, .. } if style["opacity"] == 0.85));
+    panel.send(7, PRESSED_EVENT, Some(false));
+    assert_eq!(panel.style(7), json!({}));
+    panel.runtime.shutdown().unwrap();
 }
 
 #[test]

@@ -61,6 +61,7 @@ struct FakeHost {
     rpc_calls: Mutex<Vec<RpcCall>>,
     cancelled_agents: Mutex<Vec<u64>>,
     copied: Mutex<Vec<String>>,
+    toasts: Mutex<Vec<crate::PluginToast>>,
 }
 
 impl FakeHost {
@@ -178,6 +179,10 @@ impl PluginClientHost for FakeHost {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(operation_id);
         }
+    }
+
+    fn show_toast(&self, toast: crate::PluginToast) {
+        self.toasts.lock().unwrap().push(toast);
     }
 
     fn copy_text(&self, text: &str) -> Result<(), String> {
@@ -5132,6 +5137,49 @@ fn copy_text_uses_the_client_host() {
             .unwrap_or_else(|p| p.into_inner())
             .as_slice(),
         ["copied value"]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_toast_is_shown_by_the_client_host() {
+    use crate::{PluginToast, ToastVariant};
+
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_synthetic_with_host(
+        r#"import { createElement as h, useEffect } from "react";
+        import { useToast } from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addWorkspacePanel({
+                id: "toast", title: "Toast", Component() {
+                    const toast = useToast();
+                    useEffect(() => {
+                        toast.show("Saved", { variant: "success", durationMs: 500 });
+                        toast.show("Plain");
+                        toast.show(" ");
+                        toast.error("Failed");
+                    }, [toast]);
+                    return h("Text", null, "Toast");
+                }
+            });
+            return () => {};
+        };"#,
+        host.clone(),
+    )
+    .unwrap();
+    runtime.render_workspace_panel("toast", input()).unwrap();
+    let toast = |message: &str, variant, seconds| PluginToast {
+        message: message.into(),
+        variant,
+        seconds,
+    };
+    assert_eq!(
+        *host.toasts.lock().unwrap(),
+        [
+            toast("Saved", ToastVariant::Success, 0.5),
+            toast("Plain", ToastVariant::Default, 2.2),
+            toast("Failed", ToastVariant::Error, 3.2),
+        ]
     );
     runtime.shutdown().unwrap();
 }
