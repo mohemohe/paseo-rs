@@ -164,6 +164,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
         }
     }
 
+    /// Drops the events that came in so far.
+    pub fn forget(&mut self, name: &str) {
+        self.events.retain(|event| event["type"] != name);
+    }
+
     pub async fn event(&mut self, name: &str) -> Value {
         loop {
             if let Some(i) = self.events.iter().position(|event| event["type"] == name) {

@@ -2579,6 +2579,13 @@ pub struct AgentSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub waiting_on: Option<u64>,
+    /// `waitingOn` without the agents of other hosts. Older daemons omit it.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_waiting_on: Option<u64>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub active_turn: OptionalNullable<AgentActiveTurn>,
     pub capabilities: AgentCapabilityFlags,

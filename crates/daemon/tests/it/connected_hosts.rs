@@ -826,7 +826,7 @@ async fn routed_client_config_subscription_and_disconnect() {
     a.shutdown().await.unwrap();
 }
 
-async fn connect_host(admin: &mut Client, b: &paseo_daemon::DaemonHandle) -> Value {
+pub(crate) async fn connect_host(admin: &mut Client, b: &paseo_daemon::DaemonHandle) -> Value {
     let sid = observe(admin).await;
     let id = add(admin, b.local_addr().to_string()).await;
     wait(admin, &sid, &id, "online").await["serverId"].clone()

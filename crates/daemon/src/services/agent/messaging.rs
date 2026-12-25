@@ -164,8 +164,10 @@ impl AgentService {
         if record.internal == Some(true) {
             return Err(format!("Unknown agent '{target}'"));
         }
-        if request.source_agent_id.is_none() {
-            // A top-level prompt is a direct client turn, not an agent queue entry.
+        if request.source_agent_id.is_none()
+            && request.active_turn_behavior != Some(AgentActiveTurnBehavior::Queue)
+        {
+            // A top-level prompt is a direct client turn unless it asks to wait.
             let behavior = request
                 .active_turn_behavior
                 .unwrap_or(AgentActiveTurnBehavior::Interrupt);

@@ -1,9 +1,11 @@
+mod client;
 pub(crate) mod link;
 mod route;
 mod session;
 mod target;
 mod virtual_socket;
 
+pub(crate) use client::HostClient;
 pub(crate) use session::HostSession;
 
 use crate::router::SessionContext;

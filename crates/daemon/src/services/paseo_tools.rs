@@ -4,7 +4,7 @@
 //! Some(handler(...).await). See workspaces for an object schema. Add fields
 //! under properties with types and descriptions, and required names in required.
 //! In handlers use parse_args::<Args>(args)? with camelCase serde fields and
-//! ctx.check_server_id(args.server_id.as_deref())? for host-aware tools.
+//! list the tool in HOST_TOOLS when hosts.rs can run it on another host.
 //! Trust scope for session identity. Use ctx.agent()?, ctx.workspace()?,
 //! ctx.schedule()?, ctx.config(), ctx.browser() and ctx.server_id().
 //! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error.
@@ -12,6 +12,7 @@ mod agent_messaging;
 mod agents;
 mod browser;
 mod change_requests;
+mod hosts;
 pub(crate) mod mcp;
 pub(super) mod plugin_tools;
 mod providers;
@@ -20,7 +21,8 @@ mod terminals;
 mod workspaces;
 
 use super::{
-    AgentService, WorkspaceService, browser::BrowserToolsBroker, daemon_config::DaemonConfigStore,
+    AgentService, WorkspaceService, browser::BrowserToolsBroker,
+    connected_hosts::ConnectedHostsService, daemon_config::DaemonConfigStore,
     schedule::service::ScheduleService,
 };
 use paseo_protocol::DaemonPermission;
@@ -133,6 +135,7 @@ pub(crate) struct ToolContext {
     pub(super) schedule: Weak<ScheduleService>,
     pub(super) config: DaemonConfigStore,
     pub(super) browser: BrowserToolsBroker,
+    pub(super) hosts: Arc<ConnectedHostsService>,
     pub(super) info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 
@@ -165,15 +168,18 @@ impl ToolContext {
     pub fn server_id(&self) -> &str {
         self.info.server_id.as_str()
     }
-    pub fn check_server_id(&self, id: Option<&str>) -> Result<(), String> {
-        if let Some(id) = id
-            && id != self.server_id()
-        {
-            return Err(format!(
-                "Remote hosts are not supported by this daemon: {id}"
-            ));
+    pub(crate) fn hosts(&self) -> &Arc<ConnectedHostsService> {
+        &self.hosts
+    }
+    /// The host a tool is asked to work on, unless that is this one.
+    fn other_host(&self, args: &Value) -> Result<Option<String>, String> {
+        match args.get("serverId") {
+            None => Ok(None),
+            Some(Value::String(id)) if !id.is_empty() => {
+                Ok((id != self.server_id()).then(|| id.clone()))
+            }
+            Some(_) => Err("serverId must be a non-empty string".into()),
         }
-        Ok(())
     }
 }
 
@@ -268,25 +274,44 @@ pub(crate) fn permission(tool: &str) -> DaemonPermission {
     }
 }
 
+/// The tools that also work on connected hosts. Their results name the host.
+const HOST_TOOLS: [&str; 9] = [
+    "create_agent",
+    "create_workspace",
+    "list_workspaces",
+    "inspect_workspace",
+    "update_workspace",
+    "send_agent_prompt",
+    "get_agent_status",
+    "get_agent_activity",
+    "list_agents",
+];
+
 pub(crate) async fn call(
     ctx: &ToolContext,
     scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
+    let host_tool = HOST_TOOLS.contains(&name);
+    if host_tool {
+        match ctx.other_host(&args) {
+            Ok(None) => {}
+            Ok(Some(server)) => {
+                return Some(Box::pin(hosts::call(ctx, scope, name, &server, args)).await);
+            }
+            Err(error) => return Some(Err(error)),
+        }
+    } else if !matches!(name, "subscribe_agent" | "unsubscribe_agent")
+        && let Ok(Some(server)) = ctx.other_host(&args)
+        && definitions(false).iter().any(|tool| tool.name == name)
+    {
+        // It would do to this host what was meant for the other one.
+        return Some(Err(format!("{name} cannot run on another host: {server}")));
+    }
     let mut result = dispatch(ctx, scope, name, args).await?;
-    if matches!(
-        name,
-        "create_agent"
-            | "create_workspace"
-            | "list_workspaces"
-            | "inspect_workspace"
-            | "update_workspace"
-            | "send_agent_prompt"
-            | "get_agent_status"
-            | "get_agent_activity"
-            | "list_agents"
-    ) && let Ok(output) = &mut result
+    if host_tool
+        && let Ok(output) = &mut result
         && !output.is_error
         && let Some(fields) = output.structured_content.as_object_mut()
     {

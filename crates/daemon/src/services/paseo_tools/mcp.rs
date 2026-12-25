@@ -169,6 +169,12 @@ pub(crate) fn test_context() -> ToolContext {
             &launch,
         ),
         browser: Default::default(),
+        hosts: crate::services::connected_hosts::ConnectedHostsService::new(
+            home.path(),
+            &launch.server_info,
+            None,
+            "ssh".into(),
+        ),
         info: launch.server_info,
     }
 }

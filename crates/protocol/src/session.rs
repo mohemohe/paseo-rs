@@ -3979,6 +3979,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "internalWorkspaces"
             | "backgroundWorkspaces"
             | "backgroundAgents"
+            | "discoveryQuery"
             | "toolPolicyEvaluation"
             | "providersSnapshot"
             | "connectedHosts"

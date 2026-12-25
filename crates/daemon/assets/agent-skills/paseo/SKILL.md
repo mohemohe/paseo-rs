@@ -9,7 +9,7 @@ Paseo is a remote daemon that manages coding agents, terminals. Control it throu
 
 Call `list_hosts` to discover the calling daemon (`self`) and its registered destinations (`hosts`). Use a destination's `serverId` for tool calls; labels are display names.
 
-`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
+`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `subscribe_agent`, `unsubscribe_agent`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
 
 Keep an agent's `{ serverId, agentId }` together. For example, call `send_agent_prompt` with:
 
@@ -88,9 +88,9 @@ Detach on an existing subagent is an explicit user action in the subagents track
 
 Agent-scoped `create_agent` defaults `subscribe` to `true` when attached (`detached: false`) and `false` when `detached: true`. Pass `subscribe` explicitly to override either default. Subscriptions are durable across turns and restarts.
 
-**`subscribe_agent`** — `{ agentId }`. Create a durable subscription to receive updates when an agent settles (idle with no active work or PR watches), errors, needs input, or closes while active.
+**`subscribe_agent`** — `{ agentId, serverId? }`. Create a durable subscription to receive updates when an agent settles (idle with no active work or PR watches), errors, needs input, or closes while active.
 
-**`unsubscribe_agent`** — `{ agentId }`. Remove a durable subscription (idempotent).
+**`unsubscribe_agent`** — `{ agentId, serverId? }`. Remove a durable subscription (idempotent).
 
 **`list_agent_subscriptions`** — `{}`. List your active durable agent subscriptions.
 

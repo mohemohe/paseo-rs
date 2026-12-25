@@ -557,9 +557,11 @@ pub(super) async fn settled_wait(
     agent_id: &str,
     undispatched: &mut HashSet<String>,
 ) -> Result<Option<SettledWait>, String> {
-    if inner.state.lock().await.restarting.contains(agent_id) {
+    let state = inner.state.lock().await;
+    if state.restarting.contains(agent_id) || state.subscriptions.is_closing(agent_id) {
         return Ok(None);
     }
+    drop(state);
     if !undispatched.is_empty() {
         if !dispatch_settled(inner.clone(), agent_id, undispatched).await? {
             return Ok(None);

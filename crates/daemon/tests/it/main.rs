@@ -81,6 +81,7 @@ mod palette;
 mod paseo_tools_agents;
 mod paseo_tools_change_requests;
 mod paseo_tools_core;
+mod paseo_tools_hosts;
 mod paseo_tools_messaging;
 mod paseo_tools_plugins;
 mod paseo_tools_providers;

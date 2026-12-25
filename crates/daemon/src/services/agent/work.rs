@@ -107,7 +107,8 @@ pub(super) async fn sync(inner: &AgentServiceInner) {
             .collect();
         let work = inner.storage.work();
         let awaited = subscriptions::awaited(&state, work);
-        work.set_live(&provider, &awaited)
+        let awaited_here = subscriptions::awaited_here(&state, work);
+        work.set_live(&provider, &awaited, &awaited_here)
     };
     if let Some(changes) = inner.work_changes.0.get() {
         for agent_id in changed {
@@ -130,6 +131,7 @@ pub(super) fn apply(snapshot: &mut AgentSnapshot, work: &AgentWork) {
         heartbeat_count: Some(work.heartbeats()).filter(|count| *count > 0),
     });
     snapshot.waiting_on = Some(work.waiting_on());
+    snapshot.local_waiting_on = Some(work.local_waiting_on());
 }
 
 pub(super) fn is_daemon_item(id: &str) -> bool {

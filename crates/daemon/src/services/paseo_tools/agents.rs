@@ -124,7 +124,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-fn discovery(mut a: AgentSnapshot) -> Value {
+pub(super) fn discovery(mut a: AgentSnapshot) -> Value {
     let model = a
         .runtime_info
         .as_ref()
@@ -144,6 +144,9 @@ fn discovery(mut a: AgentSnapshot) -> Value {
     }
     if let Some(reason) = a.attention_reason.as_value() {
         item["attentionReason"] = json!(reason);
+    }
+    if let Some(count) = a.waiting_on.filter(|count| *count > 0) {
+        item["waitingOn"] = json!(count);
     }
     if a.background == Some(true) {
         item["background"] = json!(true);
@@ -274,9 +277,6 @@ pub(super) async fn call(
 async fn run(ctx: &ToolContext, scope: &ToolScope, name: &str, args: Value) -> ToolResult {
     let service = ctx.agent()?;
     let output = ToolOutput::structured;
-    if let Some(server) = args.get("serverId") {
-        ctx.check_server_id(Some(&parse_args::<String>(server.clone())?))?;
-    }
     if name == "list_agents" {
         let limit = args
             .get("limit")

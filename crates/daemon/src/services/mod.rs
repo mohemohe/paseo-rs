@@ -260,6 +260,12 @@ impl DaemonServices {
             integrations.plugin_registry,
         ));
         agent.attach_plugin(Arc::downgrade(&plugin));
+        let connected_hosts = connected_hosts::ConnectedHostsService::new(
+            &paseo_home,
+            &launch.server_info,
+            launch.options.connected_hosts_tls_config.clone(),
+            integrations.ssh_program.clone(),
+        );
         let tool_context = paseo_tools::ToolContext {
             plugin_tools: paseo_tools::plugin_tools::Registry::new(&plugin),
             workspace: paseo_tools::WorkspaceTools {
@@ -269,6 +275,7 @@ impl DaemonServices {
             schedule: Arc::downgrade(&schedule),
             config: daemon_config.clone(),
             browser: browser.clone(),
+            hosts: Arc::clone(&connected_hosts),
             info: launch.server_info.clone(),
         };
         agent.set_paseo_mcp(tool_context.clone());
@@ -291,12 +298,7 @@ impl DaemonServices {
             tool_context,
             mcp_server,
             change_requests,
-            connected_hosts: connected_hosts::ConnectedHostsService::new(
-                &paseo_home,
-                &launch.server_info,
-                launch.options.connected_hosts_tls_config.clone(),
-                integrations.ssh_program.clone(),
-            ),
+            connected_hosts,
             network: network_tunnel::Network::new(
                 integrations.network_interfaces,
                 listen.parse().ok(),

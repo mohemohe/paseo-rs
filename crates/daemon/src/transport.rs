@@ -1549,6 +1549,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("checkoutDiscardChanges".to_owned(), Value::Bool(true)),
                 ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
                 ("backgroundAgents".to_owned(), Value::Bool(true)),
+                ("discoveryQuery".to_owned(), Value::Bool(true)),
                 ("toolPolicyEvaluation".to_owned(), Value::Bool(true)),
                 ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
                 ("agentRequestReceipts".to_owned(), Value::Bool(true)),

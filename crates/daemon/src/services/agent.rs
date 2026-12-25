@@ -41,7 +41,9 @@ pub(crate) mod work;
 mod workspace_actions;
 mod workspace_create;
 
+pub(crate) use directory::select_agents;
 use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
+pub(crate) use fork_context::summarize_activity;
 use provider_instances::{Instance, InstanceLaunch, instance_of};
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
 pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
@@ -2056,6 +2058,7 @@ impl AgentService {
             creations.closed = true;
             std::mem::take(&mut creations.tasks)
         };
+        self.inner.state.lock().await.subscriptions.stop_following();
         note_agent_change(&self.inner);
         self.inner.snapshots.stop_refresh_worker().await;
         let finished =
@@ -8263,6 +8266,7 @@ fn snapshot_from_record_with_live(
         status: wire_status(record.last_status),
         background_work: None,
         waiting_on: None,
+        local_waiting_on: None,
         active_turn: OptionalNullable::Missing,
         capabilities: capabilities.unwrap_or_else(|| default_stored_capabilities(record)),
         current_mode_id: RequiredNullable::from(

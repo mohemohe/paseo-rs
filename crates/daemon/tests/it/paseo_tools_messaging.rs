@@ -808,7 +808,7 @@ async fn rejects_self_unsupported_provider_and_invalid_settings() {
         (
             "send_agent_prompt",
             json!({"agentId":caller,"prompt":"x","serverId":"elsewhere"}),
-            "Remote hosts",
+            "Unknown host elsewhere",
         ),
     ] {
         let result = f.call_tool(&caller, name, args).await;

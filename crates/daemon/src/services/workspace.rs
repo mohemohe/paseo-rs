@@ -1279,6 +1279,30 @@ impl<'a> WorkspaceFilter<'a> {
     }
 }
 
+fn recency(row: &WorkspaceDescriptor) -> i64 {
+    latest([
+        row.last_user_message_at.as_value(),
+        row.updated_at.as_ref(),
+        row.created_at.as_ref(),
+    ])
+}
+
+/// Filters and ranks the workspaces of a host that cannot do it itself.
+pub(crate) fn select_workspaces(
+    rows: Vec<WorkspaceDescriptor>,
+    filter: &WorkspaceDirectoryFilter,
+) -> Vec<WorkspaceDescriptor> {
+    let filter = WorkspaceFilter::new(Some(filter));
+    let mut found: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| filter.evaluate(&row).map(|class| (class, row)))
+        .collect();
+    found.sort_by_cached_key(|(class, row)| {
+        (*class, std::cmp::Reverse(recency(row)), row.id.clone())
+    });
+    found.into_iter().map(|(_, row)| row).collect()
+}
+
 fn collect_metadata(value: &Value, depth: u8, fields: &mut Vec<String>) {
     if fields.len() >= 64 {
         return;
@@ -2348,18 +2372,7 @@ fn list_workspaces_blocking(
         let Some(class) = filter.evaluate(&descriptor) else {
             continue;
         };
-        let recency = [
-            descriptor.last_user_message_at.as_value(),
-            descriptor.updated_at.as_ref(),
-            descriptor.created_at.as_ref(),
-        ]
-        .into_iter()
-        .map(|at| {
-            at.and_then(|value| iso8601_to_unix_ms(value))
-                .unwrap_or_default()
-        })
-        .max()
-        .unwrap_or_default();
+        let recency = recency(&descriptor);
         sort_values.push(EntrySortValues {
             id: descriptor.id.clone(),
             match_rank: class.map(MatchClass::rank),
@@ -2487,6 +2500,14 @@ fn list_workspaces_blocking(
             has_more,
         },
     })
+}
+
+/// The last of the dates, in milliseconds. One that is missing or not a date counts as 0.
+pub(crate) fn latest<const N: usize>(dates: [Option<&String>; N]) -> i64 {
+    let dates = dates.into_iter().flatten();
+    dates
+        .filter_map(|date| iso8601_to_unix_ms(date))
+        .fold(0, i64::max)
 }
 
 /// Parse daemon UTC timestamps and client timestamps with numeric offsets.

@@ -12,17 +12,17 @@ use tokio::{
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const REDIRECT: &str = "http://localhost:9999/callback";
-const JSON: &str = "Content-Type: application/json\r\n";
+pub(crate) const JSON: &str = "Content-Type: application/json\r\n";
 const FORM: &str = "Content-Type: application/x-www-form-urlencoded\r\n";
 
-struct Reply {
+pub(crate) struct Reply {
     status: u16,
     head: String,
     body: String,
 }
 
 impl Reply {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.body).expect(&self.body)
     }
 
@@ -37,7 +37,13 @@ impl Reply {
     }
 }
 
-async fn send(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> Reply {
+pub(crate) async fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> Reply {
     timeout(Duration::from_secs(10), async {
         let mut socket = TcpStream::connect(addr).await.unwrap();
         let host = if headers.contains("Host:") {
@@ -77,7 +83,7 @@ async fn tools(addr: SocketAddr, path: &str, headers: &str) -> Vec<String> {
         .collect()
 }
 
-async fn configure(client: &mut Client, patch: Value) -> Value {
+pub(crate) async fn configure(client: &mut Client, patch: Value) -> Value {
     let mut request = json!({"type":"mcp_server.configure.request"});
     request
         .as_object_mut()

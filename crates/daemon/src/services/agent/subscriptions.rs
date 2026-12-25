@@ -10,6 +10,9 @@ use paseo_core::agent_subscriptions::{AgentSubscription, AgentSubscriptionStore}
 use paseo_core::agent_work::AgentWorkStore;
 use paseo_protocol::{AgentMessageEvent, ToolCallStatus};
 
+mod remote;
+use remote::Remote;
+
 const MESSAGE_LIMIT: usize = 4000;
 const ERROR_LIMIT: usize = 2000;
 /// What the subscriber counts as told when the agent never ran a turn.
@@ -28,6 +31,8 @@ pub(super) struct Subscriptions {
     notice_turns: HashMap<String, HashMap<String, HashSet<String>>>,
     /// Agents being archived or deleted. `closed` tells their subscribers.
     closing: HashSet<String>,
+    /// The subscriptions to agents of connected hosts.
+    remote: Vec<Remote>,
 }
 
 struct Watch {
@@ -64,11 +69,26 @@ struct Failure {
 #[derive(Default)]
 struct Report {
     reported: bool,
+    worked_since: bool,
     turn_ended: bool,
     running_tools: HashSet<String>,
+    /// The agent's running calls of the tool it reports with.
+    sending: HashSet<String>,
+    /// The agent reported from another host, whose word of the call that did it is still to come.
+    call_expected: bool,
 }
 
 impl Report {
+    fn mark(&mut self, remote: bool) {
+        self.reported = true;
+        self.worked_since = false;
+        self.call_expected = remote && self.sending.is_empty();
+    }
+
+    fn told(&self) -> bool {
+        self.reported && !self.worked_since
+    }
+
     fn observe(&mut self, event: &AgentStreamEvent) {
         match event {
             // A queued prompt outlives the turn before it, however that ends.
@@ -76,9 +96,7 @@ impl Report {
             | AgentStreamEvent::TurnFailed { .. }
             | AgentStreamEvent::TurnCanceled { .. } => self.turn_ended = true,
             AgentStreamEvent::TurnStarted { .. } if self.turn_ended => {
-                self.turn_ended = false;
-                self.reported = false;
-                self.running_tools.clear();
+                *self = Self::default();
             }
             AgentStreamEvent::Timeline { item, .. } => {
                 let AgentTimelineItem::ToolCall {
@@ -98,15 +116,23 @@ impl Report {
                 ) || name.ends_with("__send_agent_prompt")
                     || name.ends_with(".send_agent_prompt")
                 {
+                    if *status == ToolCallStatus::Running {
+                        self.sending.insert(call_id.clone());
+                    } else {
+                        self.sending.remove(call_id);
+                    }
+                    if std::mem::take(&mut self.call_expected) {
+                        self.worked_since = false;
+                    }
                     return;
                 }
                 // A result from work already in flight before the report
                 // isn't evidence that the agent started more work.
                 if *status == ToolCallStatus::Running {
                     self.running_tools.insert(call_id.clone());
-                    self.reported = false;
+                    self.worked_since = true;
                 } else if !self.running_tools.remove(call_id) {
-                    self.reported = false;
+                    self.worked_since = true;
                 }
             }
             _ => {}
@@ -192,18 +218,44 @@ impl Subscriptions {
             .filter(|watch| watch.record.id == record.id)
     }
 
-    pub(super) fn is_subscribed(&self, subscriber: &str, target: &str) -> bool {
+    /// The record of a subscription, and whether its subscriber is just being told something.
+    fn delivery(
+        &mut self,
+        record: &AgentSubscription,
+    ) -> Option<(&mut AgentSubscription, &mut bool)> {
+        if record.target_server_id.is_some() {
+            let remote = self.remote.iter_mut().find(|r| r.record.id == record.id)?;
+            return Some((&mut remote.record, &mut remote.delivering));
+        }
+        let watch = self.get_mut(record)?;
+        Some((&mut watch.record, &mut watch.delivering))
+    }
+
+    /// `server` is the host of an agent that isn't this daemon's.
+    pub(super) fn is_subscribed(
+        &self,
+        subscriber: &str,
+        server: Option<&str>,
+        target: &str,
+    ) -> bool {
+        if let Some(server) = server {
+            return self.remote(subscriber, server, target).is_some();
+        }
         self.watches
             .get(target)
             .is_some_and(|by| by.contains_key(subscriber))
     }
 
-    fn take(&mut self, gone: impl Fn(&AgentSubscription) -> bool) -> Vec<Watch> {
-        let mut taken = Vec::new();
+    fn take(&mut self, gone: impl Fn(&AgentSubscription) -> bool) -> Vec<AgentSubscription> {
+        let mut taken: Vec<_> = self
+            .remote
+            .extract_if(.., |remote| gone(&remote.record))
+            .map(|remote| remote.record)
+            .collect();
         self.watches.retain(|_, by| {
             taken.extend(
                 by.extract_if(|_, watch| gone(&watch.record))
-                    .map(|(_, w)| w),
+                    .map(|(_, watch)| watch.record),
             );
             !by.is_empty()
         });
@@ -272,12 +324,19 @@ impl Subscriptions {
         if let Some(source) = source.map(LosslessJson::lossy_value)
             && source["kind"] == "agent-message"
             && let Some(sender) = source["agentId"].as_str()
-            && let Some(watch) = self
+        {
+            let remote = source["serverId"]
+                .as_str()
+                .and_then(|server| self.remote_mut(recipient, server, sender));
+            if let Some(remote) = remote {
+                remote.report.mark(true);
+            } else if let Some(watch) = self
                 .watches
                 .get_mut(sender)
                 .and_then(|by| by.get_mut(recipient))
-        {
-            watch.report.reported = true;
+            {
+                watch.report.mark(false);
+            }
         }
         let notifier = notifier(source);
         let mut watched = false;
@@ -330,8 +389,12 @@ impl Subscriptions {
         }
     }
 
-    pub(super) fn stop_closing(&mut self, agent: &str) {
-        self.closing.remove(agent);
+    pub(super) fn stop_closing(&mut self, agent: &str) -> bool {
+        self.closing.remove(agent)
+    }
+
+    pub(super) fn is_closing(&self, agent: &str) -> bool {
+        self.closing.contains(agent)
     }
 
     #[cfg(test)]
@@ -361,6 +424,8 @@ impl Root {
 struct Graph<'a> {
     subscriptions: &'a Subscriptions,
     roots: HashMap<&'a str, Root>,
+    /// Leaves out what the agents of other hosts do.
+    only_here: bool,
 }
 
 impl<'a> Graph<'a> {
@@ -403,6 +468,7 @@ impl<'a> Graph<'a> {
         Self {
             subscriptions,
             roots,
+            only_here: false,
         }
     }
 
@@ -432,6 +498,13 @@ impl<'a> Graph<'a> {
         self.subscriptions
             .outgoing(agent)
             .any(|watch| self.reaches(watch, &visited, untold))
+            || self.waits_abroad(agent)
+    }
+
+    /// Whether `agent` waits for one of another host.
+    fn waits_abroad(&self, agent: &str) -> bool {
+        let mut remote = self.subscriptions.remote.iter();
+        !self.only_here && remote.any(|r| r.record.subscriber_agent_id == agent && r.awaited())
     }
 
     fn settled(&self, watch: &Watch, untold: bool) -> bool {
@@ -448,11 +521,27 @@ impl<'a> Graph<'a> {
 
 /// How many agents each subscriber still waits to hear from.
 pub(super) fn awaited(state: &AgentServiceState, work: &AgentWorkStore) -> HashMap<String, u64> {
-    let mut counts = HashMap::new();
-    if state.subscriptions.watches.is_empty() {
-        return counts;
+    let mut counts = count(state, Graph::new(state, work));
+    for remote in state.subscriptions.remote.iter().filter(|r| r.awaited()) {
+        let subscriber = remote.record.subscriber_agent_id.clone();
+        *counts.entry(subscriber).or_default() += 1;
     }
-    let graph = Graph::new(state, work);
+    counts
+}
+
+/// The same without the agents of other hosts. Two hosts whose agents wait for each other would
+/// else keep each other waiting.
+pub(super) fn awaited_here(
+    state: &AgentServiceState,
+    work: &AgentWorkStore,
+) -> HashMap<String, u64> {
+    let mut graph = Graph::new(state, work);
+    graph.only_here = true;
+    count(state, graph)
+}
+
+fn count(state: &AgentServiceState, graph: Graph) -> HashMap<String, u64> {
+    let mut counts = HashMap::new();
     for watch in state.subscriptions.all() {
         let subscriber = &watch.record.subscriber_agent_id;
         if graph.reaches(watch, &[subscriber], true) {
@@ -623,7 +712,7 @@ async fn collect(inner: &AgentServiceInner) -> Result<Vec<(AgentSubscription, Ou
             watch.delivering = true;
             let outcome = Outcome::Settled {
                 ended: watch.ended.take(),
-                reported: watch.report.reported,
+                reported: watch.report.told(),
             };
             due.push((record, outcome));
         }
@@ -656,12 +745,12 @@ async fn settle(inner: &Arc<AgentServiceInner>, record: AgentSubscription, outco
 async fn finish(inner: &AgentServiceInner, record: &AgentSubscription, known: Option<String>) {
     {
         let mut state = inner.state.lock().await;
-        let Some(watch) = state.subscriptions.get_mut(record) else {
+        let Some((record, delivering)) = state.subscriptions.delivery(record) else {
             return;
         };
-        watch.delivering = false;
+        *delivering = false;
         if known.is_some() {
-            watch.record.last_notified_turn_id.clone_from(&known);
+            record.last_notified_turn_id.clone_from(&known);
         }
     }
     if let Some(turn) = known {
@@ -732,49 +821,63 @@ async fn notice(
     };
     let last = history::last_assistant_message(inner.clone(), &target.id).await;
     let mut body = String::new();
-    if let Some(error) = error
-        .as_deref()
-        .map(trim_javascript_whitespace)
-        .filter(|error| !error.is_empty())
-    {
-        let _ = write!(body, "\n\nError: {}", utf16_prefix(error, ERROR_LIMIT));
-        let length = error.encode_utf16().count();
-        if length > ERROR_LIMIT {
-            let _ = write!(body, "\n[truncated {} chars]", length - ERROR_LIMIT);
-        }
-    }
+    write_error(&mut body, error.as_deref());
     if let (Some(request), Some(ctx)) = (permission, inner.paseo_mcp.get()) {
-        let permission = json!({
-            "agentId": target.id, "serverId": ctx.server_id(),
-            "requestId": request.id, "request": request,
-        });
-        let _ = write!(
-            body,
-            "\n\nRespond with `respond_to_permission` using the `agentId` and `requestId` below.\n\n<permission-request>\n{permission:#}\n</permission-request>"
+        write_permission(
+            &mut body,
+            &target.id,
+            ctx.server_id(),
+            &request.id,
+            &json!(request),
         );
     }
-    if let Some(text) = last
-        .as_deref()
-        .map(trim_javascript_whitespace)
-        .filter(|text| !text.is_empty())
-    {
-        let _ = write!(
-            body,
-            "\n\n<agent-response>\n{}",
-            utf16_prefix(text, MESSAGE_LIMIT)
-        );
-        let length = text.encode_utf16().count();
-        if length > MESSAGE_LIMIT {
-            let _ = write!(
-                body,
-                "\n[truncated {} chars; use get_agent_activity for the full response]",
-                length - MESSAGE_LIMIT
-            );
-        }
-        body.push_str("\n</agent-response>");
-    }
-    let notice = Notice::new(inner, record, &target, (reason, event), &id, &body, turn);
+    write_response(&mut body, last.as_deref());
+    let title = target.title.as_option().map(String::as_str);
+    let notice = Notice::new(inner, record, title, (reason, event), &id, &body, turn);
     Ok((None, notice))
+}
+
+fn write_error(body: &mut String, error: Option<&str>) {
+    let error = error.map(trim_javascript_whitespace).unwrap_or_default();
+    if error.is_empty() {
+        return;
+    }
+    let _ = write!(body, "\n\nError: {}", utf16_prefix(error, ERROR_LIMIT));
+    let length = error.encode_utf16().count();
+    if length > ERROR_LIMIT {
+        let _ = write!(body, "\n[truncated {} chars]", length - ERROR_LIMIT);
+    }
+}
+
+fn write_permission(body: &mut String, agent: &str, server: &str, id: &str, request: &Value) {
+    let permission = json!({
+        "agentId": agent, "serverId": server, "requestId": id, "request": request,
+    });
+    let _ = write!(
+        body,
+        "\n\nRespond with `respond_to_permission` using the `agentId` and `requestId` below.\n\n<permission-request>\n{permission:#}\n</permission-request>"
+    );
+}
+
+fn write_response(body: &mut String, last: Option<&str>) {
+    let text = last.map(trim_javascript_whitespace).unwrap_or_default();
+    if text.is_empty() {
+        return;
+    }
+    let _ = write!(
+        body,
+        "\n\n<agent-response>\n{}",
+        utf16_prefix(text, MESSAGE_LIMIT)
+    );
+    let length = text.encode_utf16().count();
+    if length > MESSAGE_LIMIT {
+        let _ = write!(
+            body,
+            "\n[truncated {} chars; use get_agent_activity for the full response]",
+            length - MESSAGE_LIMIT
+        );
+    }
+    body.push_str("\n</agent-response>");
 }
 
 struct Notice {
@@ -788,15 +891,15 @@ impl Notice {
     fn new(
         inner: &AgentServiceInner,
         subscription: &AgentSubscription,
-        target: &StoredAgentRecord,
+        title: Option<&str>,
         (reason, event): (&str, AgentMessageEvent),
         id: &str,
         body: &str,
         turn: Option<String>,
     ) -> Option<Self> {
-        let server = inner.paseo_mcp.get()?.server_id();
-        let agent = target.id.as_str();
-        let title = target.title.as_option().map(String::as_str);
+        let here = inner.paseo_mcp.get()?.server_id();
+        let server = subscription.target_server_id.as_deref().unwrap_or(here);
+        let agent = subscription.target_agent_id.as_str();
         let title = title.filter(|title| !title.is_empty()).unwrap_or(agent);
         let message_id = format!("{}:{id}", subscription.id);
         // A restart can observe a different title for the same outcome. Its durable
@@ -833,16 +936,17 @@ impl Notice {
         let subscriber = record.subscriber_agent_id.as_str();
         // The subscription may have ended while the queue was full.
         let mut state = inner.state.lock().await;
-        if state.subscriptions.get_mut(record).is_none() {
+        if state.subscriptions.delivery(record).is_none() {
             return Ok(None);
         }
         drop(state);
-        let target = lookup_agent_record(inner, &record.target_agent_id).await?;
-        let parent = target.as_ref().and_then(workspace_actions::parent_id);
+        // Another host's word of who the parent is comes with the state of the agent.
+        let left_parent = record.bound_to_parent && record.target_server_id.is_none() && {
+            let target = lookup_agent_record(inner, &record.target_agent_id).await?;
+            target.as_ref().and_then(workspace_actions::parent_id) != Some(subscriber)
+        };
         let recipient = lookup_agent_record(inner, subscriber).await?;
-        if (record.bound_to_parent && parent != Some(subscriber))
-            || check_visible_agent(subscriber, recipient.as_ref(), None).is_err()
-        {
+        if left_parent || check_visible_agent(subscriber, recipient.as_ref(), None).is_err() {
             remove(inner, |other| other.id == record.id).await;
             return Ok(None);
         }
@@ -895,13 +999,17 @@ impl Notice {
     }
 }
 
+/// Whether the subscription is to this agent of this daemon.
+fn is_here(record: &AgentSubscription, agent: &str) -> bool {
+    record.target_server_id.is_none() && record.target_agent_id == agent
+}
+
 /// Ends the subscriptions `gone` picks.
 async fn remove(
     inner: &AgentServiceInner,
     gone: impl Fn(&AgentSubscription) -> bool + Send,
 ) -> Vec<AgentSubscription> {
-    let taken = inner.state.lock().await.subscriptions.take(gone);
-    let records: Vec<_> = taken.into_iter().map(|watch| watch.record).collect();
+    let records = inner.state.lock().await.subscriptions.take(gone);
     if records.is_empty() {
         return records;
     }
@@ -935,16 +1043,14 @@ async fn save(inner: &AgentServiceInner, record: AgentSubscription) -> Result<()
 /// The agent is about to be archived or deleted. Tells whether it still works, and keeps what
 /// stopping it brings about from its subscribers until `closed` tells them.
 pub(super) async fn closing(inner: &AgentServiceInner, agent: &str) -> bool {
-    if !inner
-        .state
-        .lock()
-        .await
-        .subscriptions
-        .watches
-        .contains_key(agent)
-    {
+    let mut state = inner.state.lock().await;
+    let subscriptions = &mut state.subscriptions;
+    if !subscriptions.watches.contains_key(agent) {
+        // Those who wait for it, such as other hosts, are not to take this for its end.
+        subscriptions.closing.insert(agent.to_owned());
         return false;
     }
+    drop(state);
     let work = inner.storage.work();
     match current(inner).await {
         Ok(mut state) => {
@@ -973,7 +1079,7 @@ pub(super) async fn closed(
 ) {
     let id = gone.id.as_str();
     let records = remove(inner, |record| {
-        record.target_agent_id == id || record.subscriber_agent_id == id
+        is_here(record, id) || record.subscriber_agent_id == id
     })
     .await;
     if !active {
@@ -1002,7 +1108,8 @@ pub(super) async fn closed(
         let event = (reason, AgentMessageEvent::Closed);
         let message = format!("closed:{state}");
         let body = "\n\nYour subscription to this agent has been removed.";
-        let Some(notice) = Notice::new(inner, &record, gone, event, &message, body, None) else {
+        let title = gone.title.as_option().map(String::as_str);
+        let Some(notice) = Notice::new(inner, &record, title, event, &message, body, None) else {
             return;
         };
         match notice.admit(inner).await {
@@ -1018,7 +1125,7 @@ pub(super) async fn closed(
 /// The agent no longer belongs to its parent, whose subscription came with creating it.
 pub(super) async fn detached(inner: &AgentServiceInner, agent: &str) {
     remove(inner, |record| {
-        record.target_agent_id == agent && record.bound_to_parent
+        is_here(record, agent) && record.bound_to_parent
     })
     .await;
 }
@@ -1042,7 +1149,7 @@ pub(super) async fn created(
 /// The creation is over. An agent that could not start is of no interest to its creator.
 pub(super) async fn creation_ended(inner: &AgentServiceInner, target: &str, failed: bool) {
     if failed {
-        remove(inner, |record| record.target_agent_id == target).await;
+        remove(inner, |record| is_here(record, target)).await;
         return;
     }
     for watch in inner.state.lock().await.subscriptions.watching(target) {
@@ -1056,7 +1163,7 @@ pub(crate) struct SubscriptionView {
     pub(crate) record: AgentSubscription,
     pub(crate) title: Option<String>,
     pub(crate) status: Option<AgentStatus>,
-    pub(crate) waiting_on: u64,
+    pub(crate) waiting_on: Option<u64>,
 }
 
 impl AgentService {
@@ -1069,7 +1176,7 @@ impl AgentService {
         SubscriptionView {
             title: target.and_then(|target| target.title.as_option().cloned()),
             status: target.map(|target| wire_status(target.last_status)),
-            waiting_on: work.waiting_on(),
+            waiting_on: Some(work.waiting_on()),
             record,
         }
     }
@@ -1086,7 +1193,7 @@ impl AgentService {
         let mut record = new_record(target, subscriber, false);
         let (active, existing) = {
             let mut state = current(inner).await?;
-            let existing = state.subscriptions.is_subscribed(subscriber, target);
+            let existing = state.subscriptions.is_subscribed(subscriber, None, target);
             if !existing {
                 // Work is only looked up for agents that someone watches.
                 let watch = Watch::new(record.clone());
@@ -1120,14 +1227,29 @@ impl AgentService {
         Ok((self.subscription_view(record, Some(&agent)), active))
     }
 
-    pub(crate) async fn is_subscribed(&self, subscriber: &str, target: &str) -> bool {
+    /// `server` is the host of an agent that isn't this daemon's.
+    pub(crate) async fn is_subscribed(
+        &self,
+        subscriber: &str,
+        server: Option<&str>,
+        target: &str,
+    ) -> bool {
         let state = self.inner.state.lock().await;
-        state.subscriptions.is_subscribed(subscriber, target)
+        state
+            .subscriptions
+            .is_subscribed(subscriber, server, target)
     }
 
-    pub(crate) async fn unsubscribe_agent(&self, subscriber: &str, target: &str) -> bool {
+    pub(crate) async fn unsubscribe_agent(
+        &self,
+        subscriber: &str,
+        server: Option<&str>,
+        target: &str,
+    ) -> bool {
         let removed = remove(&self.inner, |record| {
-            record.subscriber_agent_id == subscriber && record.target_agent_id == target
+            record.subscriber_agent_id == subscriber
+                && record.target_server_id.as_deref() == server
+                && record.target_agent_id == target
         });
         !removed.await.is_empty()
     }
@@ -1136,17 +1258,29 @@ impl AgentService {
         &self,
         subscriber: &str,
     ) -> Result<Vec<SubscriptionView>, String> {
-        let mut records: Vec<_> = {
+        let (records, mut views): (Vec<_>, Vec<_>) = {
             let state = self.inner.state.lock().await;
             let watches = state.subscriptions.outgoing(subscriber);
-            watches.map(|watch| watch.record.clone()).collect()
+            let remote = state.subscriptions.remote.iter();
+            (
+                watches.map(|watch| watch.record.clone()).collect(),
+                remote
+                    .filter(|remote| remote.record.subscriber_agent_id == subscriber)
+                    .map(Remote::view)
+                    .collect(),
+            )
         };
-        records.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-        let mut views = Vec::with_capacity(records.len());
         for record in records {
             let target = lookup_agent_record(&self.inner, &record.target_agent_id).await?;
             views.push(self.subscription_view(record, target.as_ref()));
         }
+        views.sort_by(|a, b| {
+            let key = |view: &SubscriptionView| {
+                let record = &view.record;
+                (record.created_at.clone(), record.id.clone())
+            };
+            key(a).cmp(&key(b))
+        });
         Ok(views)
     }
 }
@@ -1249,11 +1383,16 @@ pub(super) async fn restore(
     let visible = |id: &str| check_visible_agent(id, agents.get(id), None).is_ok();
     let mut removed = Vec::new();
     let mut lost = Vec::new();
+    let mut abroad = Vec::new();
     {
         let mut state = inner.state.lock().await;
         for record in records {
-            // The other hosts' agents are not followed yet.
             if record.target_server_id.is_some() {
+                if visible(&record.subscriber_agent_id) {
+                    abroad.push(record);
+                } else {
+                    removed.push(record.id);
+                }
                 continue;
             }
             let known = record.last_notified_turn_id.as_ref();
@@ -1283,12 +1422,14 @@ pub(super) async fn restore(
         }
     }
     forget(inner, removed).await?;
+    for record in abroad {
+        let active = record.last_notified_turn_id.is_none();
+        remote::follow(inner, record, active, Value::Null).await;
+    }
     for record in lost {
-        let gone = agents.get(&record.target_agent_id).cloned();
+        let gone = agents.get(&record.target_agent_id);
         let deleted = gone.is_none();
-        let gone = gone.unwrap_or_else(|| {
-            StoredAgentRecord::minimal(&record.target_agent_id, "", "", &record.created_at)
-        });
+        let title = gone.and_then(|gone| gone.title.as_option().map(String::as_str));
         let reason = if deleted {
             "was deleted"
         } else {
@@ -1297,7 +1438,7 @@ pub(super) async fn restore(
         let event = (reason, AgentMessageEvent::Closed);
         let id = format!("closed:{}", if deleted { "deleted" } else { "archived" });
         let body = "\n\nYour subscription to this agent has been removed.";
-        let Some(notice) = Notice::new(inner, &record, &gone, event, &id, body, None) else {
+        let Some(notice) = Notice::new(inner, &record, title, event, &id, body, None) else {
             continue;
         };
         match notice.admit(inner).await {

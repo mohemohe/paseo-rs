@@ -920,8 +920,11 @@ impl AgentService {
             .mutate_in_lifecycle(workspace_id, agent_id, mutation)
             .await;
         let mut state = inner.state.lock().await;
-        state.subscriptions.stop_closing(agent_id);
+        let closed = state.subscriptions.stop_closing(agent_id);
         drop(state);
+        if closed {
+            note_agent_change(inner);
+        }
         drop(guard);
         release_agent_lifecycle_lock(inner.clone(), agent_id, &lifecycle).await;
         result

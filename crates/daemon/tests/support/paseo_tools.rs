@@ -163,6 +163,10 @@ impl Fixture {
             )
             .await;
         assert_eq!(sent["accepted"], true, "{sent}");
+        self.turn_end(agent_id).await;
+    }
+
+    async fn turn_end(&mut self, agent_id: &str) {
         loop {
             let stream = self.client.event("agent_stream").await;
             if stream["agentId"] == agent_id && stream["event"]["type"] == "turn_completed" {
@@ -176,18 +180,25 @@ impl Fixture {
         let before = fs::read_to_string(&input).unwrap();
         self.prompt(agent_id, &format!("mcp:paseo:{name} {args}"))
             .await;
-        let frames = fs::read_to_string(input).unwrap();
-        frames
-            .strip_prefix(&before)
-            .unwrap_or(&frames)
-            .lines()
-            .filter_map(|line| {
-                let frame: Value = serde_json::from_str(line).unwrap();
-                let rpc = frame.pointer("/response/response/mcp_response")?;
-                rpc.get("error").or_else(|| rpc.get("result")).cloned()
-            })
-            .next_back()
-            .unwrap_or_else(|| panic!("missing MCP response for {name}"))
+        loop {
+            let frames = fs::read_to_string(&input).unwrap();
+            let answer = frames
+                .strip_prefix(&before)
+                .unwrap_or(&frames)
+                .lines()
+                .filter_map(|line| {
+                    let frame: Value = serde_json::from_str(line).unwrap();
+                    let rpc = frame.pointer("/response/response/mcp_response")?;
+                    rpc.get("error").or_else(|| rpc.get("result")).cloned()
+                })
+                .next_back();
+            if let Some(answer) = answer {
+                return answer;
+            }
+            eprintln!("waiting for the MCP response of {name}");
+            // The turn that ended was one before, such as for a notice.
+            self.turn_end(agent_id).await;
+        }
     }
 
     pub async fn set_config(&mut self, patch: Value) {

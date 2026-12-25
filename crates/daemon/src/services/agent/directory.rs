@@ -4,7 +4,7 @@ use crate::services::text_match::{
     MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter, whitespace,
 };
 
-use crate::services::workspace::iso8601_to_unix_ms;
+use crate::services::workspace::{iso8601_to_unix_ms, latest};
 use paseo_core::agent_work::AgentWork;
 use paseo_protocol::{AgentListOrder, AgentSort, AgentSortKey, AttentionReason, SortDirection};
 use std::cmp::Ordering;
@@ -144,17 +144,43 @@ fn status_priority(agent: &AgentSnapshot) -> u8 {
 }
 
 fn recency(record: &StoredAgentRecord) -> i64 {
-    [
+    latest([
         Some(&record.updated_at),
         record.last_user_message_at.as_option(),
         record.attention_timestamp.as_option(),
         record.archived_at.as_option(),
         Some(&record.created_at),
-    ]
-    .into_iter()
-    .map(|date| date.and_then(|s| iso8601_to_unix_ms(s)).unwrap_or_default())
-    .max()
-    .unwrap_or_default()
+    ])
+}
+
+/// Filters and ranks the agents of a host that cannot do it itself.
+pub(crate) fn select_agents(
+    entries: Vec<AgentDirectoryResponseEntry>,
+    request: &FetchAgentsRequestPayload,
+) -> Vec<AgentSnapshot> {
+    let filter = DirectoryFilter::new(request, true);
+    let mut found: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let project = entry.project.as_option();
+            let class = filter.matches(&entry.agent, project, ["", ""], false)?;
+            Some((class, entry.agent))
+        })
+        .collect();
+    let searches = filter.query.is_some();
+    found.sort_by_cached_key(|(class, agent)| {
+        let attention = !agent.requires_attention.unwrap_or_default();
+        let rank = (!searches).then(|| (attention, status_rank(agent.status)));
+        let recency = latest([
+            Some(&agent.updated_at),
+            agent.last_user_message_at.as_option(),
+            agent.attention_timestamp.as_value(),
+            agent.archived_at.as_value(),
+            Some(&agent.created_at),
+        ]);
+        (*class, rank, std::cmp::Reverse(recency), agent.id.clone())
+    });
+    found.into_iter().map(|(_, agent)| agent).collect()
 }
 
 enum ListOrder<'a> {

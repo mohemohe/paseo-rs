@@ -232,7 +232,7 @@ impl AgentService {
     ) -> Result<(usize, String), String> {
         let scope = TimelineScope::root(id);
         with_agent_database(self.inner.paseo_home.clone(), move |database| {
-            let mut rows = history::fetch_page(
+            let rows = history::fetch_page(
                 database,
                 &scope,
                 &TimelineFetchOptions {
@@ -242,25 +242,31 @@ impl AgentService {
             )?
             .map(|page| page.rows)
             .unwrap_or_default();
-            let count = rows.len();
-            let noun = if count == 1 { "activity" } else { "activities" };
-            let header = if limit > 0 && count > limit {
-                rows.drain(..count - limit);
-                format!("Showing {limit} of {count} {noun} (limited to {limit})")
-            } else {
-                format!("Showing all {count} {noun}")
-            };
-            let mut entries = Vec::new();
-            for row in rows {
-                append_activity(&mut entries, &row.row.item);
-            }
-            if entries.is_empty() {
-                entries.push("No activity to display.".into());
-            }
-            Ok((count, format!("{header}\n\n{}", entries.join("\n"))))
+            let items = rows.iter().map(|row| row.row.item.clone()).collect();
+            Ok(summarize_activity(items, limit))
         })
         .await
     }
+}
+
+/// The number of timeline items, and the last `limit` of them (0 for all) as text.
+pub(crate) fn summarize_activity(mut items: Vec<Value>, limit: usize) -> (usize, String) {
+    let count = items.len();
+    let noun = if count == 1 { "activity" } else { "activities" };
+    let header = if limit > 0 && count > limit {
+        items.drain(..count - limit);
+        format!("Showing {limit} of {count} {noun} (limited to {limit})")
+    } else {
+        format!("Showing all {count} {noun}")
+    };
+    let mut entries = Vec::new();
+    for item in &items {
+        append_activity(&mut entries, item);
+    }
+    if entries.is_empty() {
+        entries.push("No activity to display.".into());
+    }
+    (count, format!("{header}\n\n{}", entries.join("\n")))
 }
 
 fn append_activity(entries: &mut Vec<String>, item: &Value) {

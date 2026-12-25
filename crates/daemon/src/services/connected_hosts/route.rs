@@ -78,29 +78,7 @@ impl Route {
                 _ = self.endpoint.input.recv() => (),
             }
         };
-        let result = self
-            .link
-            .request(
-                json!({"type":"hosts.link.open.request","channelId":channel,"flowControl":true}),
-                cancelled,
-            )
-            .await;
-        let opened = result.and_then(|mut message| {
-            let payload = message["payload"].take();
-            match message["type"].as_str() {
-                Some("hosts.link.open.response") => {
-                    serde_json::from_value::<HostsLinkOpenResponsePayload>(payload)
-                        .map_err(|_| unexpected())
-                }
-                Some("rpc_error") => Err(error(
-                    payload["code"].as_str().unwrap_or("host_offline"),
-                    payload["error"]
-                        .as_str()
-                        .unwrap_or("Could not admit host channel"),
-                )),
-                _ => Err(unexpected()),
-            }
-        });
+        let opened = open_channel(&self.link, &channel, cancelled).await;
         let id = &self.endpoint.id;
         let ctx = &self.endpoint.ctx;
         let remote = match opened {
@@ -228,14 +206,16 @@ impl Route {
             return Err(invalid());
         }
         let ctx = &self.endpoint.ctx;
-        let source = ctx.hosts.source();
-        hello["clientId"] = json!(session::identity(
-            "route",
-            &[&self.manager, source, ctx.hosts.session_id(), &self.scope]
-        ));
-        hello["routed"] = json!(true);
-        hello["producer"] = json!({"serverId":self.manager,"sourceId":source});
-        hello["sessionPermissions"] = json!(ctx.host_identity().1);
+        vouch(
+            &mut hello,
+            [
+                &self.manager,
+                ctx.hosts.source(),
+                ctx.hosts.session_id(),
+                &self.scope,
+            ],
+            json!(ctx.host_identity().1),
+        );
         // This daemon authenticates to the host, not its client.
         for proof in ["auth", "device", "invite"] {
             hello.as_object_mut().unwrap().remove(proof);
@@ -245,40 +225,84 @@ impl Route {
     }
 
     fn disconnected(&self) -> Error {
-        error("host_offline", format!("Host {} disconnected", self.server))
+        disconnected(&self.server)
     }
 
     fn verify(&mut self, frame: &Message) -> Result<bool, Error> {
-        let Message::Text(text) = frame else {
-            return Err(self.disconnected());
-        };
-        let value: Value = serde_json::from_str(text).map_err(|_| self.disconnected())?;
-        if value["type"] == "hello.rejected" {
-            return Err(error(
-                "authentication_failed",
-                "Replace the host credentials",
-            ));
+        let verified = server_info(frame, &self.server)?.is_some();
+        if verified {
+            self.phase = Phase::Verified;
         }
-        let info = &value["message"]["payload"];
-        if value["type"] != "session"
-            || value["message"]["type"] != "status"
-            || info["status"] != "server_info"
-        {
-            return Ok(false);
-        }
-        if info["serverId"] != self.server {
-            return Err(error(
-                "server_id_mismatch",
-                "Host identity changed; explicit replacement required",
-            ));
-        }
-        if info["features"]["connectedHosts"] != true {
-            return Err(error(
-                "unsupported_capability",
-                "Update the destination daemon",
-            ));
-        }
-        self.phase = Phase::Verified;
-        Ok(true)
+        Ok(verified)
     }
+}
+
+pub(super) fn disconnected(server: &str) -> Error {
+    error("host_offline", format!("Host {server} disconnected"))
+}
+
+/// Asks a host for a channel of its link.
+pub(super) async fn open_channel(
+    link: &LiveLink,
+    channel: &str,
+    cancelled: impl Future<Output = ()>,
+) -> Result<HostsLinkOpenResponsePayload, Error> {
+    let request = json!({"type":"hosts.link.open.request","channelId":channel,"flowControl":true});
+    let mut message = link.request(request, cancelled).await?;
+    let payload = message["payload"].take();
+    match message["type"].as_str() {
+        Some("hosts.link.open.response") => {
+            serde_json::from_value(payload).map_err(|_| unexpected())
+        }
+        Some("rpc_error") => Err(error(
+            payload["code"].as_str().unwrap_or("host_offline"),
+            payload["error"]
+                .as_str()
+                .unwrap_or("Could not admit host channel"),
+        )),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Has this daemon answer for whoever speaks in a session: `[manager, source, session, scope]`.
+pub(super) fn vouch(hello: &mut Value, identity: [&str; 4], permissions: Value) {
+    let [manager, source, ..] = identity;
+    hello["clientId"] = json!(session::identity("route", &identity));
+    hello["routed"] = json!(true);
+    hello["producer"] = json!({"serverId":manager,"sourceId":source});
+    hello["sessionPermissions"] = permissions;
+}
+
+/// What the host says about itself, once `frame` is that and the host is the expected one.
+pub(super) fn server_info(frame: &Message, server: &str) -> Result<Option<Value>, Error> {
+    let Message::Text(text) = frame else {
+        return Err(disconnected(server));
+    };
+    let mut value: Value = serde_json::from_str(text).map_err(|_| disconnected(server))?;
+    if value["type"] == "hello.rejected" {
+        return Err(error(
+            "authentication_failed",
+            "Replace the host credentials",
+        ));
+    }
+    let info = &value["message"]["payload"];
+    if value["type"] != "session"
+        || value["message"]["type"] != "status"
+        || info["status"] != "server_info"
+    {
+        return Ok(None);
+    }
+    if info["serverId"] != server {
+        return Err(error(
+            "server_id_mismatch",
+            "Host identity changed; explicit replacement required",
+        ));
+    }
+    if info["features"]["connectedHosts"] != true {
+        return Err(error(
+            "unsupported_capability",
+            "Update the destination daemon",
+        ));
+    }
+    Ok(Some(value["message"]["payload"].take()))
 }

@@ -32,6 +32,8 @@ pub struct AgentWork {
     pub provider: Option<u64>,
     /// Agents whose finish notification this agent awaits.
     pub awaited: u64,
+    /// Those of them that wait for nothing but agents of this daemon.
+    pub awaited_here: u64,
     pub daemon: BTreeMap<String, DaemonWork>,
 }
 
@@ -55,6 +57,11 @@ impl AgentWork {
     pub fn waiting_on(&self) -> u64 {
         self.running() + self.awaited
     }
+
+    /// Upstream `getAgentLocalWaitingOn`, which the agents of other hosts go by.
+    pub fn local_waiting_on(&self) -> u64 {
+        self.running() + self.awaited_here
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +82,7 @@ impl AgentWorkStore {
         &self,
         provider: &HashMap<String, u64>,
         awaited: &HashMap<String, u64>,
+        awaited_here: &HashMap<String, u64>,
     ) -> Vec<String> {
         let mut work = self.lock();
         let ids: BTreeSet<String> = work
@@ -86,13 +94,11 @@ impl AgentWorkStore {
         let mut changed = Vec::new();
         for id in ids {
             let entry = work.entry(id.clone()).or_default();
-            let next = (
-                provider.get(&id).copied(),
-                awaited.get(&id).copied().unwrap_or(0),
-            );
-            let before = entry.waiting_on();
-            (entry.provider, entry.awaited) = next;
-            if entry.waiting_on() != before {
+            let before = (entry.waiting_on(), entry.local_waiting_on());
+            entry.provider = provider.get(&id).copied();
+            entry.awaited = awaited.get(&id).copied().unwrap_or(0);
+            entry.awaited_here = awaited_here.get(&id).copied().unwrap_or(0);
+            if (entry.waiting_on(), entry.local_waiting_on()) != before {
                 changed.push(id);
             }
         }
@@ -167,8 +173,10 @@ mod tests {
         assert_eq!(store.get("a").count(), None);
         let provider = HashMap::from([("a".to_owned(), 2)]);
         let awaited = HashMap::from([("a".to_owned(), 1)]);
-        assert_eq!(store.set_live(&provider, &awaited), ["a"]);
-        assert!(store.set_live(&provider, &awaited).is_empty());
+        let here = HashMap::new();
+        assert_eq!(store.set_live(&provider, &awaited, &here), ["a"]);
+        assert!(store.set_live(&provider, &awaited, &here).is_empty());
+        assert_eq!(store.get("a").local_waiting_on(), 2);
         let heartbeat = |items| store.set_daemon(|id| id == "heartbeat:h", items);
         assert_eq!(heartbeat(vec![("a".into(), item("heartbeat:h"))]), ["a"]);
         let token = store.get("a").daemon["heartbeat:h"].stop_token.clone();

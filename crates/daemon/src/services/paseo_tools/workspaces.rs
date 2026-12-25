@@ -159,7 +159,7 @@ fn isolation(row: &WorkspaceDescriptor) -> &'static str {
     }
 }
 
-fn summary(row: &WorkspaceDescriptor) -> Value {
+pub(super) fn summary(row: &WorkspaceDescriptor) -> Value {
     let kind = match row.workspace_kind {
         WorkspaceKind::Checkout => WorkspaceKind::LocalCheckout,
         kind => kind,
@@ -175,7 +175,7 @@ fn summary(row: &WorkspaceDescriptor) -> Value {
     result
 }
 
-fn inspect(row: &WorkspaceDescriptor) -> Value {
+pub(super) fn inspect(row: &WorkspaceDescriptor) -> Value {
     let mut result = summary(row);
     result["project"] = json!(row.project_display_name);
     result["name"] = json!(row.name);
@@ -190,7 +190,7 @@ fn inspect(row: &WorkspaceDescriptor) -> Value {
     result
 }
 
-fn discovery(row: &WorkspaceDescriptor) -> Value {
+pub(super) fn discovery(row: &WorkspaceDescriptor) -> Value {
     let updated = row
         .updated_at
         .as_ref()
@@ -211,11 +211,14 @@ fn discovery(row: &WorkspaceDescriptor) -> Value {
     result
 }
 
-fn optional<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>, String> {
+pub(super) fn optional<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    key: &str,
+) -> Result<Option<T>, String> {
     args.get(key).cloned().map(parse_args).transpose()
 }
 
-fn nonempty<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+pub(super) fn nonempty<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     args.get(key)
         .map(|v| {
             v.as_str()
@@ -226,7 +229,7 @@ fn nonempty<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
         .transpose()
 }
 
-const WORKTREE_OPTIONS: &[&str] = &[
+pub(super) const WORKTREE_OPTIONS: &[&str] = &[
     "mode",
     "worktreeSlug",
     "branchName",
@@ -375,12 +378,9 @@ async fn execute(
     if !args.is_object() {
         return Err("Expected tool arguments object".into());
     }
-    ctx.check_server_id(optional::<String>(&args, "serverId")?.as_deref())?;
     if name == "list_hosts" {
-        let id = ctx.server_id();
-        return Ok(
-            json!({"self":{"serverId":id,"label":ctx.info.hostname.as_deref().unwrap_or(id)},"hosts":[]}),
-        );
+        let hosts = ctx.hosts().tool_directory().await;
+        return hosts.map(|hosts| json!(hosts)).map_err(|e| e.message);
     }
     let service = ctx.workspace()?;
     if name == "create_workspace" {
