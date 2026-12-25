@@ -322,14 +322,23 @@ impl Timelines {
             let Some(subscription) = self.subscribed.get(&stream.agent_id) else {
                 continue;
             };
-            if !std::mem::replace(&mut stream.ready, true) {
+            let started = std::mem::replace(&mut stream.ready, true);
+            if started && !self.restoring {
+                continue;
+            }
+            // The SDK keeps the first one to itself.
+            let kind = if started {
+                "subscription_restored"
+            } else {
+                "$subscribed"
+            };
+            stream.send(json!({
+                "agentId": stream.agent_id,
+                "subscriptionId": subscription,
+                "event": { "type": kind },
+            }));
+            if !started {
                 stream.events.send(RpcSubscriptionEvent::Ready);
-            } else if self.restoring {
-                stream.send(json!({
-                    "agentId": stream.agent_id,
-                    "subscriptionId": subscription,
-                    "event": { "type": "subscription_restored" },
-                }));
             }
         }
         self.restoring = false;

@@ -488,10 +488,11 @@ fn agent_refs_read_and_stream_timelines() {
                     const { timeline } = client.paseo.agents.ref(agent.id);
                     const stream = timeline.subscribe((update) => log(update));
                     stream.ready.then(async () => {
+                        log(stream.subscriptionId);
                         const page = await timeline.refetch({ direction: "tail", limit: 100 });
                         log(page.epoch);
                         await stream.release();
-                        log("released");
+                        log(["released", stream.subscriptionId]);
                     });
                 } });
             });
@@ -524,11 +525,20 @@ fn agent_refs_read_and_stream_timelines() {
         .unwrap();
     assert_eq!(agent, "agent-1");
     let update = json!({ "agentId": "agent-1", "event": { "type": "replacement", "epoch": "e2" } });
+    let subscribed = json!({
+        "agentId": "agent-1", "subscriptionId": "sub-1", "event": { "type": "$subscribed" },
+    });
+    events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(
+        subscribed,
+    ))));
     events.send(RpcSubscriptionEvent::Ready);
     events.send(RpcSubscriptionEvent::Event(RpcOutput::Json(Some(update))));
     assert_eq!(
         log(),
-        [r#"{"agentId":"agent-1","event":{"type":"replacement","epoch":"e2"}}"#]
+        [
+            r#""sub-1""#,
+            r#"{"agentId":"agent-1","event":{"type":"replacement","epoch":"e2"}}"#
+        ]
     );
     let (agent, options, page) = host.pages.lock().unwrap().remove(0);
     assert_eq!(agent, "agent-1");
@@ -536,7 +546,7 @@ fn agent_refs_read_and_stream_timelines() {
     page.complete(Ok(RpcOutput::Json(Some(json!({ "epoch": "e2" })))));
     let mut finished = log();
     finished.extend(log());
-    assert_eq!(finished, [r#""e2""#, r#""released""#]);
+    assert_eq!(finished, [r#""e2""#, r#"["released",null]"#]);
     assert!(host.streams.lock().unwrap().is_empty());
 }
 

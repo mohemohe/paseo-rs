@@ -148,13 +148,15 @@ fn show_named_place(state: &mut State) {
                 params: params.unwrap_or_default(),
             });
         }
-        _ => {
-            close_settings(state);
-            state.close_remote_agent();
-            state.row_menu = None;
-            select_host(state, &server_id);
-        }
+        _ => show_host(state, &server_id),
     }
+}
+
+pub(crate) fn show_host(state: &mut State, server_id: &str) {
+    close_settings(state);
+    state.close_remote_agent();
+    state.row_menu = None;
+    select_host(state, server_id);
 }
 
 #[cfg(test)]

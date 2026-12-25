@@ -109,6 +109,7 @@ async fn checkout(host: &str, mode: &str) -> (Value, Value, String) {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            plugin_registry: None,
             network_interfaces: std::sync::Arc::new(
                 paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
             ),

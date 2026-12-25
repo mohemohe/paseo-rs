@@ -521,13 +521,22 @@
                     return page;
                 },
                 subscribe(handler) {
-                    let stream;
+                    let stream, subscriptionId = null;
                     const stop = () => {
                         stop.release().catch(report("Agent timeline subscription cleanup failed"));
                     };
-                    stop.release = () => stream.release();
+                    stop.release = () => {
+                        subscriptionId = null;
+                        return stream.release();
+                    };
                     own(stop);
-                    stream = native.openTimeline(id, handler, (closed) => {
+                    // The host says which subscription it is before it is ready.
+                    const receive = (update) => {
+                        subscriptionId = update.subscriptionId ?? subscriptionId;
+                        if (update.event.type !== "$subscribed") handler(update);
+                    };
+                    stream = native.openTimeline(id, receive, (closed) => {
+                        subscriptionId = null;
                         handles.delete(stop);
                         if (!closed.error) return;
                         const error = String(closed.error.message ?? closed.error);
@@ -536,7 +545,7 @@
                     stop.ready = stream.ready;
                     return Object.defineProperty(stop, "subscriptionId", {
                         enumerable: true,
-                        get: () => stream.subscriptionId ?? null,
+                        get: () => subscriptionId,
                     });
                 },
             },

@@ -105,6 +105,7 @@ fn http(status: u16, body: Value) -> Result<ClaudeHttpResponse, String> {
 
 fn integrations(gh_program: PathBuf, claude: Arc<dyn ClaudeUsageBackend>) -> DaemonIntegrations {
     DaemonIntegrations {
+        plugin_registry: None,
         network_interfaces: std::sync::Arc::new(
             paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
         ),

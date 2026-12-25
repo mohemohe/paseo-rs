@@ -114,6 +114,8 @@ impl OperationError {
 pub(crate) struct PluginService {
     daemon_config: super::daemon_config::DaemonConfigStore,
     paseo_home: PathBuf,
+    /// The registry to use in place of the default one.
+    registry: Option<String>,
     config_lifecycle: AsyncMutex<()>,
     managed_source_lifecycle: AsyncMutex<()>,
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -157,6 +159,7 @@ impl PluginService {
         events: Arc<EventSources>,
         daemon_config: super::daemon_config::DaemonConfigStore,
         agent: super::agent::AgentService,
+        registry: Option<String>,
     ) -> Self {
         let (exit_sender, exits) = mpsc::unbounded_channel();
         let runtime = Arc::new(PluginRuntimeController::new(
@@ -169,6 +172,7 @@ impl PluginService {
         Self {
             daemon_config,
             paseo_home,
+            registry,
             config_lifecycle: AsyncMutex::new(()),
             managed_source_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
@@ -1061,7 +1065,7 @@ impl PluginService {
     ) -> Result<PluginListItem, OperationError> {
         let gate = self.daemon_config.plugin_read_guard().await;
         let config = self.read_config().await?;
-        let options = managed_source_options(&config);
+        let options = managed_source_options(&config, self.registry.clone());
         let prepare_sources = ManagedPluginSources::load(&self.paseo_home, options.clone())
             .map_err(OperationError::upstream)?;
         let input = InstallInput {
@@ -1212,7 +1216,8 @@ impl PluginService {
         &self,
     ) -> Result<paseo_protocol::PluginListingIndex, OperationError> {
         let config = self.read_config().await?;
-        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+        let options = managed_source_options(&config, self.registry.clone());
+        let sources = ManagedPluginSources::load(&self.paseo_home, options)
             .map_err(OperationError::upstream)?;
         sources
             .list_registry()
@@ -1225,7 +1230,8 @@ impl PluginService {
         id: &str,
     ) -> Result<paseo_protocol::PluginListingDetail, OperationError> {
         let config = self.read_config().await?;
-        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+        let options = managed_source_options(&config, self.registry.clone());
+        let sources = ManagedPluginSources::load(&self.paseo_home, options)
             .map_err(OperationError::upstream)?;
         sources
             .get_registry_plugin(id)
@@ -1252,7 +1258,8 @@ impl PluginService {
             ));
         }
         let config = self.read_config().await?;
-        let sources = ManagedPluginSources::load(&self.paseo_home, managed_source_options(&config))
+        let options = managed_source_options(&config, self.registry.clone());
+        let sources = ManagedPluginSources::load(&self.paseo_home, options)
             .map_err(OperationError::upstream)?;
         let ids: Vec<String> = match &payload.plugin_id {
             Some(id) => vec![id.as_str().to_owned()],
@@ -1338,7 +1345,7 @@ impl PluginService {
         let plugin_id = proposal.id.clone();
         let initial_config = self.read_config().await?;
         let initial_source = require_source(&initial_config, &plugin_id)?;
-        let options = managed_source_options(&initial_config);
+        let options = managed_source_options(&initial_config, self.registry.clone());
         let prepare_sources = ManagedPluginSources::load(&self.paseo_home, options.clone())
             .map_err(OperationError::upstream)?;
         let candidate = prepare_sources
@@ -2128,7 +2135,10 @@ async fn send_operation_error(
         .await;
 }
 
-fn managed_source_options(config: &PersistedConfig) -> ManagedSourceOptions {
+fn managed_source_options(
+    config: &PersistedConfig,
+    default_url: Option<String>,
+) -> ManagedSourceOptions {
     let registries = config
         .plugin_registries
         .as_ref()
@@ -2142,7 +2152,7 @@ fn managed_source_options(config: &PersistedConfig) -> ManagedSourceOptions {
     ManagedSourceOptions {
         npm: None,
         registry: RegistryOptions {
-            default_url: None,
+            default_url,
             registries,
         },
     }

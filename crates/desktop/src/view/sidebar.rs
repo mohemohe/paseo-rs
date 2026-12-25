@@ -2689,7 +2689,11 @@ fn usage_options(state: &State, t: &Theme) -> El {
 
 /// The usage row as the trigger of the usage popover.
 fn usage_item(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let trigger = usage_row(state, t)?;
+    let row = usage_row(state, t)?;
+    Some(usage_popover(state, row, t, kit, layer).w_full())
+}
+
+fn usage_popover(state: &State, trigger: El, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let open = state.open_menu == Some(ShellMenu::Usage);
     let mut usage = Popover::new("usage-popover")
         .label(tr(state.settings.lang(), "使用状況"))
@@ -2700,18 +2704,20 @@ fn usage_item(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> Optio
     if open {
         usage = usage.child(usage_details(state, t));
     }
-    Some(
-        usage
-            .on_close(|state: &mut State| set_open_menu(state, None))
-            .build(kit, layer)
-            .w_full(),
-    )
+    usage
+        .on_close(|state: &mut State| set_open_menu(state, None))
+        .build(kit, layer)
 }
 
 fn usage_details(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     // Leave room above the trigger for the surface padding, gutter and screen edge.
-    let available = rune::memo::layout_with("sidebar-usage-row", |r| r[1]).unwrap_or(520.);
+    let trigger = if state.settings.usage_in_sidebar() {
+        "sidebar-usage-row"
+    } else {
+        "sidebar-usage-icon"
+    };
+    let available = rune::memo::layout_with(trigger, |r| r[1]).unwrap_or(520.);
     let mut body = col()
         .max_h((available - 48.).max(0.))
         .key("usage-details")
@@ -2816,7 +2822,7 @@ fn footer_button(key: &str, glyph: &'static Icon, label: &str, size: f32, t: &Th
         )
 }
 
-/// The fixed buttons on the footer's icon line.
+/// The fixed buttons on the footer's icon line, but for the usage one.
 const FOOTER_BUTTONS: usize = 6;
 
 fn footer_more_menu(
@@ -2850,7 +2856,7 @@ fn footer_more_menu(
         .build(kit, layer)
 }
 
-/// The footer: the usage and plugin rows, then upstream's icon line (add project, hosts, schedules and
+/// The footer: the usage and plugin rows, then upstream's icon line (add project, usage, hosts, schedules and
 /// archived and plugin icons on the left; help and settings on the right).
 fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
@@ -2906,7 +2912,22 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let gap = 2.0;
     let slots =
         ((state.visible_sidebar_width() - 16.0 + gap) / (metrics::TOOLBAR_BUTTON + gap)) as usize;
-    let free = slots.saturating_sub(FOOTER_BUTTONS);
+    // Without its row, usage opens from an icon. The narrowest sidebars have no room for it, nor
+    // for it and the caret of the plugins.
+    let taken = FOOTER_BUTTONS + usize::from(!plugin_icons.is_empty());
+    let usage_icon = (!state.settings.usage_in_sidebar() && slots > taken).then(|| {
+        let button = footer_button(
+            "sidebar-usage-icon",
+            &icons::CIRCLE_GAUGE,
+            tr(lang, "使用状況"),
+            metrics::ICON_MD,
+            t,
+        )
+        .expanded(state.open_menu == Some(ShellMenu::Usage))
+        .on_press(toggle_usage_popover);
+        usage_popover(state, button, t, kit, layer)
+    });
+    let free = slots.saturating_sub(FOOTER_BUTTONS + usize::from(usage_icon.is_some()));
     let hidden = if plugin_icons.len() > free {
         plugin_icons.split_off(free.saturating_sub(1))
     } else {
@@ -2932,6 +2953,7 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .gap(gap)
         .center_y()
         .child(add_project)
+        .children(usage_icon)
         .child(host_picker(state, t, kit, layer))
         .child(schedules)
         .child(archived)

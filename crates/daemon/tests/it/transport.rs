@@ -1178,6 +1178,7 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// External integrations that never reach the real `gh`, Keychain or network.
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
+        plugin_registry: None,
         network_interfaces: std::sync::Arc::new(
             paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
         ),

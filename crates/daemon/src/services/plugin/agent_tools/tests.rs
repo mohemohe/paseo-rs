@@ -88,6 +88,7 @@ async fn exercise_service(runtime: PluginRuntimeController) {
             &launch,
         ),
         paseo_home: home.path().to_owned(),
+        registry: None,
         config_lifecycle: Default::default(),
         managed_source_lifecycle: Default::default(),
         plugin_lifecycles: Default::default(),

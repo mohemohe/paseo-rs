@@ -196,8 +196,7 @@ pub struct Theme {
     pub border: Color,
     /// Framed controls: the composer, pills, split buttons.
     pub border_accent: Color,
-    /// Upstream `borderFocus` (`deriveBorderFocus` of `borderAccent` toward the foreground at
-    /// a 1.3 contrast ratio), the focused composer's border.
+    /// Upstream `borderFocus`, the focused composer's border.
     pub border_focus: Color,
     pub accent: Color,
     /// Links and file-path links.
@@ -230,10 +229,21 @@ fn color(value: &str) -> Color {
     hex(value).unwrap_or_else(|| panic!("theme colour {value} is a valid hex colour"))
 }
 
+/// Upstream `BORDER_STEPS`: the contrast of the border, its accent and its focus on `surface0`.
+pub(crate) const DARK_BORDERS: [f32; 3] = [1.09, 1.16, 1.36];
+const LIGHT_BORDERS: [f32; 3] = [1.12, 1.2, 1.44];
+
+/// Upstream `deriveBorderLadder`.
+pub(crate) fn borders(surface0: Color, foreground: Color, steps: [f32; 3]) -> [Color; 3] {
+    steps.map(|ratio| crate::plugin_themes::translucent(surface0, foreground, ratio))
+}
+
 fn build_light() -> Theme {
     let status_success = color("#3e704a");
     let status_danger = color("#9d433b");
     let status_warning = color("#7b5d39");
+    let [border, border_accent, border_focus] =
+        borders(color("#ffffff"), color("#1a1a1e"), LIGHT_BORDERS);
     Theme {
         dark: false,
         surface0: color("#ffffff"),
@@ -251,9 +261,9 @@ fn build_light() -> Theme {
         foreground_extra_muted: color("#a1a1aa"),
         foreground_sidebar_hover: color("#a1a1aa"),
         foreground_sidebar_selected: color("#a1a1aa"),
-        border: color("#e4e4e7"),
-        border_accent: color("#ececf1"),
-        border_focus: color("#d0d0d5"),
+        border,
+        border_accent,
+        border_focus,
         accent: color("#20744A"),
         accent_bright: color("#239956"),
         accent_foreground: color("#ffffff"),
@@ -281,6 +291,8 @@ fn build_dark() -> Theme {
     let status_success = color("#6cb17b");
     let status_danger = color("#d8847b");
     let status_warning = color("#c09664");
+    let [border, border_accent, border_focus] =
+        borders(color("#181B1A"), color("#fafafa"), DARK_BORDERS);
     Theme {
         dark: true,
         surface0: color("#181B1A"),
@@ -298,9 +310,9 @@ fn build_dark() -> Theme {
         foreground_extra_muted: color("#717574"),
         foreground_sidebar_hover: color("#717574"),
         foreground_sidebar_selected: color("#717574"),
-        border: color("#252B2A"),
-        border_accent: color("#2F3534"),
-        border_focus: color("#424645"),
+        border,
+        border_accent,
+        border_focus,
         accent: color("#20744A"),
         accent_bright: color("#7ccba0"),
         accent_foreground: color("#ffffff"),

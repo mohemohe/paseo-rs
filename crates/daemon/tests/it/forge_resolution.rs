@@ -248,6 +248,7 @@ esac"#,
         ),
     );
     DaemonIntegrations {
+        plugin_registry: None,
         network_interfaces: std::sync::Arc::new(
             paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
         ),

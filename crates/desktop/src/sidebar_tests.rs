@@ -2555,7 +2555,7 @@ fn usage_popover_pin_snapshots_defaults_and_changes_display() {
 #[test]
 fn sidebar_usage_row_hides_with_its_popover_and_returns_from_settings() {
     let mut rt = runtime(State::default());
-    assert!(rt.find("sidebar-usage").is_none(), "no footer usage icon");
+    assert!(rt.find("sidebar-usage-icon").is_none());
     rt.click("sidebar-usage-row");
     rt.settle_all();
     rt.frame(0.0);
@@ -2567,6 +2567,14 @@ fn sidebar_usage_row_hides_with_its_popover_and_returns_from_settings() {
     assert!(rt.find("sidebar-usage-row").is_none());
     assert!(rt.state.open_menu.is_none());
     assert!(rt.find("usage-details").is_none());
+    // Its icon takes over.
+    rt.click("sidebar-usage-icon");
+    rt.settle_all();
+    rt.frame(0.0);
+    let popover = rt.presented("usage-details").unwrap().0;
+    let icon = rt.presented("sidebar-usage-icon").unwrap().0;
+    assert!(popover[1] >= 0.0 && popover[1] + popover[3] <= icon[1]);
+    rt.click("sidebar-usage-icon");
 
     rt.click("sidebar-settings");
     rt.click("settings-nav-usage");

@@ -101,6 +101,7 @@ fn feature_repo(root: &Path) -> PathBuf {
 
 async fn start(home: &TempDir) -> DaemonHandle {
     let integrations = DaemonIntegrations {
+        plugin_registry: None,
         network_interfaces: std::sync::Arc::new(
             paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
         ),

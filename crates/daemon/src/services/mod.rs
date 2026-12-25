@@ -257,6 +257,7 @@ impl DaemonServices {
             Arc::clone(&events),
             daemon_config.clone(),
             agent.clone(),
+            integrations.plugin_registry,
         ));
         agent.attach_plugin(Arc::downgrade(&plugin));
         let tool_context = paseo_tools::ToolContext {

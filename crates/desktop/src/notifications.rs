@@ -28,6 +28,8 @@ pub(crate) enum NotificationTarget {
         terminal_id: String,
     },
     Plugin(PluginNotificationTarget),
+    /// A host, by its id, when nothing on it is named.
+    Host(String),
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -68,6 +70,7 @@ impl NotificationTarget {
                 (WORKSPACE_ID_KEY, workspace_id),
                 (TERMINAL_ID_KEY, terminal_id),
             ],
+            Self::Host(server_id) => vec![(SERVER_ID_KEY, server_id)],
             Self::Plugin(target) => {
                 let json = |value: Option<serde_json::Result<String>>| value?.ok();
                 let open = json(target.open.as_ref().map(serde_json::to_string));
@@ -120,9 +123,12 @@ pub(crate) fn parse_target_user_info(pairs: &[(String, String)]) -> Option<Notif
             terminal_id: terminal_id.to_owned(),
         });
     }
-    Some(NotificationTarget::Agent {
-        server_id,
-        agent_id: user_info_field(pairs, AGENT_ID_KEY)?.to_owned(),
+    Some(match user_info_field(pairs, AGENT_ID_KEY) {
+        Some(agent_id) => NotificationTarget::Agent {
+            server_id,
+            agent_id: agent_id.to_owned(),
+        },
+        None => NotificationTarget::Host(server_id),
     })
 }
 
@@ -193,6 +199,9 @@ pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
             Some(terminal_id),
         ),
         NotificationTarget::Plugin(target) => crate::plugin_notifications::open(state, target),
+        NotificationTarget::Host(server_id) => {
+            crate::plugin_notifications::show_host(state, &server_id);
+        }
     }
     if let Some(key) = tx.window_key() {
         tx.focus_window(key.to_owned());
@@ -635,14 +644,14 @@ pub(crate) fn deliver_terminal(state: &State, payload: &TerminalAttentionRequire
     };
     if payload.should_notify && prefs.enabled && enabled {
         let server_id = payload.server_id.as_deref().or(displayed_host(state));
-        let target =
-            server_id
-                .zip(payload.workspace_id.as_deref())
-                .map(|(server_id, workspace_id)| NotificationTarget::Terminal {
-                    server_id: server_id.to_owned(),
-                    workspace_id: workspace_id.to_owned(),
-                    terminal_id: payload.terminal_id.clone(),
-                });
+        let target = server_id.map(|server_id| match payload.workspace_id.as_deref() {
+            Some(workspace_id) => NotificationTarget::Terminal {
+                server_id: server_id.to_owned(),
+                workspace_id: workspace_id.to_owned(),
+                terminal_id: payload.terminal_id.clone(),
+            },
+            None => NotificationTarget::Host(server_id.to_owned()),
+        });
         state
             .attention
             .sink
@@ -2053,11 +2062,16 @@ mod tests {
             })
         );
         for pairs in [
-            vec![],
             vec![pair("serverId", "host")],
+            vec![pair("serverId", "host"), pair("agentId", "")],
+        ] {
+            let host = NotificationTarget::Host("host".into());
+            assert_eq!(parse_target_user_info(&pairs), Some(host), "{pairs:?}");
+        }
+        for pairs in [
+            vec![],
             vec![pair("agentId", "agent-a")],
             vec![pair("serverId", " "), pair("agentId", "agent-a")],
-            vec![pair("serverId", "host"), pair("agentId", "")],
             vec![pair("other", "value")],
         ] {
             assert_eq!(parse_target_user_info(&pairs), None, "{pairs:?}");
@@ -2098,7 +2112,7 @@ mod tests {
                 agent_id: "agent-review".into(),
             })
         );
-        clicked_pairs(&[("serverId".into(), "host".into())]);
+        clicked_pairs(&[("other".into(), "host".into())]);
         rt.update(|state, tx| {
             assert!(!drain_click(state, tx));
         });
@@ -2107,6 +2121,14 @@ mod tests {
         assert_eq!(rt.state.selected_workspace, "ws-paseo");
         assert_eq!(rt.state.selected_agent, "agent-review");
         assert!(rt.state.pending_agent_link.is_none());
+        // One that names only the host shows it, wherever the app is.
+        rt.update(|state, _| crate::state::open_settings(state));
+        clicked_pairs(&[("serverId".into(), "host".into())]);
+        rt.update(|state, tx| {
+            assert!(drain_click(state, tx));
+        });
+        assert!(rt.state.pending_agent_link.is_none());
+        assert_eq!(rt.state.page, Page::Workspace);
 
         let terminal = NotificationTarget::Terminal {
             server_id: "host".into(),

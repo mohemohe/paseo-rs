@@ -706,13 +706,16 @@ impl OmpAgentSession {
         patch: &BTreeMap<String, Value>,
     ) -> Result<(), ClaudeError> {
         if let Some(enabled) = patch.get("fast_mode").and_then(Value::as_bool) {
-            let _ = self
-                .rpc
+            self.rpc
                 .request(
                     json!({ "type": "set_fast_mode", "enabled": enabled }),
                     RPC_TIMEOUT,
                 )
-                .await;
+                .await
+                .map_err(|e| ClaudeError::Unsupported {
+                    feature: "fast_mode",
+                    reason: e.message,
+                })?;
         }
         Ok(())
     }

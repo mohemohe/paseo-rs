@@ -4,9 +4,9 @@ use std::sync::OnceLock;
 
 use rune::color::hex;
 
-use crate::plugin_themes::{DARK, step, translucent};
+use crate::plugin_themes::{DARK, step};
 use crate::preferences::ThemeSetting;
-use crate::theme::{Palette, Theme, built_in};
+use crate::theme::{DARK_BORDERS, Palette, Theme, borders, built_in};
 
 pub(crate) struct ThemeVariant {
     pub setting: ThemeSetting,
@@ -135,9 +135,7 @@ fn build(colors: &Colors) -> Theme {
     let [hover, selected] = DARK.page.map(|ratio| step(surface0, foreground, ratio));
     let [sidebar_hover, sidebar_selected] =
         (DARK.sidebar).map(|ratio| step(surface_sidebar, foreground, ratio));
-    // Upstream `BORDER_STEPS`.
-    let [border, border_accent, border_focus] =
-        [1.09, 1.16, 1.36].map(|ratio| translucent(surface0, foreground, ratio));
+    let [border, border_accent, border_focus] = borders(surface0, foreground, DARK_BORDERS);
     Theme {
         surface0,
         surface1,

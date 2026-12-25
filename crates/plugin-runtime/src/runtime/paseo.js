@@ -803,7 +803,6 @@
     function openTimeline(agentId, handler, closed) {
       let established = false;
       let failure = null;
-      let current = null;
       const notify = (event) => {
         try {
           handler(event);
@@ -827,9 +826,8 @@
               return;
             }
             const { subscriptionId } = snapshot;
-            current = subscriptionId;
-            if (established)
-              notify({ agentId, subscriptionId, event: { type: "subscription_restored" } });
+            const type = established ? "subscription_restored" : "$subscribed";
+            notify({ agentId, subscriptionId, event: { type } });
             established = true;
             return;
           }
@@ -848,16 +846,7 @@
         if (failure) throw failure;
       });
       ready.catch(() => {});
-      return {
-        ready,
-        get subscriptionId() {
-          return current;
-        },
-        release() {
-          current = null;
-          return stream.release();
-        },
-      };
+      return { ready, release: stream.release };
     }
     return {
       serverId: knownServerId,

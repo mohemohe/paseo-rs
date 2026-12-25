@@ -1992,7 +1992,7 @@ pub(crate) fn lacks_newest_prompt(rows: &[TimelineEntry]) -> bool {
         && rows
             .windows(2)
             .rev()
-            .all(|pair| continues_turn(&pair[0], &pair[1]))
+            .all(|pair| continues_shown_turn(&pair[0], &pair[1]))
 }
 
 /// Whether the oldest loaded row, or the first after a gap, is in the middle of a turn.
@@ -2011,6 +2011,12 @@ fn continues_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
         (Some(previous), Some(next)) => previous == next,
         _ => !is_turn_trigger(next),
     }
+}
+
+/// Upstream `continuesTurn`: what the timeline shows as one turn. Each prompt of the user starts
+/// one, also when it steered the turn that was running.
+fn continues_shown_turn(previous: &TimelineEntry, next: &TimelineEntry) -> bool {
+    next.kind != TimelineKind::User && continues_turn(previous, next)
 }
 
 /// The row that an open turn still writes: the last one, or the one above the prompts that
@@ -2436,7 +2442,7 @@ pub(crate) fn present_slots(
     let mut turns: Vec<Range<usize>> = Vec::new();
     let mut start = 0;
     for index in 1..rows.len() {
-        if !continues_turn(&rows[index - 1], &rows[index]) {
+        if !continues_shown_turn(&rows[index - 1], &rows[index]) {
             turns.push(start..index);
             start = index;
         }
@@ -2475,10 +2481,11 @@ pub(crate) fn present_slots(
         let mut hidden = Vec::new();
         for (index, row) in turn.iter().enumerate() {
             if let Some(folded) = details.as_ref().filter(|rows| rows.start == index) {
-                let key = format!(
-                    "turn-summary-{}",
-                    turn[0].turn_id.as_ref().unwrap_or(&turn[0].id)
-                );
+                // A prompt that steered a turn has its id too.
+                let id = turn[0].turn_id.as_ref();
+                let steered = start.checked_sub(1).map(|at| rows[at].turn_id.as_ref()) == Some(id);
+                let id = id.filter(|_| !steered).unwrap_or(&turn[0].id);
+                let key = format!("turn-summary-{id}");
                 expanded = expanded_rows.contains(&key);
                 slots.push(Slot::Summary {
                     key,
@@ -3290,6 +3297,50 @@ mod tests {
             shown(&[prompt(1, 1, None), prompt(5, 6, None)]),
             (Some(0..1), minutes(4))
         );
+    }
+
+    #[test]
+    fn a_prompt_that_steers_a_turn_starts_one_of_its_own() {
+        let rows = [
+            chunk(1, TimelineKind::User, "request", None),
+            tool(2, "a", ToolStatus::Completed, None),
+            chunk(3, TimelineKind::Assistant, "first", Some("m1")),
+            chunk(4, TimelineKind::User, "and this", None),
+            tool(5, "b", ToolStatus::Completed, None),
+            chunk(6, TimelineKind::Assistant, "second", Some("m2")),
+        ];
+        let slots = |open| {
+            present_slots(
+                &rows,
+                &Replacements::new(),
+                &[],
+                open,
+                false,
+                TurnDisplayMode::CollapseTurns,
+                &BTreeSet::new(),
+            )
+        };
+        let turns = |open| {
+            let footers = slots(open).into_iter().filter_map(|slot| match slot {
+                Slot::Footer { turn, .. } => Some(turn),
+                _ => None,
+            });
+            footers.collect::<Vec<_>>()
+        };
+        assert_eq!(turns(false), [0..3, 3..6]);
+        assert_eq!(turns(true), turns(false)[..1]);
+        let keys: Vec<_> = slots(false)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                Slot::Summary { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            ["turn-summary-turn-1", "turn-summary-agent-epoch-a-4"]
+        );
+        assert!(!lacks_newest_prompt(&rows[2..]));
     }
 
     #[test]

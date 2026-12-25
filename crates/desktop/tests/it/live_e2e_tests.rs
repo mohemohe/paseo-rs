@@ -999,7 +999,7 @@ fn manager_host_profiles_and_tools_round_trip() {
 }
 
 #[test]
-fn manager_devices_status_clients_and_unsupported_pairing() {
+fn manager_devices_status_clients_and_pairing_without_a_relay() {
     with_connected_hosts(|rt, _, _, _| {
         let started = Instant::now();
         rt.update(|s, _| {
@@ -1016,7 +1016,10 @@ fn manager_devices_status_clients_and_unsupported_pairing() {
                     .clients
                     .iter()
                     .any(|client| client.is_current_session)
-                && devices.unsupported
+                && devices
+                    .pairing
+                    .as_ref()
+                    .is_some_and(|offer| !offer.relay_enabled)
                 && devices.access.snapshot.is_some()
         });
         // The page and the workspace both hear about the new name and image.

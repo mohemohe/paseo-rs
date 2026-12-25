@@ -913,6 +913,7 @@ async fn create_agent(socket: &mut Socket, config: Value, env: Value) -> String 
 
 fn offline(home: &std::path::Path, claude_usage: Arc<Backend>) -> DaemonIntegrations {
     DaemonIntegrations {
+        plugin_registry: None,
         network_interfaces: Arc::new(
             paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
         ),

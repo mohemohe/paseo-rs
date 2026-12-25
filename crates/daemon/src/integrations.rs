@@ -375,6 +375,8 @@ pub struct DaemonIntegrations {
     pub commit_message_generator: Arc<dyn CommitMessageGenerator>,
     /// Where Claude usage reports come from.
     pub claude_usage: Arc<dyn ClaudeUsageBackend>,
+    /// The plugin registry to use in place of `PASEO_PLUGIN_REGISTRY` and the public one.
+    pub plugin_registry: Option<String>,
 }
 
 impl Default for DaemonIntegrations {
@@ -389,6 +391,7 @@ impl Default for DaemonIntegrations {
             git_poll_interval: DEFAULT_GIT_POLL_INTERVAL,
             commit_message_generator: Arc::new(ClaudeCliCommitMessageGenerator),
             claude_usage: Arc::new(SystemClaudeUsageBackend),
+            plugin_registry: None,
         }
     }
 }

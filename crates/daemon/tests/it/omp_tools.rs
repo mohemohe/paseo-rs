@@ -31,6 +31,9 @@ for line in sys.stdin:
     elif kind == "set_host_tools":
         names = [tool["name"] for tool in message["tools"]]
         data = {"toolNames": names}
+    elif kind == "set_fast_mode":
+        send({"id": message["id"], "type": "response", "command": kind, "success": False, "error": "no fast mode here"})
+        continue
     send({"id": message["id"], "type": "response", "command": kind, "success": True, "data": data})
     if kind == "prompt" and "list_agents" in names:
         send({"type": "agent_start"})
@@ -82,5 +85,17 @@ async fn an_omp_agent_calls_the_tools_of_its_daemon() {
     }
     let output = output.as_str().unwrap();
     assert!(output.contains(id.as_str().unwrap()), "{output}");
+
+    // What it cannot switch does not look switched.
+    let options = json!({"options":{"fast_mode":true}});
+    let applied = client
+        .request(
+            json!({"type":"agent.config.apply.request","agentId":id,"config":options}),
+            "agent.config.apply.response",
+        )
+        .await;
+    assert_eq!(applied["accepted"], false, "{applied}");
+    let error = applied["error"].as_str().unwrap();
+    assert!(error.contains("no fast mode here"), "{applied}");
     daemon.shutdown().await.unwrap();
 }
