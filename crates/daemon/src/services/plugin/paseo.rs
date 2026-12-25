@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::services::usage::USAGE_OFF_MESSAGE;
+use futures_util::future::BoxFuture;
 use paseo_protocol::{
     ClientType, DaemonPermission, HelloCapabilities, HostsRouteCloseRequestPayload,
     HostsRouteOpenRequestPayload, NonEmptyString, PluginId, SessionInboundMessage,
@@ -24,6 +25,12 @@ use crate::router::{
 use crate::services::DaemonServices;
 
 pub(super) type ServicesCell = Arc<OnceLock<Weak<DaemonServices>>>;
+
+/// The id of the daemon that the plugin runs on.
+pub(super) fn server_id(services: &ServicesCell) -> Option<String> {
+    let services = services.get().and_then(Weak::upgrade)?;
+    Some(services.server_info().server_id.to_string())
+}
 
 static NEXT_SUBSCRIPTION_CONNECTION_ID: AtomicU64 = AtomicU64::new(1 << 63);
 
@@ -97,6 +104,47 @@ pub(super) struct PaseoHost {
     hosts: Mutex<HashMap<String, Arc<HostScope>>>,
     /// For whom the plugin works. `None` is the plugin itself.
     session: Option<SessionContext>,
+    sends: Sends,
+}
+
+/// Messages without an answer, such as the input of a terminal. They go one after the other, and
+/// what the plugin asks later waits for them.
+#[derive(Default)]
+struct Sends {
+    accepted: AtomicU64,
+    done: watch::Sender<u64>,
+}
+
+impl Sends {
+    /// Takes the place of a call, in the order of the calls.
+    fn place(&self, send: bool) -> Place {
+        let before = self.accepted.fetch_add(u64::from(send), Ordering::Relaxed);
+        Place {
+            before,
+            done: send.then(|| self.done.clone()),
+            turn: self.done.subscribe(),
+        }
+    }
+}
+
+struct Place {
+    before: u64,
+    turn: watch::Receiver<u64>,
+    done: Option<watch::Sender<u64>>,
+}
+
+impl Place {
+    async fn wait(&mut self) {
+        let _ = self.turn.wait_for(|done| *done >= self.before).await;
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(done) = &self.done {
+            done.send_modify(|done| *done = (*done).max(self.before + 1));
+        }
+    }
 }
 
 impl PaseoHost {
@@ -109,6 +157,7 @@ impl PaseoHost {
             active: Mutex::new(HashMap::new()),
             hosts: Mutex::new(HashMap::new()),
             session: None,
+            sends: Sends::default(),
         }
     }
 
@@ -410,6 +459,7 @@ impl PaseoHost {
 
 struct OpenedRoute {
     route_id: String,
+    features: Value,
     ctx: SessionContext,
     disconnect: watch::Sender<bool>,
     frames: mpsc::Receiver<OutboundFrame>,
@@ -473,13 +523,17 @@ async fn open_host_route(
         Ok(result) => result,
         Err(_) => Err(HostOpenFailure::offline("Host handshake timed out")),
     };
-    if let Err(failure) = verified {
-        close_open_attempt(&ctx, &disconnect, scope_id, Some(&route_id)).await;
-        return Err(failure);
-    }
+    let features = match verified {
+        Ok(features) => features,
+        Err(failure) => {
+            close_open_attempt(&ctx, &disconnect, scope_id, Some(&route_id)).await;
+            return Err(failure);
+        }
+    };
     let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
     Ok(OpenedRoute {
         route_id,
+        features,
         ctx,
         disconnect,
         frames,
@@ -614,7 +668,8 @@ fn route_frame_data(outer: &str, route_id: &str) -> Option<String> {
 #[derive(Debug)]
 enum RouteStatus {
     Pending,
-    Verified,
+    /// With the features of the host.
+    Verified(Value),
 }
 
 fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, HostOpenFailure> {
@@ -667,14 +722,14 @@ fn check_route_status(value: &Value, server_id: &str) -> Result<RouteStatus, Hos
             "Update the destination daemon",
         ));
     }
-    Ok(RouteStatus::Verified)
+    Ok(RouteStatus::Verified(payload["features"].clone()))
 }
 
 async fn wait_route_status(
     frames: &mut mpsc::Receiver<OutboundFrame>,
     route_id: &str,
     server_id: &str,
-) -> Result<(), HostOpenFailure> {
+) -> Result<Value, HostOpenFailure> {
     loop {
         let Some(frame) = frames.recv().await else {
             return Err(HostOpenFailure::offline("Host connection closed"));
@@ -691,11 +746,8 @@ async fn wait_route_status(
                 let Ok(value) = serde_json::from_str::<Value>(&data) else {
                     return Err(HostOpenFailure::offline("Invalid host handshake response"));
                 };
-                if matches!(
-                    check_route_status(&value, server_id)?,
-                    RouteStatus::Verified
-                ) {
-                    return Ok(());
+                if let RouteStatus::Verified(features) = check_route_status(&value, server_id)? {
+                    return Ok(features);
                 }
             }
             OutboundFrame::Text(text) => {
@@ -759,7 +811,7 @@ fn route_hello(scope_id: &str, app_version: Option<String>) -> WSInboundMessage 
         compact_provider_snapshots: Some(true),
         provider_snapshot_references: Some(true),
         timeline_replacement_invalidation: Some(true),
-        timeline_rewind_operations: None,
+        timeline_rewind_operations: Some(true),
         timeline_notifications: Some(true),
         plugin_timeline_items: Some(true),
         timeline_provider_switches: Some(true),
@@ -792,6 +844,8 @@ const HOST_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(10);
 
 struct ActiveRoute {
     route_id: String,
+    /// What the host said that it offers.
+    features: Value,
     ctx: SessionContext,
     disconnect: watch::Sender<bool>,
     outbound: mpsc::UnboundedSender<String>,
@@ -838,6 +892,13 @@ enum Pending {
 }
 
 impl Pending {
+    /// Whether a message of `kind` with the ID of the request is the answer. A request without a
+    /// type takes any.
+    fn answered_by(&self, kind: &str) -> bool {
+        let expected = self.response_type();
+        expected.is_empty() || expected == kind
+    }
+
     fn response_type(&self) -> &str {
         match self {
             Self::Request { response_type, .. }
@@ -1217,6 +1278,7 @@ impl HostScope {
     fn install_route(self: &Arc<Self>, opened: OpenedRoute) {
         let OpenedRoute {
             route_id,
+            features,
             ctx,
             disconnect,
             frames,
@@ -1248,6 +1310,7 @@ impl HostScope {
         });
         *route_slot = Some(ActiveRoute {
             route_id,
+            features,
             ctx,
             disconnect,
             outbound,
@@ -1257,6 +1320,18 @@ impl HostScope {
         drop(route_slot);
         drop(reader);
         drop(sender);
+    }
+
+    fn features(&self) -> Result<Value, String> {
+        if self.is_closed() {
+            return Err(HOST_CLIENT_CLOSED.to_owned());
+        }
+        let route = self
+            .route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let route = route.as_ref().ok_or_else(|| self.offline_error())?;
+        Ok(route.features.clone())
     }
 
     fn is_current_route(&self, route_id: &str) -> bool {
@@ -1544,7 +1619,7 @@ impl HostScope {
                 if let Some(request_id) = resolved_id {
                     let pending_kind = state.pending.get(&request_id).map(|pending| {
                         (
-                            pending.response_type() == kind,
+                            pending.answered_by(&kind),
                             matches!(pending, Pending::Request { .. }),
                         )
                     });
@@ -1812,7 +1887,24 @@ enum Backend {
     Host(Arc<HostScope>),
 }
 
-pub(super) async fn call(
+/// Answers a call of the plugin. The order of the calls is that of this function, not of the
+/// futures it returns.
+pub(super) fn call(
+    host: Arc<PaseoHost>,
+    services: ServicesCell,
+    plugin_id: &str,
+    method: String,
+    payload: Value,
+) -> BoxFuture<'static, Result<Value, String>> {
+    let mut place = host.sends.place(method == "session.send");
+    let plugin_id = plugin_id.to_owned();
+    Box::pin(async move {
+        place.wait().await;
+        answer_call(host, services, &plugin_id, method, payload).await
+    })
+}
+
+async fn answer_call(
     host: Arc<PaseoHost>,
     services: ServicesCell,
     plugin_id: &str,
@@ -1873,6 +1965,9 @@ pub(super) async fn call(
         "workspaces.listLabels" => workspace_label_list(&backend, payload).await,
         "workspaces.setBaseBranch" => workspace_base_branch_set(&backend, payload).await,
         "projects.list" => projects_list(&backend, payload).await,
+        "session.request" => session_request(&backend, payload).await,
+        "session.send" => session_send(&backend, payload).await,
+        "session.info" => session_info(&backend),
         "providers.listModels" => {
             provider_message(
                 &backend,
@@ -3002,7 +3097,80 @@ async fn start_request(
     }
 }
 
+/// The message of the SDK, with its type and its request ID.
+fn session_message(payload: Value) -> Result<(Map<String, Value>, String, String), String> {
+    let mut message = object(&payload)?
+        .remove("message")
+        .and_then(|message| match message {
+            Value::Object(message) => Some(message),
+            _ => None,
+        })
+        .ok_or_else(|| "Paseo API message must be an object".to_owned())?;
+    let kind = message.get("type").and_then(Value::as_str);
+    let kind = kind.unwrap_or_default().to_owned();
+    let request_id = take_request_id(&mut message)?;
+    message.insert("requestId".into(), json!(request_id));
+    Ok((message, kind, request_id))
+}
+
+/// `{payload}`, or the `{error}` that the host answered.
+async fn session_request(backend: &Backend, payload: Value) -> Result<Value, String> {
+    let (message, kind, request_id) = session_message(payload)?;
+    Ok(match answer(backend, Value::Object(message), "").await? {
+        Ok(payload) => json!({"payload": payload}),
+        Err(error) => {
+            let message = error["error"].as_str().unwrap_or(REQUEST_FAILED);
+            let mut failure = json!({
+                "message": message,
+                "requestId": request_id,
+                "requestType": error["requestType"].as_str().unwrap_or(&kind),
+            });
+            if let Some(code) = error["code"].as_str() {
+                failure["code"] = json!(code);
+            }
+            json!({"error": failure})
+        }
+    })
+}
+
+/// Sends a message that has no answer.
+async fn session_send(backend: &Backend, payload: Value) -> Result<Value, String> {
+    let (mut message, ..) = session_message(payload)?;
+    message.remove("requestId");
+    let inbound: SessionInboundMessage = serde_json::from_value(Value::Object(message))
+        .map_err(|error| format!("Invalid Paseo API request: {error}"))?;
+    match backend {
+        Backend::Host(scope) => send_session_wire(scope, inbound)?,
+        Backend::Local { .. } => {
+            start_request(backend, inbound, "", "").await?;
+        }
+    }
+    Ok(json!({}))
+}
+
+fn session_info(backend: &Backend) -> Result<Value, String> {
+    let features = match backend {
+        Backend::Local { services, .. } => json!(services.server_info().features),
+        Backend::Host(scope) => scope.features()?,
+    };
+    Ok(json!({"info": {"features": features}}))
+}
+
+const REQUEST_FAILED: &str = "Paseo API request failed";
+
 async fn perform(backend: &Backend, message: Value, response_type: &str) -> Result<Value, String> {
+    answer(backend, message, response_type)
+        .await?
+        .map_err(|error| error["error"].as_str().unwrap_or(REQUEST_FAILED).to_owned())
+}
+
+/// The payload of the answer, or of the error that came instead. An empty `response_type` takes
+/// any message with the ID of the request.
+async fn answer(
+    backend: &Backend,
+    message: Value,
+    response_type: &str,
+) -> Result<Result<Value, Value>, String> {
     let request_id = message
         .get("requestId")
         .and_then(Value::as_str)
@@ -3025,23 +3193,43 @@ async fn perform(backend: &Backend, message: Value, response_type: &str) -> Resu
         if kind == "rpc_error"
             && payload.get("requestId").and_then(Value::as_str) == Some(request_id.as_str())
         {
-            return Err(payload
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Paseo API request failed")
-                .to_owned());
+            return Ok(Err(payload));
         }
-        if kind == response_type {
-            let matches_id = payload
-                .get("requestId")
-                .and_then(Value::as_str)
-                .is_none_or(|id| id == request_id);
-            if matches_id {
-                return Ok(payload);
-            }
+        let answered = payload.get("requestId").and_then(Value::as_str);
+        let answers = match answered {
+            Some(id) => id == request_id && (response_type.is_empty() || kind == response_type),
+            None => kind == response_type,
+        };
+        if answers {
+            return Ok(Ok(payload));
         }
     }
 }
+
+/// What the SDK observes itself: the requests and their answers.
+const OBSERVED: [(&str, &str); 6] = [
+    (
+        "session.events.set_subscription.request",
+        "session.events.set_subscription.response",
+    ),
+    (
+        "agent.timeline.set_subscription.request",
+        "agent.timeline.set_subscription.response",
+    ),
+    ("agent.queue.sync.request", "agent.queue.sync.response"),
+    (
+        "access.accounts.list.request",
+        "access.accounts.list.response",
+    ),
+    (
+        "authentication.list_sources.request",
+        "authentication.list_sources.response",
+    ),
+    (
+        "authentication.observe_attempt.request",
+        "authentication.observe_attempt.response",
+    ),
+];
 
 fn plugin_session_context(
     connection_id: u64,
@@ -3094,6 +3282,14 @@ fn plugin_session_context(
 
 fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription, String> {
     match method {
+        "session.observe" => {
+            let (message, kind, _) = session_message(payload)?;
+            let (_, response_type) = OBSERVED
+                .iter()
+                .find(|(request, _)| *request == kind)
+                .ok_or_else(|| format!("Paseo API cannot observe '{kind}'"))?;
+            subscription_request(message, response_type, None)
+        }
         "events.observe" => {
             let mut options = object(&payload)?;
             let events = options
@@ -3669,6 +3865,7 @@ mod tests {
             session: None,
             handle: tokio::runtime::Handle::current(),
             route: Mutex::new(Some(ActiveRoute {
+                features: Value::Null,
                 route_id: "route-1".into(),
                 ctx,
                 disconnect,
@@ -3799,6 +3996,7 @@ mod tests {
             session: None,
             handle: tokio::runtime::Handle::current(),
             route: Mutex::new(Some(ActiveRoute {
+                features: Value::Null,
                 route_id: "route-1".into(),
                 ctx,
                 disconnect,
@@ -4122,7 +4320,7 @@ mod tests {
         });
         assert!(matches!(
             check_route_status(&verified, "server-1").unwrap(),
-            RouteStatus::Verified
+            RouteStatus::Verified(_)
         ));
     }
 
@@ -4254,6 +4452,7 @@ mod tests {
         let ctx = SessionContext::new(1, outbound, disconnect_rx);
         let (wire_tx, wire_rx) = mpsc::unbounded_channel::<String>();
         OpenedRoute {
+            features: Value::Null,
             route_id: route_id.to_owned(),
             ctx,
             disconnect,

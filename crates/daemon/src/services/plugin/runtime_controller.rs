@@ -536,6 +536,10 @@ impl PluginRuntimeController {
         .map_err(|e| format!("plugin runtime start task failed: {e}"))?
         .map_err(|error| error.to_string())?;
         let runtime = Arc::new(runtime);
+        if let Some(server_id) = super::paseo::server_id(&self.services) {
+            let set = runtime.set_server_id(server_id);
+            set.map_err(|error| error.to_string())?;
+        }
         let worker = Arc::downgrade(&runtime);
         let agent = self.agent.clone();
         let services = Arc::clone(&self.services);
@@ -650,19 +654,14 @@ impl PluginRuntimeController {
                         method,
                         payload,
                     } => {
-                        let services = Arc::clone(&services);
-                        let plugin_id = plugin_id.clone();
-                        let paseo_host = Arc::clone(&paseo_host);
+                        let (host, services) = (Arc::clone(&paseo_host), Arc::clone(&services));
+                        let call = super::paseo::call(host, services, &plugin_id, method, payload);
                         let (sender, receiver) = oneshot::channel();
                         // Detach accepted daemon work from the plugin runtime:
                         // stopping the caller must not abort effects such as
                         // config.patch. The result is dropped if the plugin is gone.
                         handle.spawn(async move {
-                            let result = super::paseo::call(
-                                paseo_host, services, &plugin_id, method, payload,
-                            )
-                            .await;
-                            let _ = sender.send(result);
+                            let _ = sender.send(call.await);
                         });
                         handle.spawn(async move {
                             if let Ok(result) = receiver.await {

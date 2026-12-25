@@ -98,6 +98,7 @@ struct PendingRpc {
 
 enum ControlMessage {
     DaemonSink(Arc<PluginHostEventSink>),
+    ServerId(String),
     DaemonResult {
         request_id: u64,
         result: Result<Value, String>,
@@ -351,6 +352,11 @@ impl PluginRuntime {
     /// Connect the worker to its daemon after successful initialization.
     pub fn set_daemon_sink(&self, sink: Arc<PluginHostEventSink>) -> Result<(), PluginError> {
         self.enqueue(ControlMessage::DaemonSink(sink))
+    }
+
+    /// The id of the daemon, for the addresses of its agents.
+    pub fn set_server_id(&self, server_id: String) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::ServerId(server_id))
     }
 
     pub fn timeline_append_result(
@@ -651,6 +657,9 @@ fn worker_main(
             },
         };
         match command {
+            ControlMessage::ServerId(server_id) => {
+                worker.state.0.borrow_mut().server_id = Some(server_id);
+            }
             ControlMessage::DaemonSink(sink) => {
                 let queued = {
                     let mut state = worker.state.0.borrow_mut();

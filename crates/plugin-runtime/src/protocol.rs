@@ -130,6 +130,9 @@ pub enum PluginHostCommand {
         /// `registerSettings` fails like upstream's plugin process.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings_directory: Option<PathBuf>,
+        /// The id of the daemon, for the addresses of its agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
     },
     /// Who causes the next command, as `{account, origin}`. Without it, that is the daemon.
     /// With a `scope`, the handler gets a `paseo` of its own, whose events are
@@ -346,19 +349,21 @@ pub enum PluginHostCommand {
 
 impl PluginHostCommand {
     pub fn initialize(plugin_id: impl Into<String>, bundle: RuntimePluginBundle) -> Self {
-        Self::initialize_with_settings_directory(plugin_id, bundle, None)
+        Self::initialize_for_daemon(plugin_id, bundle, None, None)
     }
 
-    pub fn initialize_with_settings_directory(
+    pub fn initialize_for_daemon(
         plugin_id: impl Into<String>,
         bundle: RuntimePluginBundle,
         settings_directory: Option<PathBuf>,
+        server_id: Option<String>,
     ) -> Self {
         Self::Initialize {
             protocol: PLUGIN_HOST_PROTOCOL.to_owned(),
             plugin_id: plugin_id.into(),
             bundle,
             settings_directory,
+            server_id,
         }
     }
 }

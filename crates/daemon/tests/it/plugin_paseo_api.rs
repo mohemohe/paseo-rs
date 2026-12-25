@@ -2669,11 +2669,12 @@ const childScope = defineRpc({
         remoteServerId: z.string(),
         agentId: z.string(),
         text: z.string(),
+        cwd: z.string(),
     }),
     output: z.unknown(),
 });
 export default function contribute(server) {
-    server.handle(childScope, async ({ remoteServerId, agentId, text }, { paseo }) => {
+    server.handle(childScope, async ({ remoteServerId, agentId, text, cwd }, { paseo }) => {
         const results = {};
         try {
             const remote = await paseo.hosts.client(remoteServerId);
@@ -2693,6 +2694,23 @@ export default function contribute(server) {
             } catch (error) {
                 results.parentSend = error instanceof Error ? error.message : String(error);
             }
+            results.address = remote.agents.ref(agentId).address;
+            results.mode = (await remote.access.status()).policy.mode;
+            const accounts = await new Promise((resolve) => {
+                const stop = remote.access.accounts.observe((state) => {
+                    resolve(state.accounts);
+                    Promise.resolve().then(() => stop());
+                });
+            });
+            results.accounts = Array.isArray(accounts);
+            const workspace = await remote.workspaces.open(cwd);
+            const terminal = await workspace.terminals.create({ command: "/bin/cat" });
+            terminal.write("over there\n");
+            for (let i = 0; i < 100 && !results.echoed; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                results.echoed = (await terminal.capture()).lines.join().includes("over there");
+            }
+            await terminal.kill();
             await remote.dispose();
         } catch (error) {
             results.error = error instanceof Error ? error.message : String(error);
@@ -2787,6 +2805,7 @@ async fn hosts_client_remote_agent_handle_rejects_after_child_scope_dispose() {
             "remoteServerId": remote_server_id,
             "agentId": "remote-only-agent",
             "text": "hello from the disposed child",
+            "cwd": home.path(),
         }),
     )
     .await;
@@ -2799,6 +2818,199 @@ async fn hosts_client_remote_agent_handle_rejects_after_child_scope_dispose() {
         reply["parentSend"], "Agent not found: remote-only-agent",
         "{reply}"
     );
+    assert_eq!(
+        reply["address"],
+        json!({"serverId": remote_server_id, "agentId": "remote-only-agent"})
+    );
+    assert_eq!(reply["mode"], "open", "{reply}");
+    assert_eq!(reply["accounts"], true, "{reply}");
+    assert_eq!(reply["echoed"], true, "{reply}");
     daemon.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
+}
+
+const SDK_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const rpc = (name) => defineRpc({ name, input: z.any(), output: z.any() });
+/// The first value that `listen` hears for which `done` holds.
+const heard = (listen, done) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("nothing heard")), 15000);
+    const stop = listen((value) => {
+        if (!done(value)) return;
+        clearTimeout(timer);
+        Promise.resolve().then(() => stop());
+        resolve(value);
+    }, { onError: reject });
+});
+export default function contribute(server) {
+    server.handle(rpc("agent"), async ({ cwd }, { paseo }) => {
+        const listed = await paseo.agents.list({ subscribe: {} });
+        const agent = await paseo.agents.create({
+            config: { provider: "claude/claude-sonnet-4-5" }, cwd,
+            env: { PASEO_FAKE_CLAUDE_SCRIPT: "stream" },
+        });
+        const updated = heard((listener) => agent.subscribe(listener), () => true);
+        const events = [];
+        let ended;
+        const completed = new Promise((resolve) => { ended = resolve; });
+        const ids = new Set();
+        const stop = agent.timeline.subscribe(({ event, subscriptionId }) => {
+            events.push(event.type);
+            ids.add(subscriptionId);
+            if (event.type === "turn_completed") ended();
+        });
+        await stop.ready;
+        const subscribed = [stop.subscriptionId];
+        const run = await agent.run("hello", { timeoutMs: 20000 });
+        await Promise.all([updated, completed]);
+        stop();
+        subscribed.push(stop.subscriptionId);
+        await agent.setMetadata({ color: "red" });
+        const other = paseo.agents.ref(agent.id);
+        const unread = other.status;
+        const refreshed = await other.refresh();
+        const commands = await agent.commands();
+        const work = await heard(agent.backgroundWork.subscribe, () => true);
+        const queue = await heard(agent.queue.subscribe, () => true);
+        const listedWork = await agent.backgroundWork.list();
+        const listedQueue = await agent.queue.list();
+        const missing = await paseo.agents.ref("missing").setOptions({}).then(() => null, (e) => e.message);
+        const archived = await agent.archive();
+        await listed.subscription.release();
+        return {
+            status: run.status, final: run.final?.id === agent.id, events, unread,
+            read: [other.cwd !== null, other.current().id === refreshed.agent.id, other.metadata],
+            address: agent.address, commands: Array.isArray(commands.commands), work,
+            subscribed, ids: [...ids], listedWork, queue, listedQueue, missing, archived: agent.archivedAt === archived.archivedAt,
+        };
+    });
+    server.handle(rpc("workspace"), async ({ cwd }, { paseo }) => {
+        const workspace = await paseo.workspaces.open(cwd);
+        const terminal = await workspace.terminals.create({ name: "SDK", command: "/bin/cat" });
+        for (const word of ["one ", "two ", "three"]) terminal.write(word);
+        terminal.sendKeys(["Enter"]);
+        let lines = [];
+        for (let i = 0; i < 100 && !lines.join().includes("one two three"); i++) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            lines = (await terminal.capture({ stripAnsi: true })).lines;
+        }
+        const listed = await workspace.terminals.list();
+        await terminal.kill();
+        const left = await paseo.terminals.list({ workspaceId: workspace.id });
+        const blocked = await workspace.archive();
+        const forced = await workspace.archive({ force: true });
+        return {
+            lines, listed: listed.entries.map(({ id, name }) => [id === terminal.id, name]),
+            left: left.entries.length,
+            blocked: [blocked.archivedAt, blocked.warnings.map(({ message }) => message)],
+            forced: typeof forced.archivedAt,
+        };
+    });
+    server.handle(rpc("terminal"), async ({ cwd }, { paseo }) => {
+        const workspace = await paseo.workspaces.open(cwd);
+        const terminal = await workspace.terminals.create({ command: "/bin/cat" });
+        return { workspaceId: workspace.id, id: terminal.id };
+    });
+    server.handle(rpc("type"), async ({ id }, { paseo }) => {
+        const terminal = paseo.terminals.ref(id);
+        for (let i = 0; i < 20; i++) terminal.write(`${i},`);
+        terminal.sendKeys(["Enter"]);
+    });
+    server.handle(rpc("read"), async ({ id }, { paseo }) => paseo.terminals.ref(id).capture());
+    server.handle(rpc("host"), async (_, { paseo }) => {
+        const status = await paseo.access.status();
+        const accounts = await heard(paseo.access.accounts.observe, () => true);
+        const sources = paseo.authentication.observeSources();
+        const observed = await sources.ready;
+        await sources.release();
+        return {
+            mode: status.policy.mode, accounts: Array.isArray(accounts.accounts),
+            sessions: (await paseo.access.sessions.list({ includeInternal: true })).length,
+            sources: (await paseo.authentication.listSources()).sources, observed: observed.sources,
+        };
+    });
+    server.addHook("workspace.archive.before", () => ({ warnings: [{ message: "Still running" }] }));
+    return () => {};
+}"#;
+
+async fn sdk_handles(node: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_plugin_source(home.path(), source.path(), "paseo-api", SDK_SOURCE);
+    if node {
+        // What the embedded runtime does not have sends the plugin to Node.
+        let text = format!("import \"node:v8\";\n{SDK_SOURCE}");
+        std::fs::write(source.path().join("index.server.ts"), text).unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let (mut client, info) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+    let cwd = json!({"cwd": dir.path()});
+
+    let agent = invoke(&mut client, "agent", cwd.clone()).await;
+    assert_eq!(agent["status"], "idle", "{agent}");
+    assert_eq!(agent["final"], true, "{agent}");
+    let events = agent["events"].as_array().unwrap();
+    for event in ["turn_started", "timeline", "turn_completed"] {
+        assert!(events.contains(&json!(event)), "{event} {agent}");
+    }
+    assert_eq!(agent["unread"], Value::Null, "{agent}");
+    assert_eq!(agent["subscribed"], json!([agent["ids"][0], null]));
+    assert_eq!(agent["ids"].as_array().unwrap().len(), 1, "{agent}");
+    assert!(agent["ids"][0].is_string(), "{agent}");
+    assert_eq!(agent["read"], json!([true, true, {"color":"red"}]));
+    assert_eq!(agent["address"]["serverId"], info["serverId"], "{agent}");
+    assert_eq!(agent["commands"], true, "{agent}");
+    assert_eq!(agent["work"], json!([]), "{agent}");
+    assert_eq!(agent["listedWork"], json!([]), "{agent}");
+    assert_eq!(agent["queue"], json!({"held":false,"items":[]}), "{agent}");
+    assert_eq!(agent["listedQueue"], agent["queue"], "{agent}");
+    assert!(agent["missing"].is_string(), "{agent}");
+    assert_eq!(agent["archived"], true, "{agent}");
+
+    let workspace = invoke(&mut client, "workspace", cwd.clone()).await;
+    let lines = workspace["lines"].to_string();
+    assert!(lines.contains("one two three"), "{workspace}");
+    assert_eq!(workspace["listed"], json!([[true, "SDK"]]), "{workspace}");
+    assert_eq!(workspace["left"], 0, "{workspace}");
+    assert_eq!(
+        workspace["blocked"],
+        json!([null, ["Still running"]]),
+        "{workspace}"
+    );
+    assert_eq!(workspace["forced"], "string", "{workspace}");
+
+    // What a handler wrote arrives in its order, though the handler is over.
+    let terminal = invoke(&mut client, "terminal", cwd).await;
+    invoke(&mut client, "type", terminal.clone()).await;
+    let typed: String = (0..20).map(|word| format!("{word},")).collect();
+    let mut screen = String::new();
+    for _ in 0..100 {
+        screen = invoke(&mut client, "read", terminal.clone()).await["lines"].to_string();
+        // Once as typed, and once from `cat` after Enter.
+        if screen.matches(&typed).count() == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(screen.matches(&typed).count(), 2, "{screen}");
+
+    let host = invoke(&mut client, "host", json!({})).await;
+    assert!(host["mode"].is_string(), "{host}");
+    assert_eq!(host["accounts"], true, "{host}");
+    assert!(host["sessions"].as_u64().unwrap() >= 1, "{host}");
+    assert_eq!(host["sources"], json!([]), "{host}");
+    assert_eq!(host["observed"], json!([]), "{host}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handles_offer_what_the_sdk_does() {
+    sdk_handles(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handles_offer_what_the_sdk_does_in_node() {
+    sdk_handles(true).await;
 }

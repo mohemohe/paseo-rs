@@ -1019,6 +1019,7 @@ let worktreeManager = null;
 const accessAuthenticators = new Map();
 let paseoApi = null;
 let settingsDirectory = null;
+let serverId;
 const hookHandlers = new Map();
 const agentTools = new Map();
 const pendingAgentToolCalls = new Map();
@@ -1207,6 +1208,7 @@ function createPaseo(scope) {
     (...args) => subscribePaseo(scope, ...args),
     (subscriptionId) => releasePaseo(scope, subscriptionId),
     scope !== undefined,
+    () => serverId,
   );
 }
 
@@ -2899,6 +2901,7 @@ async function handleInitialize(command) {
   settingsDirectory =
     typeof command.settings_directory === "string" ? command.settings_directory : null;
   settingsStore = settingsDirectory ? createSettingsStore(settingsDirectory) : null;
+  serverId = command.server_id;
   paseoApi = createPaseo();
   useEnvironmentProxy(process.env);
   const server = createServerContext();

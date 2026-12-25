@@ -52,3 +52,16 @@ pub use schema::{PluginSchemaShape, StringFormat, validate_schema_value};
 
 /// Shared AbortController/AbortSignal implementation evaluated by both plugin runtimes.
 pub const PLUGIN_ABORT_JS: &str = include_str!("runtime/abort.js");
+
+/// The Paseo SDK over a session, `(native) => paseo`.
+pub const PLUGIN_SDK_JS: &str = include_str!("runtime/sdk.js");
+
+/// The factory of the `paseo` that server plugins get, in either plugin host.
+#[doc(hidden)]
+pub const SERVER_PASEO_JS: &str = concat!(
+    "((createSdk) => ",
+    include_str!("runtime/paseo.js"),
+    ")(",
+    include_str!("runtime/sdk.js"),
+    ")"
+);

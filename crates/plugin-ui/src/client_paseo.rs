@@ -1,4 +1,4 @@
-//! The `paseo` SDK of client plugins (`client_paseo.js`) and the session it talks over.
+//! The `paseo` SDK of client plugins (`PLUGIN_SDK_JS`) and the session it talks over.
 
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ pub(crate) fn create(context: &mut Context) -> JsResult<JsObject> {
         native.set(JsString::from(name), function, true, context)?;
     }
     context
-        .eval(Source::from_bytes(include_str!("client_paseo.js")))?
+        .eval(Source::from_bytes(paseo_plugin_runtime::PLUGIN_SDK_JS))?
         .as_callable()
         .ok_or_else(|| type_error("invalid paseo factory"))?
         .call(&JsValue::undefined(), &[native.into()], context)?

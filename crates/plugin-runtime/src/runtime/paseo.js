@@ -1,4 +1,4 @@
-((agentsRef, request, subscribePaseo, releasePaseo, scoped) => {
+((agentsRef, request, subscribePaseo, releasePaseo, scoped, localServerId) => {
   const UNSUPPORTED = " is not supported by the paseo-rs plugin runtime";
   const SUBSCRIPTION_RESTORED = "$paseo.subscription.restored";
   function rejected(name) {
@@ -245,13 +245,18 @@
     function requireConnectedHosts() {
       if (!connectedHosts) throw connectedHostsUnsupportedError();
     }
-    let serverIdPromise =
-      serverIdOverride !== null ? Promise.resolve(serverIdOverride) : null;
+    let learnedServerId = null;
+    /// `null` until the daemon said it.
+    const knownServerId = () =>
+      serverIdOverride ?? localServerId?.() ?? learnedServerId;
+    let serverIdPromise = null;
   function currentServerId() {
+    if (knownServerId() !== null) return Promise.resolve(knownServerId());
     if (!serverIdPromise) {
       serverIdPromise = request("hosts.list", {}).then((result) => {
         const serverId = result?.directory?.self?.serverId;
-        return typeof serverId === "string" ? serverId : null;
+        learnedServerId = typeof serverId === "string" ? serverId : null;
+        return learnedServerId;
       });
       serverIdPromise.catch(() => {
         serverIdPromise = null;
@@ -262,7 +267,11 @@
   async function resolveParentAddress(parent) {
     if (typeof parent === "string") return parent;
     if (parent && typeof parent === "object") {
-      if ("address" in parent) return parent;
+      if ("address" in parent) {
+        // It names its host once that is known.
+        await currentServerId();
+        return parent;
+      }
       if (typeof parent.id === "string")
         return { serverId: await currentServerId(), agentId: parent.id };
     }
@@ -755,8 +764,156 @@
     });
   }
 
+  /// The session of the SDK that client plugins have, over the requests of this API.
+  function sdkSession() {
+    function open(text, timeout, handler, closed) {
+      const message = JSON.parse(text);
+      const failed = (error) =>
+        closed({ error: error instanceof Error ? error : new Error(String(error)) });
+      const started = subscribePaseo(
+        "session.observe",
+        { message },
+        (update) => {
+          if (update && update.type === SUBSCRIPTION_RESTORED)
+            handler({ snapshot: update.payload });
+          else handler({ update });
+        },
+        failed,
+      );
+      let released = false;
+      const ready = withRequestTimeout(
+        started.promise,
+        timeout,
+        message.type,
+      ).then((snapshot) => {
+        if (!released) handler({ snapshot });
+      });
+      ready.catch((error) => {
+        if (!released) failed(error);
+      });
+      return {
+        ready,
+        async release() {
+          if (released) return;
+          released = true;
+          releasePaseo(started.id);
+        },
+      };
+    }
+    function openTimeline(agentId, handler, closed) {
+      let established = false;
+      let failure = null;
+      let current = null;
+      const notify = (event) => {
+        try {
+          handler(event);
+        } catch (error) {
+          console.error("Timeline observation failed", String(error));
+        }
+      };
+      const message = {
+        type: "agent.timeline.set_subscription.request",
+        agentIds: [agentId],
+      };
+      const stream = open(
+        JSON.stringify(message),
+        60000,
+        ({ snapshot, update }) => {
+          if (snapshot) {
+            if (typeof snapshot.error === "string") {
+              failure = new Error(snapshot.error);
+              void stream.release();
+              closed({ error: failure });
+              return;
+            }
+            const { subscriptionId } = snapshot;
+            current = subscriptionId;
+            if (established)
+              notify({ agentId, subscriptionId, event: { type: "subscription_restored" } });
+            established = true;
+            return;
+          }
+          const { type, payload } = update;
+          if (type === "agent_stream") notify(payload);
+          else if (type === "agent.timeline.replacement")
+            notify({ agentId, event: { type: "replacement", epoch: payload.epoch } });
+          else if (type === "agent.timeline.rewind") {
+            const { epoch, seq, retireFromSeq } = payload;
+            notify({ agentId, event: { type: "rewind", epoch, seq, retireFromSeq } });
+          }
+        },
+        closed,
+      );
+      const ready = stream.ready.then(() => {
+        if (failure) throw failure;
+      });
+      ready.catch(() => {});
+      return {
+        ready,
+        get subscriptionId() {
+          return current;
+        },
+        release() {
+          current = null;
+          return stream.release();
+        },
+      };
+    }
+    return {
+      serverId: knownServerId,
+      info: () => request("session.info", {}),
+      request(text, timeout) {
+        const message = JSON.parse(text);
+        return withRequestTimeout(
+          request("session.request", { message }),
+          timeout,
+          message.type,
+        );
+      },
+      send: (text) => request("session.send", { message: JSON.parse(text) }),
+      open,
+      openTimeline,
+      fetchTimeline(agentId, options) {
+        const none = options && Object.keys(options).length === 0;
+        return agentsRef(agentId).timeline.refetch(none ? undefined : options);
+      },
+    };
+  }
+
+  let sdk = null;
+  function getSdk() {
+    if (!sdk) {
+      sdk = createSdk(sdkSession(), { listenAgents });
+      if (lifetime.aborted) void sdk.dispose();
+      else own({ release: () => sdk.dispose() });
+    }
+    return sdk;
+  }
+
+  function agentHandle(agent) {
+    const direct = agentsRef(agent);
+    const handle = getSdk().agents.ref(agent);
+    handle.timeline.append = direct.timeline.append;
+    handle.send = direct.send;
+    handle.respondToPermission = direct.respondToPermission;
+    return handle;
+  }
+
+  /// A host sees whether a parent is a background agent only if it is its own.
+  async function inheritBackground(agent) {
+    const { background, parent } = agent;
+    if (background !== undefined || !parent || typeof parent !== "object")
+      return agent;
+    if (!("address" in parent) || typeof parent.refresh !== "function")
+      return agent;
+    const serverId = await currentServerId();
+    if (parent.address.serverId === serverId) return agent;
+    const snapshot = parent.current() ?? (await parent.refresh())?.agent;
+    return snapshot?.background ? { ...agent, background: true } : agent;
+  }
+
   async function createAgent(options, placement) {
-    const opts = optionsObject(options);
+    const opts = await inheritBackground(optionsObject(options));
     const { onEvent, ...agentOptions } = opts;
     const payload = await toDaemonAgentCreateOptions(
       agentOptions,
@@ -771,11 +928,11 @@
         : await request("agents.create", payload);
     if (!result || result.error || !result.agent)
       throw new Error((result && result.error) || "Agent creation failed");
-    return agentsRef(result.agent);
+    return agentHandle(result.agent);
   }
 
   const agents = {
-    ref: (agent) => agentsRef(agent),
+    ref: agentHandle,
     async list(options) {
       const raw = optionsObject(options);
       const opts = wireOptions(raw);
@@ -834,14 +991,17 @@
     return name.replace(/\s+/g, " ").trim().toLowerCase();
   }
 
-  function archiveWorkspace(workspaceId, requestId) {
-    return request(
-      "workspaces.archive",
-      compact({
-        workspaceId,
-        ...requestIdOption({ requestId }),
-      }),
-    );
+  /// A string is the request ID, as it once was.
+  function archiveWorkspace(workspaceId, options) {
+    const opts =
+      typeof options === "string"
+        ? { requestId: options }
+        : optionsObject(options);
+    return request("workspaces.archive", {
+      workspaceId,
+      ...(opts.force === true ? { force: true } : {}),
+      ...requestIdOption(opts),
+    });
   }
 
   function createWorkspaceHandle(input) {
@@ -948,8 +1108,8 @@
           );
         return { baseRef: payload.baseRef };
       },
-      async archive(requestId) {
-        const result = await archiveWorkspace(id, requestId);
+      async archive(options) {
+        const result = await archiveWorkspace(id, options);
         if (current) current = { ...current, archivingAt: result.archivedAt };
         return result;
       },
@@ -979,6 +1139,12 @@
             { workspaceId: id, cwd: snapshot.workspaceDirectory },
           );
         },
+      },
+      terminals: {
+        create: (options) =>
+          getSdk().terminals.create({ ...options, workspaceId: id }),
+        list: (options) =>
+          getSdk().terminals.list({ ...options, workspaceId: id }),
       },
     };
   }
@@ -1060,9 +1226,9 @@
         );
       return createWorkspaceHandle(result.workspace);
     },
-    async archive(workspace, requestId) {
+    async archive(workspace, options) {
       const id = typeof workspace === "string" ? workspace : workspace?.id;
-      return archiveWorkspace(id, requestId);
+      return archiveWorkspace(id, options);
     },
     subscribe: (handler) => listenWorkspaces(handler),
   };
@@ -1444,6 +1610,15 @@
     providers,
     config,
     hosts,
+    get terminals() {
+      return getSdk().terminals;
+    },
+    get access() {
+      return getSdk().access;
+    },
+    get authentication() {
+      return getSdk().authentication;
+    },
     dispose,
     observeEvents,
   };

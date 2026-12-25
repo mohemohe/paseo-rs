@@ -71,6 +71,7 @@ pub(crate) struct PluginHostState {
     /// subscription handler invocation on this Boa context.
     pub paseo_api: Option<JsObject>,
     paseo_factory: Option<JsFunction>,
+    pub server_id: Option<String>,
     pub log_sink: PluginLogSink,
 }
 
@@ -100,6 +101,7 @@ impl PluginHostState {
             next_paseo_subscription: 0,
             paseo_api: None,
             paseo_factory: None,
+            server_id: None,
             cleanup_invoked: false,
             log_sink,
         }
@@ -2173,13 +2175,17 @@ fn create_paseo_api(context: &mut Context, scope: Option<u64>) -> JsObject {
         .to_js_function(context.realm());
     let release = NativeFunction::from_copy_closure_with_captures(paseo_release, scope)
         .to_js_function(context.realm());
+    let server_id = NativeFunction::from_copy_closure(|_, _, context| {
+        let state = HostStateHandle::get(context)?;
+        let id = state.0.borrow().server_id.clone();
+        Ok(id.map_or_else(JsValue::undefined, |id| JsString::from(id).into()))
+    })
+    .to_js_function(context.realm());
     let state = HostStateHandle::get(context).expect("plugin host state is installed");
     let known = state.0.borrow().paseo_factory.clone();
     let factory = known.unwrap_or_else(|| {
         let factory = context
-            .eval(boa_engine::Source::from_bytes(include_str!(
-                "runtime/paseo.js"
-            )))
+            .eval(boa_engine::Source::from_bytes(crate::SERVER_PASEO_JS))
             .expect("paseo API factory evaluates")
             .as_object()
             .and_then(JsFunction::from_object)
@@ -2196,6 +2202,7 @@ fn create_paseo_api(context: &mut Context, scope: Option<u64>) -> JsObject {
                 subscribe.into(),
                 release.into(),
                 scope.is_some().into(),
+                server_id.into(),
             ],
             context,
         )

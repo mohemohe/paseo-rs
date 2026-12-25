@@ -1418,10 +1418,11 @@ impl Supervisor {
         // A blocked pipe write must never prevent reading events, enforcing
         // a deadline, or killing the child.
         let (commands, rx) = mpsc::unbounded_channel();
-        let _ = commands.send(PluginHostCommand::initialize_with_settings_directory(
+        let _ = commands.send(PluginHostCommand::initialize_for_daemon(
             &self.bundle.plugin_id,
             self.bundle.clone(),
             self.settings_directory.clone(),
+            super::paseo::server_id(&self.services),
         ));
         let mut writer = tokio::spawn(write_commands(stdin, rx));
         let mut initialized = false;
@@ -1659,15 +1660,15 @@ impl Supervisor {
                                 continue;
                             };
                             let services = Arc::clone(&self.services);
-                            let plugin_id = self.bundle.plugin_id.clone();
+                            let plugin_id = &self.bundle.plugin_id;
+                            let call = super::paseo::call(api, services, plugin_id, method, payload);
                             host_calls.spawn(async move {
                                 // Detach accepted daemon work from this plugin's
                                 // lifetime: a call such as config.patch may stop
                                 // the caller, cancelling only this relay.
                                 let (sender, receiver) = oneshot::channel();
                                 tokio::spawn(async move {
-                                    let result = super::paseo::call(api, services, &plugin_id, method, payload).await;
-                                    let _ = sender.send(result);
+                                    let _ = sender.send(call.await);
                                 });
                                 let result = receiver.await.unwrap_or_else(|_| {
                                     Err("Plugin Paseo API task stopped before producing a result".to_string())

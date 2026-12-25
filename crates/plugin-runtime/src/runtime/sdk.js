@@ -1,7 +1,8 @@
 // The `paseo` of client plugins: upstream's `createPaseoApi` over one session, with the displayed
 // host or with one of `paseo.hosts.client`. The host sends the messages, matches the answers and
-// restores subscriptions.
-(function createApi(native) {
+// restores subscriptions. `paseo.js` takes the handles of server plugins from it, whose agent
+// updates come from `shared`.
+(function createApi(native, shared = {}) {
     const RPC_TIMEOUT = 60_000;
     const PROVIDER_TIMEOUT = 90_000;
     const SEND_TIMEOUT = 150_000;
@@ -333,7 +334,7 @@
         listeners.add(handler);
         return () => { listeners.delete(handler); };
     };
-    const listenAgents = listen(agentListeners);
+    const listenAgents = shared.listenAgents ?? listen(agentListeners);
     const listenWorkspaces = listen(workspaceListeners);
     const list = (type, updateType, listeners) => async (options = {}) => {
         const { signal, timeout, requestId, subscribe, ...query } = options;
@@ -532,7 +533,11 @@
                         const error = String(closed.error.message ?? closed.error);
                         handler({ agentId: id, event: { type: "error", error } });
                     });
-                    return Object.assign(stop, { ready: stream.ready, subscriptionId: null });
+                    stop.ready = stream.ready;
+                    return Object.defineProperty(stop, "subscriptionId", {
+                        enumerable: true,
+                        get: () => stream.subscriptionId ?? null,
+                    });
                 },
             },
             backgroundWork: backgroundWork(id),

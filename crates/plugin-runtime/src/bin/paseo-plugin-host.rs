@@ -76,6 +76,7 @@ fn run() -> i32 {
         plugin_id,
         bundle,
         settings_directory,
+        server_id,
     } = initialize
     else {
         unreachable!()
@@ -125,6 +126,12 @@ fn run() -> i32 {
             return 1;
         }
     };
+    if let Some(server_id) = server_id
+        && let Err(error) = runtime.set_server_id(server_id)
+    {
+        write_protocol_error(&writer, &error.to_string());
+        return 1;
+    }
     let timeline_writer = Arc::clone(&writer);
     if let Err(error) = runtime.set_timeline_sink(Arc::new(move |event| {
         write_event(&timeline_writer, event);
@@ -385,7 +392,10 @@ fn run_node_host(initialize_line: &str, lines: mpsc::Receiver<io::Result<String>
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "node".into());
     let mut script = include_str!("../node_host.mjs").to_owned();
-    script = script.replace("/*__PASEO_FACTORY__*/", include_str!("../runtime/paseo.js"));
+    script = script.replace(
+        "/*__PASEO_FACTORY__*/",
+        paseo_plugin_runtime::SERVER_PASEO_JS,
+    );
     let script_path =
         std::env::temp_dir().join(format!("paseo-node-plugin-host-{}.mjs", std::process::id()));
     // `node_host.mjs` imports the ACP client from beside itself.
