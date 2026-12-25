@@ -185,6 +185,7 @@ fn agent_create_request(
             auto_archive: None,
             internal: None,
             background: None,
+            detached: false,
             labels: BTreeMap::new(),
             metadata: None,
         },

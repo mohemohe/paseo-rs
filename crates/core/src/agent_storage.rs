@@ -611,6 +611,9 @@ pub struct StoredAgentRecord {
     pub session_metrics: Option<Vec<AgentMetric>>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub last_error: OptionalNullable<String>,
+    /// The last turn that ended, however it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settled_turn_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "optional_nonnull",
@@ -693,6 +696,8 @@ struct RawStoredAgentRecord {
     session_metrics: Option<Vec<AgentMetric>>,
     #[serde(default)]
     last_error: OptionalNullable<String>,
+    #[serde(default)]
+    last_settled_turn_id: Option<String>,
     #[serde(default, deserialize_with = "optional_nonnull")]
     requires_attention: Option<bool>,
     #[serde(default)]
@@ -752,6 +757,7 @@ impl<'de> Deserialize<'de> for StoredAgentRecord {
             previous_sessions: raw.previous_sessions,
             session_metrics: raw.session_metrics,
             last_error: raw.last_error,
+            last_settled_turn_id: raw.last_settled_turn_id,
             requires_attention: raw.requires_attention,
             attention_reason: raw.attention_reason,
             attention_timestamp: raw.attention_timestamp,
@@ -797,6 +803,7 @@ impl StoredAgentRecord {
             previous_sessions: None,
             session_metrics: None,
             last_error: OptionalNullable::Missing,
+            last_settled_turn_id: None,
             requires_attention: None,
             attention_reason: OptionalNullable::Missing,
             attention_timestamp: OptionalNullable::Missing,
@@ -1099,6 +1106,7 @@ fn snapshot_to_record(
             .last_error
             .clone()
             .map_or(OptionalNullable::Missing, OptionalNullable::Value),
+        last_settled_turn_id: None,
         requires_attention: snapshot.requires_attention,
         attention_reason: if snapshot.requires_attention == Some(true) {
             snapshot
@@ -1158,6 +1166,7 @@ pub fn merge_stored_agent_snapshot(
     {
         record.archived_at = existing.archived_at.clone();
     }
+    record.last_settled_turn_id = existing.and_then(|record| record.last_settled_turn_id.clone());
     if let Some(existing) = existing.filter(|existing| existing.provider == record.provider) {
         record.last_capabilities = existing.last_capabilities.clone();
         record.last_available_modes = existing.last_available_modes.clone();

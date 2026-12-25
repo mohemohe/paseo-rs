@@ -604,7 +604,12 @@ impl AgentService {
         };
     }
 
-    async fn delete_stopped_agent(&self, agent_id: &str) -> Result<MutationOutcome, String> {
+    /// `active` tells whether the agent worked when it was stopped.
+    async fn delete_stopped_agent(
+        &self,
+        agent_id: &str,
+        active: bool,
+    ) -> Result<MutationOutcome, String> {
         let inner = &self.inner;
         let storage = inner.storage.clone();
         let id = agent_id.to_owned();
@@ -635,6 +640,7 @@ impl AgentService {
         let Some(record) = record else {
             return Ok(MutationOutcome::default());
         };
+        subscriptions::closed(inner, &record, true, None, active, &messages).await;
         messaging::notify_undelivered(inner, &record, true, None, messages).await;
         note_agent_change(inner);
         broadcast_directory_update(inner, agent_id, None, None, None).await;
@@ -913,6 +919,9 @@ impl AgentService {
         let result = self
             .mutate_in_lifecycle(workspace_id, agent_id, mutation)
             .await;
+        let mut state = inner.state.lock().await;
+        state.subscriptions.stop_closing(agent_id);
+        drop(state);
         drop(guard);
         release_agent_lifecycle_lock(inner.clone(), agent_id, &lifecycle).await;
         result
@@ -925,15 +934,9 @@ impl AgentService {
         mutation: Mutation,
     ) -> Result<MutationOutcome, String> {
         let inner = &self.inner;
+        let mut active = false;
         if matches!(mutation, Mutation::Archive(..) | Mutation::Delete) {
-            let archive = matches!(mutation, Mutation::Archive(..));
-            let removed = inner
-                .state
-                .lock()
-                .await
-                .finish_subscriptions
-                .retire(agent_id, archive);
-            inner.forget_subscriptions(removed).await;
+            active = subscriptions::closing(inner, agent_id).await;
             if let Some(watches) = inner
                 .paseo_mcp
                 .get()
@@ -941,12 +944,9 @@ impl AgentService {
             {
                 watches.remove_agent(agent_id).await;
             }
-            if archive {
-                messaging::notify(inner, agent_id, messaging::Notice::Closed).await;
-            }
             self.retire_session_locked(agent_id).await;
             if matches!(mutation, Mutation::Delete) {
-                return self.delete_stopped_agent(agent_id).await;
+                return self.delete_stopped_agent(agent_id, active).await;
             }
         } else if matches!(mutation, Mutation::MarkUnread | Mutation::Clear)
             && has_pending_permissions(&*inner.state.lock().await, agent_id)
@@ -999,9 +999,12 @@ impl AgentService {
                 let cleared = queue_sync::mutate(inner, &record.id, |store, recipient| {
                     store.clear_recipient(recipient)
                 });
-                match cleared.await {
+                let actor = actor.as_deref();
+                let cleared = cleared.await;
+                let dropped = cleared.as_deref().unwrap_or_default();
+                subscriptions::closed(inner, &record, false, actor, active, dropped).await;
+                match cleared {
                     Ok(messages) => {
-                        let actor = actor.as_deref();
                         messaging::notify_undelivered(inner, &record, false, actor, messages).await;
                     }
                     Err(error) => {

@@ -9,7 +9,6 @@ mod config;
 mod create_config;
 mod directory;
 mod executions;
-mod finish_store;
 mod fork_context;
 pub(crate) mod guidance;
 mod history;
@@ -34,6 +33,7 @@ mod restart_recovery;
 mod resume;
 mod rewind;
 pub(super) mod run_start;
+mod subscriptions;
 mod timeline_search;
 mod tool_actions;
 mod turn_metrics;
@@ -269,7 +269,6 @@ struct AgentServiceInner {
     // Serialize publication through outbound enqueue, without holding state during I/O.
     directory_publication: Mutex<()>,
     state: Mutex<AgentServiceState>,
-    finish_store: finish_store::Store,
     /// Agents whose work changed and have to be published again.
     work_changes: work::Changes,
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
@@ -300,8 +299,6 @@ struct AgentServiceInner {
     /// How long an interrupt waits for Claude's control response, in milliseconds
     /// (default [`INTERRUPT_SESSION_TIMEOUT`]; overridable by tests).
     interrupt_session_timeout_ms: AtomicU64,
-    /// Test-only pause point before a withdrawn turn's cancellation report is persisted.
-    before_cancel_withdrawn_turns: std::sync::Mutex<Option<BeforeCancelWithdrawnTurnsHook>>,
     #[cfg(test)]
     subscription_hooks: SubscriptionTestHooks,
 }
@@ -317,11 +314,6 @@ struct CreationTasks {
 /// A test-only pause point: each call returns a future the request awaits there.
 #[cfg(test)]
 type SubscriptionTestHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
-
-/// A test-only pause point before `cancel_withdrawn_turns` persists a withdrawn turn's
-/// cancellation report; `None` in production.
-pub(crate) type BeforeCancelWithdrawnTurnsHook =
-    Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Pause points in directory subscription setup, so tests can interleave other work (or an
 /// abort) at an exact await.
@@ -552,7 +544,7 @@ struct AgentServiceState {
     last_usage: HashMap<String, paseo_protocol::AgentUsage>,
     // One-shot registrations survive a provider relaunch, but not daemon restart.
     auto_archive: HashMap<String, AutoArchiveTarget>,
-    finish_subscriptions: messaging::FinishSubscriptions,
+    subscriptions: subscriptions::Subscriptions,
     subscribers: HashMap<String, AgentSubscriber>,
     observers: HashMap<u64, AgentStreamObserver>,
     agent_event_connections: HashMap<u64, AgentEventConnection>,
@@ -683,8 +675,6 @@ struct LiveAgentState {
     run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
     steer_origins: HashMap<String, String>,
-    // Distinct assistant turn IDs in order of their latest timeline event.
-    reply_turns: Vec<String>,
     pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
     /// The request plugins are deciding on. It is not pending for a person yet.
     held_permission: Option<String>,
@@ -709,6 +699,14 @@ struct LiveAgentState {
 }
 
 impl LiveAgentState {
+    /// The turns that run or were submitted and have yet to end.
+    fn unfinished_turns(&self) -> impl Iterator<Item = &String> {
+        let active = self.active_turn.iter().map(|turn| &turn.turn_id);
+        active
+            .chain(&self.pending_turn_ids)
+            .chain(&self.queued_successor_turns)
+    }
+
     /// The prompts a started run consumed: the turn it names, every earlier prompt still
     /// awaiting its start (the provider keeps stdin submission order and can merge them into
     /// one run tagged with a later prompt id), and the turns a steer was steered into.
@@ -760,7 +758,6 @@ impl Clone for LiveAgentState {
             // Snapshots never carry live waiters.
             run_start_waiters: run_start::RunStartWaiters::default(),
             steer_origins: self.steer_origins.clone(),
-            reply_turns: self.reply_turns.clone(),
             pending_permissions: self.pending_permissions.clone(),
             held_permission: self.held_permission.clone(),
             turn_caller: self.turn_caller.clone(),
@@ -804,18 +801,6 @@ impl AgentService {
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-    }
-
-    /// Test-only pause point before withdrawn turns' cancellation reports are persisted.
-    pub(crate) fn set_before_cancel_withdrawn_turns_hook(
-        &self,
-        hook: Option<BeforeCancelWithdrawnTurnsHook>,
-    ) {
-        *self
-            .inner
-            .before_cancel_withdrawn_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
     // Never execute configured commands or include provider errors, env, or agent text.
@@ -916,7 +901,6 @@ impl AgentService {
                 agent_changes: watch::channel(0).0,
                 paseo_mcp: Default::default(),
                 account_usage: Default::default(),
-                finish_store: Default::default(),
                 work_changes: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
@@ -931,7 +915,6 @@ impl AgentService {
                 interrupt_session_timeout_ms: AtomicU64::new(
                     u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
                 ),
-                before_cancel_withdrawn_turns: std::sync::Mutex::default(),
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
@@ -1897,10 +1880,12 @@ impl AgentService {
                 .workspace_updates
                 .agent_caller(id.clone(), live)
                 .await?;
-            request
-                .fields
-                .labels
-                .insert("paseo.parent-agent-id".into(), id.clone());
+            if !request.fields.detached {
+                request
+                    .fields
+                    .labels
+                    .insert("paseo.parent-agent-id".into(), id.clone());
+            }
             if request.worktree.is_some() {
                 parent_workspace = caller.workspace_id.clone().filter(|id| !id.is_empty());
                 request.fields.background = request
@@ -2071,6 +2056,7 @@ impl AgentService {
             creations.closed = true;
             std::mem::take(&mut creations.tasks)
         };
+        note_agent_change(&self.inner);
         self.inner.snapshots.stop_refresh_worker().await;
         let finished =
             tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
@@ -3731,9 +3717,6 @@ impl AgentServiceInner {
     async fn dispatch_failed(&self, agent_id: &str, message_id: &str, reason: &'static str) {
         let key = direct_message_receipt_key(agent_id, message_id);
         let mut state = self.state.lock().await;
-        let removed = state
-            .finish_subscriptions
-            .reject_queued(&key, agent_id, message_id);
         if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
             handoff.dispatch_failure = Some(reason);
         }
@@ -3742,8 +3725,6 @@ impl AgentServiceInner {
                 let _ = sender.send(reason);
             }
         }
-        drop(state);
-        self.forget_subscriptions(removed).await;
     }
 }
 
@@ -3978,9 +3959,6 @@ async fn withdraw_queued_message(
         let mut state = inner.state.lock().await;
         let key = direct_message_receipt_key(agent_id, message_id);
         state.queue_listeners.remove(&key);
-        let removed = state.finish_subscriptions.reject(&key);
-        drop(state);
-        inner.forget_subscriptions(removed).await;
     }
     note_agent_change(&inner);
     result
@@ -5155,13 +5133,26 @@ async fn remove_session_handle(inner: &AgentServiceInner, agent_id: &str, genera
         }
     }
     let mut state = inner.state.lock().await;
-    if state
-        .live
-        .get(agent_id)
-        .is_some_and(|live| live.session_generation == generation)
-    {
-        state.live.remove(agent_id);
-        state.peer_windows.cancel(agent_id);
+    let live = state.live.get(agent_id);
+    let Some(live) = live.filter(|live| live.session_generation == generation) else {
+        return;
+    };
+    let stopped = live.unfinished_turns().next().cloned();
+    state.live.remove(agent_id);
+    state.peer_windows.cancel(agent_id);
+    if let Some(turn) = stopped {
+        state.subscriptions.stopped(agent_id, &turn, None);
+        drop(state);
+        if !subscriptions::shutting_down(inner) {
+            let (storage, id) = (inner.storage.clone(), agent_id.to_owned());
+            let settled = caller::spawn_blocking(move || {
+                storage.update_with(&id, |record| record.last_settled_turn_id = Some(turn))
+            });
+            if !matches!(settled.await, Ok(Ok(_))) {
+                eprintln!("failed to record the stopped turn of agent {agent_id}");
+            }
+        }
+        note_agent_change(inner);
     }
 }
 
@@ -5683,7 +5674,6 @@ async fn invalidate_missing_resumed_conversation(
             live.run_start_waiters
                 .fail(turn_id.as_deref(), waiter_error);
             live.steer_origins.clear();
-            live.reply_turns.clear();
         }
         eprintln!(
             "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason=session_not_found agent_id={agent_id} resume_session=true; invalidated persisted session"
@@ -5701,9 +5691,13 @@ where
     T: Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
+        let schemas = [
+            TIMELINE_SCHEMA,
+            AGENT_MESSAGE_QUEUE_SCHEMA,
+            paseo_core::agent_subscriptions::AGENT_SUBSCRIPTIONS_SCHEMA,
+        ];
         let database =
-            open_paseo_database(paseo_home, &[TIMELINE_SCHEMA, AGENT_MESSAGE_QUEUE_SCHEMA])
-                .map_err(|error| error.to_string())?;
+            open_paseo_database(paseo_home, &schemas).map_err(|error| error.to_string())?;
         operation(&database)
     })
     .await
@@ -5813,6 +5807,7 @@ async fn enqueue_row(
     // Claimed before the row exists: the send that writes it hands the queue to a session,
     // holding the returned claim until that hand-off ends.
     let claim = claim_agent_queue(&inner, agent_id);
+    let source = input.source.clone();
     let result = queue_sync::mutate_with(
         &inner,
         agent_id,
@@ -5829,6 +5824,12 @@ async fn enqueue_row(
         },
     )
     .await?;
+    if matches!(result, EnqueueStoreResult::Inserted { .. }) {
+        let mut state = inner.state.lock().await;
+        state.subscriptions.enqueued(agent_id, source.as_ref());
+        drop(state);
+        note_agent_change(&inner);
+    }
     Ok((result, claim))
 }
 
@@ -8866,24 +8867,30 @@ async fn publish_terminal_status(
     terminal_status: paseo_core::agent_storage::AgentStatus,
     terminal_error: Option<String>,
 ) -> bool {
+    let failed = terminal_status == paseo_core::agent_storage::AgentStatus::Error;
+    let mut settled = None;
+    if failed {
+        let mut state = inner.state.lock().await;
+        let live = state.live.get(agent_id);
+        settled = live.and_then(|live| live.unfinished_turns().next().cloned());
+        if let Some(turn) = &settled {
+            let error = terminal_error.clone().or_else(|| Some(String::new()));
+            state.subscriptions.stopped(agent_id, turn, error);
+        }
+    }
     if let Some((record, notify)) = update_agent_status(
         inner.clone(),
         agent_id,
         Some(terminal_status),
         None,
         terminal_error,
+        settled,
     )
     .await
     {
         if notify {
             Box::pin(attention::broadcast(&inner, &record, None)).await;
         }
-        let notice = if terminal_status == paseo_core::agent_storage::AgentStatus::Closed {
-            messaging::Notice::Closed
-        } else {
-            messaging::Notice::Failed(None)
-        };
-        messaging::notify(&inner, agent_id, notice).await;
         broadcast_agent_status(inner, agent_id, record).await;
         true
     } else {
@@ -8982,6 +8989,10 @@ async fn handle_session_command(
                     let current_stop_generation =
                         current_queue_stop_generation(inner.clone(), agent_id).await;
                     let stop_intervened = current_stop_generation != queue_stop_generation;
+                    if let Some(turn) = &dispatched.steered_turn {
+                        let mut state = inner.state.lock().await;
+                        state.subscriptions.joined(agent_id, turn);
+                    }
                     if reopens_held_queue && !stop_intervened {
                         if opens_turn {
                             mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
@@ -9055,38 +9066,13 @@ async fn handle_session_command(
             }
             let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
             if !withdrawn.is_empty() {
-                {
-                    let mut state = inner.state.lock().await;
-                    if let Some(live) = state.live.get_mut(agent_id) {
-                        drop_withdrawn_turns(live, &withdrawn);
-                        live.run_start_waiters.cancel_turns(&withdrawn);
-                    }
-                    // The withdrawn queued rows are handed back for a later dispatch; keep their
-                    // finish subscriptions pending so the cancellation below does not consume them.
-                    // Only the in-flight batch rows are handed back: a steer that joined the
-                    // withdrawn turn has no queue row left to re-dispatch, so its watch is
-                    // reported canceled below instead.
-                    let handed_back: HashSet<String> = state
-                        .queued_dispatches_in_flight
-                        .get(agent_id)
-                        .filter(|in_flight| withdrawn.iter().any(|id| id == &in_flight.turn_id))
-                        .map(|in_flight| in_flight.message_ids.iter().cloned().collect())
-                        .unwrap_or_default();
-                    state.finish_subscriptions.suspend_withdrawn_turns(
-                        agent_id,
-                        &withdrawn,
-                        &handed_back,
-                    );
+                let mut state = inner.state.lock().await;
+                if let Some(live) = state.live.get_mut(agent_id) {
+                    drop_withdrawn_turns(live, &withdrawn);
+                    live.run_start_waiters.cancel_turns(&withdrawn);
                 }
             }
             let result = interrupt_active_turn(&inner, agent_id, session).await;
-            if !withdrawn.is_empty() {
-                // A withdrawn prompt never starts, so its remaining watches need the
-                // cancellation report a terminal event would otherwise produce. Report them
-                // after the interrupt, as upstream does: waiting on their persistence first
-                // could let the running turn finish naturally and skip the interrupt.
-                messaging::cancel_withdrawn_turns(&inner, agent_id, &withdrawn).await;
-            }
             if matches!(result, Ok(None))
                 && !withdrawn.is_empty()
                 && matches!(session.process_state(), ClaudeProcessState::Ready { .. })
@@ -9633,12 +9619,13 @@ async fn publish_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    let first_permission = update_live_agent_state(
+    let (first_permission, settled) = update_live_agent_state(
         inner.clone(),
         agent_id,
         &mut event,
         &timestamp,
         resolved_turn,
+        terminal_provider_in_turn,
     )
     .await;
     let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
@@ -9718,6 +9705,7 @@ async fn publish_session_event(
                 StoredHandle::new(provider, id)
             }),
             error,
+            settled,
         )
         .await
         {
@@ -9777,7 +9765,7 @@ async fn publish_session_event(
         live.turn_caller = None;
     }
     if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
-        messaging::notify(&inner, agent_id, messaging::Notice::Permission).await;
+        note_agent_change(&inner);
     }
     match event {
         AgentStreamEvent::PermissionRequested { request, .. } => {
@@ -9855,15 +9843,37 @@ async fn publish_session_event(
     }
 }
 
+/// Returns whether this is the only open permission request, and the turn after which the agent
+/// rests, if the event ends one.
 async fn update_live_agent_state(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     event: &mut AgentStreamEvent,
     timestamp: &str,
     resolved_turn: Option<&str>,
-) -> bool {
+    in_turn: bool,
+) -> (bool, Option<String>) {
     let mut state = inner.state.lock().await;
-    state.finish_subscriptions.observe(agent_id, event);
+    let live = state.live.get(agent_id);
+    let ended = match &*event {
+        AgentStreamEvent::TurnCompleted { turn_id, .. }
+        | AgentStreamEvent::TurnFailed { turn_id, .. }
+        | AgentStreamEvent::TurnCanceled { turn_id, .. } => Some(
+            resolved_turn
+                .or(turn_id.as_deref())
+                .or_else(|| Some(live?.active_turn.as_ref()?.turn_id.as_str()))
+                .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
+        ),
+        _ => None,
+    };
+    let continues = in_turn
+        || live.is_some_and(|live| {
+            !live.pending_turn_ids.is_empty() || !live.queued_successor_turns.is_empty()
+        });
+    let subscriptions = &mut state.subscriptions;
+    subscriptions.observe(agent_id, event, ended.as_deref(), continues);
+    let failed = matches!(event, AgentStreamEvent::TurnFailed { .. });
+    let settled = ended.filter(|_| (failed || !continues) && !subscriptions::shutting_down(&inner));
     if let AgentStreamEvent::TurnCompleted {
         usage: Some(usage), ..
     } = &*event
@@ -9910,14 +9920,6 @@ async fn update_live_agent_state(
                 live.run_start_waiters.started(Some(started_turn.as_str()));
             }
         }
-        AgentStreamEvent::Timeline {
-            turn_id: Some(id),
-            item,
-            ..
-        } if matches!(item.as_ref(), AgentTimelineItem::AssistantMessage { .. }) => {
-            live.reply_turns.retain(|turn| turn != id);
-            live.reply_turns.push(id.clone());
-        }
         AgentStreamEvent::TurnFailed { turn_id, error, .. } => {
             live.first_turn_canceled.get_or_insert(false);
             if let Some(id) = turn_id.as_deref() {
@@ -9945,7 +9947,7 @@ async fn update_live_agent_state(
             let first = live.pending_permissions.is_empty();
             live.pending_permissions
                 .insert(request.id.clone(), (**request).clone());
-            return first;
+            return (first, None);
         }
         AgentStreamEvent::PermissionResolved { request_id, .. } => {
             live.pending_permissions.remove(request_id);
@@ -9953,7 +9955,7 @@ async fn update_live_agent_state(
         }
         _ => {}
     }
-    false
+    (false, settled)
 }
 
 fn merge_usage(
@@ -10004,6 +10006,7 @@ async fn update_agent_status(
     status: Option<paseo_core::agent_storage::AgentStatus>,
     persistence: Option<StoredHandle>,
     error: Option<String>,
+    settled: Option<String>,
 ) -> Option<(StoredAgentRecord, bool)> {
     let now = iso8601_utc_now();
     update_activity(&inner, agent_id, move |record| {
@@ -10025,6 +10028,9 @@ async fn update_agent_status(
         }
         if let Some(error) = error.clone() {
             record.last_error = StoredOptionalNullable::Value(error);
+        }
+        if settled.is_some() {
+            record.last_settled_turn_id = settled;
         }
         notify
     })
@@ -10855,13 +10861,12 @@ async fn flush_agent_queue(
                 } else {
                     None
                 };
-                // Activate finish watches at submit, as upstream publishes the prompt before
-                // the run start: a result-only turn settles before the start wait resolves.
-                let watch_turn = steered_turn.as_deref().unwrap_or(&turn_id);
-                for item in &items {
-                    activate_queued_subscription(&inner, agent_id, item.id.lossy(), watch_turn)
-                        .await;
-                }
+                inner.state.lock().await.subscriptions.dispatched(
+                    agent_id,
+                    &items,
+                    &turn_id,
+                    steered_turn.as_deref(),
+                );
                 // Mark running before a wait can observe the dispatch as settled, even if
                 // receipt persistence or removal failed. Never revert a submitted row.
                 let user_text = items
@@ -10879,17 +10884,11 @@ async fn flush_agent_queue(
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
                         // delivery is recorded only when the provider admits the turn.
-                        let message_ids = batch
-                            .items
-                            .iter()
-                            .map(|item| item.id.lossy().to_owned())
-                            .collect();
                         let batch = Arc::new(Mutex::new(Some(batch)));
                         inner.state.lock().await.queued_dispatches_in_flight.insert(
                             agent_id.to_owned(),
                             QueuedDispatchInFlight {
                                 turn_id: turn_id.clone(),
-                                message_ids,
                                 batch: batch.clone(),
                             },
                         );
@@ -10960,9 +10959,6 @@ struct QueuedDispatchDelivery {
 /// watcher share the batch so whoever settles the delivery first records it once.
 struct QueuedDispatchInFlight {
     turn_id: String,
-    /// Message ids of the batch rows, readable while Stop withdraws the turn without
-    /// locking the batch the start watcher may already hold.
-    message_ids: Vec<String>,
     batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
 }
 
@@ -11011,30 +11007,6 @@ async fn remove_queued_dispatch_in_flight(
         });
     if current {
         state.queued_dispatches_in_flight.remove(agent_id);
-    }
-}
-
-/// Activates the queued finish watch when the provider accepts the prompt (upstream
-/// `publishPromptBeforeTurnStart`). A turn that completes before the run start wait settles
-/// must still find its watch active.
-async fn activate_queued_subscription(
-    inner: &Arc<AgentServiceInner>,
-    agent_id: &str,
-    message_id: &str,
-    turn_id: &str,
-) {
-    let key = direct_message_receipt_key(agent_id, message_id);
-    let mut state = inner.state.lock().await;
-    let (accepted, removed) = state.finish_subscriptions.accept(&key, turn_id);
-    let permission = accepted
-        && state
-            .live
-            .get(agent_id)
-            .is_some_and(|live| !live.pending_permissions.is_empty());
-    drop(state);
-    inner.forget_subscriptions(removed).await;
-    if permission {
-        messaging::notify(inner, agent_id, messaging::Notice::Permission).await;
     }
 }
 
@@ -11844,6 +11816,7 @@ mod tests {
             &mut event,
             "2026-01-01T00:00:00.000Z",
             None,
+            false,
         )
         .await;
         assert_eq!(
@@ -11911,7 +11884,6 @@ mod tests {
             live.run_start_waiters
                 .register_queued("turn-a".to_owned(), 0)
         };
-        let message_ids = rows.iter().map(|item| item.id.lossy().to_owned()).collect();
         let batch = Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
             items: rows,
             disposition: PromptDisposition::TurnStarted,
@@ -11923,7 +11895,6 @@ mod tests {
                 LIFECYCLE_AGENT.to_owned(),
                 QueuedDispatchInFlight {
                     turn_id: "turn-a".to_owned(),
-                    message_ids,
                     batch: batch.clone(),
                 },
             );
@@ -12245,6 +12216,7 @@ mod tests {
             &mut event,
             "2026-01-01T00:00:00.000Z",
             None,
+            false,
         )
         .await;
         assert_eq!(
@@ -12470,7 +12442,6 @@ mod tests {
             agent_changes: watch::channel(0).0,
             paseo_mcp: Default::default(),
             account_usage: Default::default(),
-            finish_store: Default::default(),
             work_changes: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
@@ -12486,7 +12457,6 @@ mod tests {
             interrupt_session_timeout_ms: AtomicU64::new(
                 u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
-            before_cancel_withdrawn_turns: std::sync::Mutex::default(),
             subscription_hooks: SubscriptionTestHooks::default(),
         })
     }
@@ -13225,15 +13195,6 @@ mod tests {
                 .queue_listeners
                 .insert(key.clone(), HashMap::from([(1, failure_tx)]));
         }
-        let record =
-            finish_store::Subscription::new(LIFECYCLE_AGENT, "caller", Some("rejected-queued"));
-        inner.save_subscription(record.clone()).await.unwrap();
-        inner
-            .state
-            .lock()
-            .await
-            .finish_subscriptions
-            .register(record);
         let started = inner
             .state
             .lock()
@@ -13243,18 +13204,6 @@ mod tests {
             .expect("live agent")
             .run_start_waiters
             .register("turn-rejected".to_owned());
-        activate_queued_subscription(&inner, LIFECYCLE_AGENT, "rejected-queued", "turn-rejected")
-            .await;
-        {
-            let state = inner.state.lock().await;
-            assert!(!state.finish_subscriptions.has_pending());
-            assert!(
-                state
-                    .finish_subscriptions
-                    .has_active_watch(LIFECYCLE_AGENT, "caller"),
-                "the queued finish watch activates when the prompt is submitted"
-            );
-        }
         inner
             .state
             .lock()
@@ -13293,18 +13242,7 @@ mod tests {
                 handoff.dispatch_failure,
                 Some("Claude could not start the queued turn")
             );
-            assert!(!state.finish_subscriptions.has_pending());
-            assert!(
-                !state
-                    .finish_subscriptions
-                    .has_active_watch(LIFECYCLE_AGENT, "caller"),
-                "a refused start cancels the finish watch activated at submit"
-            );
         }
-        assert!(
-            inner.load_subscriptions().await.unwrap().is_empty(),
-            "the rejected queued finish subscription is forgotten"
-        );
         let rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
             .await
             .expect("list the queue");
@@ -13910,7 +13848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detach_stored_agent_only_removes_parent_and_tab_labels() {
+    async fn detach_stored_agent_removes_parent_and_tab_labels() {
         let home = tempfile::tempdir().unwrap();
         let inner = test_inner(home.path(), counting_failed_resumer(Default::default()));
         let service = AgentService {
@@ -13936,10 +13874,7 @@ mod tests {
             assert_eq!(payload.accepted, accepted);
         }
         let labels = inner.storage.get(id).unwrap().unwrap().labels;
-        assert_eq!(
-            labels,
-            BTreeMap::from([("paseo.parent-server-id".into(), "value".into())])
-        );
+        assert!(labels.is_empty(), "{labels:?}");
     }
 
     async fn store_idle_agent_with_a_previous_reply(inner: &Arc<AgentServiceInner>) {
@@ -14164,6 +14099,7 @@ mod tests {
             Some(paseo_core::agent_storage::AgentStatus::Error),
             None,
             Some("Claude process exited unsuccessfully (Some(1))".to_owned()),
+            None,
         )
         .await
         .expect("the teardown stores the failure");

@@ -4365,32 +4365,6 @@ async fn create_recorded_target(f: &mut Fixture, script: &str, record: &std::pat
         .to_owned()
 }
 
-async fn wait_for_agent_active_turn(f: &mut Fixture, id: &str, turn_id: &str) {
-    bounded(async {
-        loop {
-            let fetched = f
-                .client
-                .request(
-                    json!({
-                        "type":"fetch_agent_request","requestId":"fetch-active-turn",
-                        "agentId":id
-                    }),
-                    "fetch_agent_response",
-                )
-                .await;
-            if fetched
-                .pointer("/agent/activeTurn/turnId")
-                .and_then(Value::as_str)
-                == Some(turn_id)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-}
-
 async fn wait_for_canceled_reports(f: &mut Fixture, count: usize) -> Vec<Value> {
     let caller = f.id.clone();
     timeout(Duration::from_secs(10), async {
@@ -4424,9 +4398,9 @@ async fn wait_for_canceled_reports(f: &mut Fixture, count: usize) -> Vec<Value> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn() {
+async fn stop_returns_after_interrupt_timeout_and_withdraws_the_prompt() {
     let Some(_) =
-        require_fake_claude("stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn")
+        require_fake_claude("stop_returns_after_interrupt_timeout_and_withdraws_the_prompt")
     else {
         return;
     };
@@ -4436,8 +4410,8 @@ async fn stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn() {
     let record = f.cwd.path().join("no-response-record");
     let id = create_recorded_target(&mut f, "interrupt-no-response", &record).await;
 
-    // The first prompt holds the turn open; the steer stays queued behind it and carries
-    // the finish watch bound to the withdrawn turn.
+    // The first prompt holds the turn open; the steer stays queued behind it.
+    fixture_mcp_call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
     let first = fixture_mcp_call(
         &mut f,
         "send_agent_prompt",
@@ -4496,132 +4470,10 @@ async fn stop_returns_after_interrupt_timeout_and_reports_withdrawn_turn() {
         }),
         "Stop must send the interrupt that timed out: {frames:?}"
     );
-    let notices = wait_for_canceled_reports(&mut f, 1).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(
-        notices[0]["detail"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("was canceled.")),
-        "{notices:?}"
-    );
-    assert!(finish_subscriptions(f.home.path()).is_empty());
-    f.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_interrupts_before_persisting_withdrawn_turn_cancel_report() {
-    let Some(_) =
-        require_fake_claude("stop_interrupts_before_persisting_withdrawn_turn_cancel_report")
-    else {
-        return;
-    };
-    let mut f = Fixture::new(None).await;
-    let record = f.cwd.path().join("cancel-report-order-record");
-    let id = create_recorded_target(&mut f, "interrupt-late-queued-starts", &record).await;
-
-    let first = fixture_mcp_call(
-        &mut f,
-        "send_agent_prompt",
-        json!({"agentId":id,"prompt":"first prompt"}),
-    )
-    .await;
-    assert!(first["messageId"].is_string(), "{first}");
-    wait_for_recorded_user_frames(&record, 1).await;
-    let first_uuid = recorded_user_frames(&record)[0]["uuid"]
-        .as_str()
-        .expect("first prompt uuid")
-        .to_owned();
-    wait_for_agent_active_turn(&mut f, &id, &first_uuid).await;
-
-    // The interrupting send leaves the second prompt queued unstarted in Claude.
-    fixture_mcp_call(
-        &mut f,
-        "send_agent_prompt",
-        json!({"agentId":id,"prompt":"pending prompt","activeTurnBehavior":"interrupt"}),
-    )
-    .await;
-    wait_for_recorded_user_frames(&record, 2).await;
-    let pending_uuid = recorded_user_frames(&record)[1]["uuid"]
-        .as_str()
-        .expect("pending prompt uuid")
-        .to_owned();
-
-    // A steer binds a finish watch to the unstarted prompt without joining the in-flight
-    // queue batch, so Stop reports that watch canceled instead of handing it back.
-    fixture_mcp_call(
-        &mut f,
-        "send_agent_prompt",
-        json!({"agentId":id,"prompt":"steer prompt","activeTurnBehavior":"steer"}),
-    )
-    .await;
-    wait_for_recorded_user_frames(&record, 3).await;
-
-    let (reached, mut paused) = tokio::sync::mpsc::unbounded_channel();
-    f.daemon.gate_cancel_withdrawn_turns_for_tests(reached);
-    f.client
-        .send_session(json!({
-            "type":"cancel_agent_request","requestId":"stop-cancel-report-order","agentId":id.as_str()
-        }))
-        .await;
-    let release = timeout(Duration::from_secs(5), paused.recv())
-        .await
-        .expect("Stop must reach the withdrawn-turn cancellation report")
-        .expect("gate channel stays open");
-    let frames = recorded_frames(&record);
-    let withdrawn_at = frames
-        .iter()
-        .position(|frame| {
-            frame.get("type").and_then(Value::as_str) == Some("control_request")
-                && frame.pointer("/request/subtype").and_then(Value::as_str)
-                    == Some("cancel_async_message")
-                && frame
-                    .pointer("/request/message_uuid")
-                    .and_then(Value::as_str)
-                    == Some(pending_uuid.as_str())
-        })
-        .expect("Stop must withdraw the unstarted prompt");
-    assert!(
-        frames.iter().skip(withdrawn_at + 1).any(|frame| {
-            frame.get("type").and_then(Value::as_str) == Some("control_request")
-                && frame.pointer("/request/subtype").and_then(Value::as_str) == Some("interrupt")
-        }),
-        "Stop must interrupt before persisting the withdrawn turn's cancellation report: {frames:?}"
-    );
-    release.send(()).expect("Stop still waits on the gate");
-    let cancel = timeout(Duration::from_secs(10), async {
-        loop {
-            let message = f.client.next_unbounded().await;
-            if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
-                && message
-                    .pointer("/payload/requestId")
-                    .and_then(Value::as_str)
-                    == Some("stop-cancel-report-order")
-            {
-                return message;
-            }
-        }
-    })
-    .await
-    .expect("cancel response");
-    assert!(
-        cancel.pointer("/payload/error").is_some_and(Value::is_null),
-        "{cancel}"
-    );
-    let notices = wait_for_canceled_reports(&mut f, 1).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(
-        notices[0]["detail"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("was canceled.")),
-        "{notices:?}"
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        wait_for_canceled_reports(&mut f, 1).await.len(),
-        1,
-        "the watch must be reported canceled exactly once"
-    );
-    assert!(finish_subscriptions(f.home.path()).is_empty());
+    // The steer still waits in Claude, so the agent isn't done and its subscriber hears nothing.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = wait_for_canceled_reports(&mut f, 0).await;
+    assert!(notices.is_empty(), "{notices:?}");
     f.shutdown().await;
 }
 
@@ -4719,18 +4571,9 @@ async fn stop_before_first_turn_start_auto_archives_agent() {
     shutdown_cleanly(handle).await;
 }
 
-fn finish_subscriptions(home: &std::path::Path) -> Vec<Value> {
-    let Ok(data) = std::fs::read(home.join("finish-subscriptions.json")) else {
-        return Vec::new();
-    };
-    serde_json::from_slice(&data).unwrap_or_default()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
-    let Some(_) =
-        require_fake_claude("stop_before_queued_start_keeps_notify_on_finish_subscription")
-    else {
+async fn stop_before_queued_start_keeps_the_subscription() {
+    let Some(_) = require_fake_claude("stop_before_queued_start_keeps_the_subscription") else {
         return;
     };
     let mut f = Fixture::new(None).await;
@@ -4756,6 +4599,10 @@ async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
         .expect("created target agent id")
         .to_owned();
 
+    let watched = f
+        .call_tool(&caller, "subscribe_agent", json!({"agentId":id}))
+        .await;
+    assert_eq!(watched["isError"], false, "{watched}");
     let sent = f
         .call_tool(
             &caller,
@@ -4764,13 +4611,7 @@ async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
         )
         .await;
     assert_eq!(sent["isError"], false, "{sent}");
-    let message_id = sent["structuredContent"]["messageId"]
-        .as_str()
-        .expect("queued notifyOnFinish send returns its message id")
-        .to_owned();
-
-    // The fake holds the prompt before its turn starts; wait until the dispatch has submitted
-    // it and activated the queued finish watch (record_user_message runs after activation).
+    // The fake holds the prompt before its turn starts; wait until the dispatch submitted it.
     wait_for_recorded_user_frames(&target_record, 1).await;
     bounded(async {
         loop {
@@ -4790,7 +4631,6 @@ async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
         }
     })
     .await;
-    assert_eq!(finish_subscriptions(f.home.path()).len(), 1);
 
     let cancel = f
         .client
@@ -4817,18 +4657,7 @@ async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
     })
     .await;
 
-    // The reverted message's finish subscription must survive the withdrawn run's
-    // turn_canceled, so no cancel report was sent to its caller.
-    let subscriptions = finish_subscriptions(f.home.path());
-    assert_eq!(subscriptions.len(), 1, "{subscriptions:?}");
-    assert_eq!(
-        subscriptions[0]["messageId"].as_str(),
-        Some(message_id.as_str()),
-        "{subscriptions:?}"
-    );
-
-    // Reopening the held queue re-dispatches the message; its surviving subscription reports
-    // the real completion.
+    // Reopening the held queue re-dispatches the message, and the subscription reports its end.
     let reopen = f
         .client
         .request(
@@ -4868,13 +4697,12 @@ async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
         }
     })
     .await
-    .expect("the surviving notifyOnFinish subscription must report the re-dispatched finish");
+    .expect("the subscription must report the re-dispatched finish");
     assert_eq!(
         (finished, errored),
-        (1, 0),
-        "only the real completion may be reported to the caller"
+        (1, 1),
+        "the caller hears of the stop, then of the completion"
     );
-    assert!(finish_subscriptions(f.home.path()).is_empty());
     f.shutdown().await;
 }
 

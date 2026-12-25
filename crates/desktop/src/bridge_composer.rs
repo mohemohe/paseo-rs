@@ -563,6 +563,7 @@ fn creation_message(
         auto_archive: None,
         internal: None,
         background: None,
+        detached: false,
         labels: BTreeMap::new(),
         metadata: given(request.metadata),
     };

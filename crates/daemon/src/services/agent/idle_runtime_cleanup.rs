@@ -342,6 +342,7 @@ async fn snapshot<T>(
         .claimed_queues
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let awaited = subscriptions::awaited(&state, inner.storage.work());
     let mut runtimes = Family::new();
     for (id, record) in &records {
         let root = closing == Some(id);
@@ -354,7 +355,7 @@ async fn snapshot<T>(
         if children.has_running(id)
             || state.restarting.contains(id)
             || state.pending_loads.contains_key(id)
-            || state.finish_subscriptions.has_pending_for_caller(id)
+            || awaited.contains_key(id)
             || state
                 .direct_message_claims
                 .values()
@@ -678,9 +679,9 @@ mod tests {
         bounded(async {
             let (result, ()) = tokio::join!(sweep.collect(&inner, DUE, &mut protection), async {
                 let close = request(&mut actor).await;
-                inner.state.lock().await.finish_subscriptions.register(
-                    finish_store::Subscription::new("worker", ID, Some("prompt")),
-                );
+                let mut state = inner.state.lock().await;
+                state.subscriptions.watch_new("worker", ID);
+                drop(state);
                 assert!(
                     !close
                         .try_close(&inner, ID, &mut actor.commands, || true)
@@ -690,23 +691,7 @@ mod tests {
             result.unwrap();
             let eligible = || snapshot(&inner, None, |s| s.idle_family(ID).is_some());
             assert!(!eligible().await.unwrap());
-            let key = direct_message_receipt_key("worker", "prompt");
-            assert!(
-                inner
-                    .state
-                    .lock()
-                    .await
-                    .finish_subscriptions
-                    .accept(&key, "turn")
-                    .0
-            );
-            assert!(!eligible().await.unwrap());
-            inner
-                .state
-                .lock()
-                .await
-                .finish_subscriptions
-                .retire("worker", false);
+            subscriptions::creation_ended(&inner, "worker", true).await;
             assert!(eligible().await.unwrap());
         })
         .await;

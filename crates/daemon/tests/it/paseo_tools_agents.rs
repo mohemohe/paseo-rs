@@ -184,7 +184,7 @@ async fn archive_delegated_tree() {
     let parent = call(
         &mut f,
         "create_agent",
-        json!({"title":"Manager","provider":"claude/sonnet","initialPrompt":"ready","notifyOnFinish":false}),
+        json!({"title":"Manager","provider":"claude/sonnet","initialPrompt":"ready","subscribe":false}),
     )
     .await;
     let id = parent["agentId"].as_str().unwrap();

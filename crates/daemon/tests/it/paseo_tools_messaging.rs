@@ -1,8 +1,12 @@
 use crate::paseo_tools::Fixture;
+use crate::workspace_rpc::Client;
 use paseo_core::Utf16Text;
 use paseo_core::agent_message_queue::{
     AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult,
     SqliteAgentMessageQueueStore, create_sqlite_agent_message_queue_store,
+};
+use paseo_core::agent_subscriptions::{
+    AGENT_SUBSCRIPTIONS_SCHEMA, AgentSubscription, AgentSubscriptionStore,
 };
 use paseo_core::database::open_paseo_database;
 use serde_json::{Value, json};
@@ -78,9 +82,16 @@ async fn scripted_target(f: &mut Fixture, script: &str) -> String {
     result["agent"]["id"].as_str().unwrap().to_owned()
 }
 
-fn subscriptions(f: &Fixture) -> Vec<Value> {
-    let data = std::fs::read(f.home.path().join("finish-subscriptions.json")).unwrap();
-    serde_json::from_slice(&data).unwrap()
+/// A target the caller is subscribed to.
+async fn watched_target(f: &mut Fixture, script: &str) -> String {
+    let id = scripted_target(f, script).await;
+    call(f, "subscribe_agent", json!({"agentId":id})).await;
+    id
+}
+
+fn subscriptions(f: &Fixture) -> Vec<AgentSubscription> {
+    let db = open_paseo_database(f.home.path(), &[AGENT_SUBSCRIPTIONS_SCHEMA]).unwrap();
+    AgentSubscriptionStore::new(&db).list().unwrap()
 }
 
 async fn wait_turn_completed(f: &mut Fixture, id: &str) {
@@ -132,8 +143,8 @@ done
             "env":{"MORE_WORK":more_work.to_string(),"CLAUDE_CONFIG_DIR":f.home.path()}
         }}}))
         .await;
-        let id = scripted_target(&mut f, "mcp").await;
-        let report = json!({"agentId":caller,"prompt":"my report","notifyOnFinish":false});
+        let id = watched_target(&mut f, "mcp").await;
+        let report = json!({"agentId":caller,"prompt":"my report"});
         call(
             &mut f,
             "send_agent_prompt",
@@ -153,13 +164,13 @@ done
         );
         wait_idle(&mut f, &caller).await;
         reports(&mut f, "agent_finished", usize::from(more_work)).await;
-        assert!(subscriptions(&f).is_empty());
+        assert_eq!(subscriptions(&f).len(), 1);
         f.shutdown().await;
     }
 }
 
 #[tokio::test]
-async fn detach_ends_creation_watch_but_allows_prompt_watch() {
+async fn detach_ends_the_creation_subscription_but_allows_another() {
     let mut f = Fixture::new(Some(json!({"agents":{"providers":{"claude":{
         "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-allow"}
     }}}})))
@@ -175,7 +186,7 @@ async fn detach_ends_creation_watch_but_allows_prompt_watch() {
     reports(&mut f, "agent_needs_permission", 1).await;
     // Consume the permission notification turn before the next caller MCP turn.
     wait_turn_completed(&mut f, &caller).await;
-    assert_eq!(subscriptions(&f)[0]["requireParentOwnership"], true);
+    assert!(subscriptions(&f)[0].bound_to_parent);
     let detached = f
         .client
         .request(
@@ -189,6 +200,7 @@ async fn detach_ends_creation_watch_but_allows_prompt_watch() {
     reports(&mut f, "agent_finished", 0).await;
     assert!(subscriptions(&f).is_empty());
 
+    call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -252,7 +264,7 @@ async fn detach_discards_creation_notice_waiting_for_queue_space() {
     let queue = create_sqlite_agent_message_queue_store(&db);
     fill_queue(&queue, &caller);
     allow_permission(&mut f, id).await;
-    assert_eq!(subscriptions(&f)[0]["requireParentOwnership"], true);
+    assert!(subscriptions(&f)[0].bound_to_parent);
     let detached = f
         .client
         .request(
@@ -302,6 +314,7 @@ async fn a_prompt_reaches_an_agent_of_another_provider() {
     let created = f.client.request(request, "agent.create.response").await;
     assert!(created["error"].is_null(), "{created}");
     let id = created["agent"]["id"].as_str().unwrap().to_owned();
+    call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -330,7 +343,7 @@ async fn a_prompt_reaches_an_agent_of_another_provider() {
 async fn full_queue_retries_with_the_same_subscription_id() {
     let mut f = Fixture::new(None).await;
     let caller = f.id.clone();
-    let id = scripted_target(&mut f, "permission-allow").await;
+    let id = watched_target(&mut f, "permission-allow").await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -340,7 +353,7 @@ async fn full_queue_retries_with_the_same_subscription_id() {
     let interim = reports(&mut f, "agent_needs_permission", 1).await;
     wait_idle(&mut f, &caller).await;
     let stored = subscriptions(&f);
-    let sub = stored[0]["id"].as_str().unwrap();
+    let sub = stored[0].id.as_str();
     let request = fetch(&mut f, &id).await["pendingPermissions"][0]["id"]
         .as_str()
         .unwrap()
@@ -352,25 +365,25 @@ async fn full_queue_retries_with_the_same_subscription_id() {
     let db = open_paseo_database(f.home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
     let queue = create_sqlite_agent_message_queue_store(&db);
     fill_queue(&queue, &caller);
-    // The actor attempts admission before publishing idle.
     allow_permission(&mut f, &id).await;
     assert_eq!(subscriptions(&f), stored);
     assert_eq!(queue.clear_recipient(&caller).unwrap().len(), 100);
     let notices = reports(&mut f, "agent_finished", 1).await;
-    assert_eq!(
-        notices[0]["callId"],
-        format!("paseo-agent-message:{sub}:final")
-    );
+    let call_id = notices[0]["callId"].as_str().unwrap();
+    let prefix = format!("paseo-agent-message:{sub}:idle:");
+    let turn = call_id.strip_prefix(&prefix).expect(call_id);
     wait_idle(&mut f, &caller).await;
     reports(&mut f, "agent_finished", 1).await;
     // Projection can merge duplicate call IDs. Check actual provider input too.
-    assert_eq!(f.caller_stdin().matches(&format!("{sub}:final")).count(), 1);
-    assert!(subscriptions(&f).is_empty());
+    let message = format!("{sub}:idle:{turn}");
+    assert_eq!(f.caller_stdin().matches(&message).count(), 1);
+    let told = subscriptions(&f)[0].last_notified_turn_id.clone();
+    assert_eq!(told.as_deref(), Some(turn));
     f.shutdown().await;
 }
 
 #[tokio::test]
-async fn restart_closes_interrupted_child_and_removes_subscription() {
+async fn restart_keeps_the_subscription_to_an_interrupted_child() {
     let mut f = Fixture::new(Some(json!({"agents":{"providers":{"claude":{
         "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt"}
     }}}})))
@@ -385,22 +398,19 @@ async fn restart_closes_interrupted_child_and_removes_subscription() {
     assert_eq!(fetch(&mut f, id).await["status"], "running");
     let stored = subscriptions(&f);
     assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0]["callerAgentId"], f.id);
-    assert_eq!(stored[0]["childAgentId"], id);
-    let sub = stored[0]["id"].as_str().unwrap();
+    assert_eq!(stored[0].subscriber_agent_id, f.id);
+    assert_eq!(stored[0].target_agent_id, id);
     let mut f = f.restart().await;
-    let notices = reports(&mut f, "agent_closed", 1).await;
-    assert_eq!(
-        notices[0]["callId"],
-        format!("paseo-agent-message:{sub}:final")
-    );
-    assert!(
-        notices[0]["detail"]["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Agent {id} (Worker) was closed."))
-    );
-    assert!(subscriptions(&f).is_empty());
+    let caller = f.id.clone();
+    let listed = call(&mut f, "list_agent_subscriptions", json!({})).await;
+    assert_eq!(listed["subscriptions"][0]["agentId"], id);
+    assert_eq!(listed["subscriptions"][0]["targetStatus"], "closed");
+    assert_eq!(listed["subscriptions"][0]["boundToParent"], true);
+    assert_eq!(subscriptions(&f), stored);
+    for name in ["agent_closed", "agent_errored", "agent_finished"] {
+        reports(&mut f, name, 0).await;
+    }
+    wait_idle(&mut f, &caller).await;
     f.shutdown().await;
 }
 
@@ -421,6 +431,8 @@ async fn create_child_and_report_first_turn() {
         "labels":{"team":"blue"}
     })).await;
     let id = result["agentId"].as_str().unwrap();
+    assert_eq!(result["detached"], false);
+    assert_eq!(result["subscribed"], true);
     assert_eq!(result["type"], "claude");
     assert_eq!(result["cwd"], parent["cwd"]);
     assert!(parent["workspaceId"].is_string());
@@ -483,7 +495,7 @@ async fn create_child_and_report_first_turn() {
 async fn result_only_turn_reports_finish_after_queued_dispatch() {
     let mut f = Fixture::new(None).await;
     let caller = f.id.clone();
-    let id = scripted_target(&mut f, "result-only").await;
+    let id = watched_target(&mut f, "result-only").await;
     let sent = call(
         &mut f,
         "send_agent_prompt",
@@ -502,25 +514,36 @@ async fn result_only_turn_reports_finish_after_queued_dispatch() {
     );
     wait_idle(&mut f, &id).await;
     wait_idle(&mut f, &caller).await;
-    assert!(subscriptions(&f).is_empty());
+    assert_eq!(subscriptions(&f).len(), 1);
     f.shutdown().await;
 }
 
 #[tokio::test]
-async fn send_to_idle_agent_and_opt_out() {
+async fn a_subscription_reports_each_turn_until_it_ends() {
     let mut f = Fixture::new(None).await;
     let caller = f.id.clone();
     let id = scripted_target(&mut f, "stream").await;
     let quiet = call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"quiet","notifyOnFinish":false}),
+        json!({"agentId":id,"prompt":"quiet"}),
     )
     .await;
     assert_eq!(quiet["deliveryStatus"], "queued");
     assert!(quiet.get("disposition").is_none());
-    assert!(!quiet["guidance"].as_str().unwrap().contains("get notified"));
+    assert_eq!(quiet["subscribed"], false);
+    assert!(
+        quiet["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("Call subscribe_agent")
+    );
     wait_idle(&mut f, &id).await;
+    let watched = call(&mut f, "subscribe_agent", json!({"agentId":&id[..10]})).await;
+    assert_eq!(watched["subscription"]["agentId"], id);
+    assert_eq!(watched["subscription"]["boundToParent"], false);
+    assert_eq!(watched["targetStatus"], "idle");
+    assert_eq!(watched["targetWaitingOn"], 0);
     let sent = call(
         &mut f,
         "send_agent_prompt",
@@ -532,6 +555,7 @@ async fn send_to_idle_agent_and_opt_out() {
     assert_eq!(sent["status"], "idle");
     assert!(sent.get("disposition").is_none());
     assert_eq!(sent["activeTurnBehavior"], "steer");
+    assert_eq!(sent["subscribed"], true);
     assert!(sent["guidance"].as_str().unwrap().contains("Do not poll"));
     wait_idle(&mut f, &id).await;
     let items = timeline(&mut f, &id).await;
@@ -562,13 +586,26 @@ async fn send_to_idle_agent_and_opt_out() {
             .count(),
         1
     );
+    // Each later turn is told of, until the caller has enough.
+    let again = json!({"agentId":id,"prompt":"again"});
+    call(&mut f, "send_agent_prompt", again.clone()).await;
+    reports(&mut f, "agent_finished", 2).await;
+    wait_idle(&mut f, &caller).await;
+    let ended = call(&mut f, "unsubscribe_agent", json!({"agentId":id})).await;
+    assert_eq!(ended["unsubscribed"], true);
+    let ended = call(&mut f, "unsubscribe_agent", json!({"agentId":id})).await;
+    assert_eq!(ended["unsubscribed"], false);
+    call(&mut f, "send_agent_prompt", again).await;
+    wait_idle(&mut f, &id).await;
+    wait_idle(&mut f, &caller).await;
+    reports(&mut f, "agent_finished", 2).await;
     f.shutdown().await;
 }
 
 #[tokio::test]
 async fn admission_receipt_survives_failed_resume() {
     let mut f = Fixture::new(None).await;
-    let id = scripted_target(&mut f, "resume-startup-error").await;
+    let id = watched_target(&mut f, "resume-startup-error").await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -597,11 +634,11 @@ async fn admission_receipt_survives_failed_resume() {
 #[tokio::test]
 async fn queue_waits_and_interrupt_releases_the_batch() {
     let mut f = Fixture::new(None).await;
-    let id = scripted_target(&mut f, "interrupt").await;
+    let id = watched_target(&mut f, "interrupt").await;
     call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"hold","notifyOnFinish":false}),
+        json!({"agentId":id,"prompt":"hold"}),
     )
     .await;
     let queued = call(
@@ -649,7 +686,19 @@ async fn queue_waits_and_interrupt_releases_the_batch() {
 #[tokio::test]
 async fn permission_report_includes_request() {
     let mut f = Fixture::new(None).await;
-    let id = scripted_target(&mut f, "permission-allow").await;
+    let id = watched_target(&mut f, "permission-allow").await;
+    let caller = f.id.clone();
+    wait_idle(&mut f, &caller).await;
+    let mut observer = Client::connect(&f.daemon, None).await;
+    observer
+        .request(
+            json!({
+                "type":"session.events.set_subscription.request",
+                "events":["agent_attention_required"],"notifications":true
+            }),
+            "session.events.set_subscription.response",
+        )
+        .await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -672,6 +721,7 @@ async fn permission_report_includes_request() {
     assert_eq!(permission["requestId"], pending["id"]);
     assert_eq!(permission["request"], *pending);
     assert_eq!(permission["request"]["name"], "Bash");
+    wait_idle(&mut f, &caller).await;
     f.client
         .send_session(json!({
             "type":"agent_permission_response","agentId":id,
@@ -686,6 +736,22 @@ async fn permission_report_includes_request() {
             .contains(&format!("Agent {id} (Worker) finished."))
     );
     reports(&mut f, "agent_needs_permission", 1).await;
+    wait_idle(&mut f, &caller).await;
+    // The caller's turn about the permission left it waiting for the target, so the user hears
+    // only of the one that followed.
+    let mut attention = Vec::new();
+    while let Ok(event) = timeout(
+        Duration::from_millis(500),
+        observer.event("agent_attention_required"),
+    )
+    .await
+    {
+        if event["agentId"] == caller.as_str() {
+            attention.push(event);
+        }
+    }
+    assert_eq!(attention.len(), 1, "{attention:?}");
+    assert_eq!(attention[0]["reason"], "finished");
     f.shutdown().await;
 }
 
@@ -735,6 +801,11 @@ async fn rejects_self_unsupported_provider_and_invalid_settings() {
             "itself",
         ),
         (
+            "subscribe_agent",
+            json!({"agentId":&caller[..10]}),
+            "An agent cannot subscribe to itself",
+        ),
+        (
             "send_agent_prompt",
             json!({"agentId":caller,"prompt":"x","serverId":"elsewhere"}),
             "Remote hosts",
@@ -756,7 +827,7 @@ async fn rejects_self_unsupported_provider_and_invalid_settings() {
 #[tokio::test]
 async fn canceled_turn_reports_an_error() {
     let mut f = Fixture::new(None).await;
-    let id = scripted_target(&mut f, "interrupt").await;
+    let id = watched_target(&mut f, "interrupt").await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -797,7 +868,7 @@ async fn default_steer_reaches_the_running_session() {
     let sent = call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"Hi🌏","notifyOnFinish":false}),
+        json!({"agentId":id,"prompt":"Hi🌏"}),
     )
     .await;
     assert_eq!(sent["deliveryStatus"], "queued");
@@ -845,10 +916,11 @@ async fn explicit_workspace_uses_its_directory() {
     assert!(workspace.is_string());
     let child = call(&mut f,"create_agent",json!({
         "title":"Elsewhere","provider":"claude/sonnet","initialPrompt":"go","workspaceId":workspace,
-        "background":true,"notifyOnFinish":false
+        "background":true,"subscribe":false
     })).await;
     assert_eq!(child["workspaceId"], *workspace);
     assert_eq!(child["cwd"], json!(other.path()));
+    assert_eq!(child["subscribed"], false);
     let id = child["agentId"].as_str().unwrap();
     wait_idle(&mut f, id).await;
     let snapshot = fetch(&mut f, id).await;
@@ -888,14 +960,14 @@ async fn gated_worker(f: &mut Fixture) -> (String, std::path::PathBuf) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn default_steer_reports_running_turn_once() {
+async fn a_default_steer_joins_the_running_turn_and_its_end_is_told() {
     let mut f = Fixture::new(None).await;
     let (id, log) = gated_worker(&mut f).await;
     let id = id.as_str();
     call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"first","notifyOnFinish":false}),
+        json!({"agentId":id,"prompt":"first"}),
     )
     .await;
     // Acceptance can precede the running transition. The FIFO holds the first
@@ -907,10 +979,12 @@ async fn default_steer_reports_running_turn_once() {
     })
     .await
     .expect("first turn running before steering");
+    let watched = call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
+    assert_eq!(watched["targetStatus"], "running");
     let sent = call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"adjust","notifyOnFinish":true}),
+        json!({"agentId":id,"prompt":"adjust"}),
     )
     .await;
     assert_eq!(sent["activeTurnBehavior"], "steer");
@@ -932,25 +1006,33 @@ async fn default_steer_reports_running_turn_once() {
         .write(true)
         .open(log)
         .unwrap();
-    wait_idle(&mut f, id).await;
-    let notices = reports(&mut f, "agent_finished", 1).await;
-    let body = notices[0]["detail"]["text"].as_str().unwrap();
-    assert!(
-        body.contains("<agent-response>\nprior turns: 0\n</agent-response>"),
-        "{body}"
-    );
+    // Claude answers the steer with a result of its own. When both arrive at once, the first
+    // can be told of as well.
     let caller = f.id.clone();
+    timeout(Duration::from_secs(5), async {
+        while !timeline(&mut f, &caller).await.iter().any(|item| {
+            item["name"] == "agent_finished"
+                && item["detail"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<agent-response>\nprior turns: 1\n</agent-response>")
+        }) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the end of the steered turn is told");
     wait_idle(&mut f, &caller).await;
-    reports(&mut f, "agent_finished", 1).await;
     f.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn reports_watched_reply_before_queued_client_turn() {
+async fn reports_once_the_queued_client_turn_is_over() {
     let mut f = Fixture::new(None).await;
     let (id, log) = gated_worker(&mut f).await;
     let id = id.as_str();
+    call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
     call(
         &mut f,
         "send_agent_prompt",
@@ -982,7 +1064,7 @@ async fn reports_watched_reply_before_queued_client_turn() {
     let notices = reports(&mut f, "agent_finished", 1).await;
     let body = notices[0]["detail"]["text"].as_str().unwrap();
     assert!(
-        body.contains("<agent-response>\nprior turns: 0\n</agent-response>"),
+        body.contains("<agent-response>\nprior turns: 1\n</agent-response>"),
         "{body}"
     );
     f.shutdown().await;
@@ -993,7 +1075,7 @@ async fn a_queued_message_of_an_archived_agent_goes_back_to_its_sender() {
     let mut f = Fixture::new(None).await;
     let id = scripted_target(&mut f, "interrupt").await;
     for (prompt, behavior) in [("hold", "steer"), ("later", "queue")] {
-        let args = json!({"agentId":id,"prompt":prompt,"notifyOnFinish":false,
+        let args = json!({"agentId":id,"prompt":prompt,
             "activeTurnBehavior":behavior});
         call(&mut f, "send_agent_prompt", args).await;
         while fetch(&mut f, &id).await["status"] != "running" {
@@ -1018,13 +1100,16 @@ async fn a_queued_message_of_an_archived_agent_goes_back_to_its_sender() {
 #[tokio::test]
 async fn archive_notifies_watching_caller() {
     let mut f = Fixture::new(None).await;
-    let id = scripted_target(&mut f, "interrupt").await;
+    let id = watched_target(&mut f, "interrupt").await;
     call(
         &mut f,
         "send_agent_prompt",
         json!({"agentId":id,"prompt":"hold"}),
     )
     .await;
+    while fetch(&mut f, &id).await["status"] != "running" {
+        sleep(Duration::from_millis(20)).await;
+    }
     let archived = f
         .client
         .request(
@@ -1038,19 +1123,20 @@ async fn archive_notifies_watching_caller() {
         notices[0]["detail"]["text"]
             .as_str()
             .unwrap()
-            .contains(&format!("Agent {id} (Worker) was closed."))
+            .contains(&format!("Agent {id} (Worker) was archived."))
     );
+    assert!(subscriptions(&f).is_empty());
     f.shutdown().await;
 }
 
 #[tokio::test]
-async fn steer_observes_existing_permission() {
+async fn a_new_subscription_tells_of_an_open_permission() {
     let mut f = Fixture::new(None).await;
     let id = scripted_target(&mut f, "permission-allow").await;
     call(
         &mut f,
         "send_agent_prompt",
-        json!({"agentId":id,"prompt":"ask","notifyOnFinish":false}),
+        json!({"agentId":id,"prompt":"ask"}),
     )
     .await;
     let pending = f
@@ -1061,12 +1147,7 @@ async fn steer_observes_existing_permission() {
         )
         .await;
     assert_eq!(pending["status"], "permission", "{pending}");
-    call(
-        &mut f,
-        "send_agent_prompt",
-        json!({"agentId":id,"prompt":"continue"}),
-    )
-    .await;
+    call(&mut f, "subscribe_agent", json!({"agentId":id})).await;
     let notices = reports(&mut f, "agent_needs_permission", 1).await;
     let request = fetch(&mut f, &id).await;
     assert!(
@@ -1075,5 +1156,26 @@ async fn steer_observes_existing_permission() {
             .unwrap()
             .contains(request["pendingPermissions"][0]["id"].as_str().unwrap())
     );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_detached_agent_has_no_parent_and_no_subscription() {
+    let mut f = Fixture::new(None).await;
+    let created = call(
+        &mut f,
+        "create_agent",
+        json!({"title":"Free","provider":"claude/sonnet","initialPrompt":"go","detached":true}),
+    )
+    .await;
+    assert_eq!(created["detached"], true);
+    assert_eq!(created["subscribed"], false);
+    let id = created["agentId"].as_str().unwrap();
+    wait_idle(&mut f, id).await;
+    let labels = &fetch(&mut f, id).await["labels"];
+    assert!(labels.get("paseo.parent-agent-id").is_none(), "{labels}");
+    assert!(labels.get("paseo.parent-server-id").is_none(), "{labels}");
+    assert!(subscriptions(&f).is_empty());
+    reports(&mut f, "agent_finished", 0).await;
     f.shutdown().await;
 }

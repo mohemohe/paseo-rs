@@ -15,6 +15,7 @@ const ORCHESTRATION: &[&str] = &[
     "inspect_workspace",
     "kill_agent",
     "kill_terminal",
+    "list_agent_subscriptions",
     "list_agents",
     "list_hosts",
     "list_models",
@@ -31,6 +32,8 @@ const ORCHESTRATION: &[&str] = &[
     "set_agent_mode",
     "start_workspace_script",
     "stop_workspace_script",
+    "subscribe_agent",
+    "unsubscribe_agent",
     "update_agent",
     "update_workspace",
 ];

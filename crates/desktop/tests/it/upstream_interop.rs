@@ -141,6 +141,7 @@ fn agent_create_request(
             auto_archive: None,
             internal: None,
             background: None,
+            detached: false,
             labels: parent
                 .into_iter()
                 .map(|id| ("paseo.parent-agent-id".to_owned(), id.to_owned()))

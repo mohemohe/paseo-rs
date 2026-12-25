@@ -350,11 +350,21 @@ pub(super) async fn broadcast(
             .labels
             .get("paseo.parent-agent-id")
             .is_some_and(|id| !id.trim().is_empty())
-        || !inner.state.lock().await.live.contains_key(&record.id)
     {
         return;
     }
     let reason = wire_attention_reason(reason);
+    {
+        let state = inner.state.lock().await;
+        // While the agent waits for others, only its reply to them is worth a notification
+        // (upstream `broadcastAgentAttention`).
+        if !state.live.contains_key(&record.id)
+            || (reason == AttentionReason::Finished
+                && subscriptions::awaited(&state, inner.storage.work()).contains_key(&record.id))
+        {
+            return;
+        }
+    }
     let recipients = recipients(inner, record).await;
     let notification = notification(inner, record, reason, event, &delivery.server_id).await;
     let mut plan = plan(

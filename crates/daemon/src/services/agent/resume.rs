@@ -706,6 +706,7 @@ pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id
         Some(paseo_core::agent_storage::AgentStatus::Idle),
         None,
         None,
+        None,
     )
     .await
     {

@@ -491,7 +491,7 @@ pub(super) async fn wait_for_finish(
         }
         match settled {
             Ok(Some(settled)) => {
-                let last_message = last_assistant_message(inner.clone(), &agent_id, None).await;
+                let last_message = last_assistant_message(inner.clone(), &agent_id).await;
                 let error = (settled.status == WaitForFinishStatus::Error).then(|| {
                     settled
                         .snapshot
@@ -661,7 +661,6 @@ async fn current_snapshot(inner: Arc<AgentServiceInner>, agent_id: &str) -> Opti
 pub(super) async fn last_assistant_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
-    turn_id: Option<String>,
 ) -> Option<String> {
     let scope = TimelineScope::root(agent_id.to_owned());
     with_agent_database(inner.paseo_home.clone(), move |database| {
@@ -674,7 +673,7 @@ pub(super) async fn last_assistant_message(
             return Ok(None);
         }
         backend
-            .last_assistant_message(&scope, turn_id.as_deref())
+            .last_assistant_message(&scope, None)
             .map_err(|error| error.to_string())
     })
     .await

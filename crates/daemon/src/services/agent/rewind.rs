@@ -460,6 +460,7 @@ async fn execute(
         Some(paseo_core::agent_storage::AgentStatus::Idle),
         saved.then_some(handle),
         None,
+        None,
     )
     .await
     .ok_or("Could not persist rewound session")?;

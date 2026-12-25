@@ -225,6 +225,9 @@ fn catalog(leaf: &str, input: &Value) -> (String, String) {
     let (label, fields): (&str, &[&str]) = match leaf {
         "create_agent" => ("Create agent", &["title", "initialPrompt"]),
         "send_agent_prompt" => ("Send message", &["prompt"]),
+        "subscribe_agent" => ("Subscribe to agent", &["agentId"]),
+        "unsubscribe_agent" => ("Unsubscribe from agent", &["agentId"]),
+        "list_agent_subscriptions" => ("List agent subscriptions", &[]),
         "get_agent_status" => ("Check agent", &["agentId"]),
         "get_agent_activity" => ("Read agent activity", &["agentId"]),
         "list_agents" => ("List agents", &["query", "workspaceId", "cwd"]),

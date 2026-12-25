@@ -996,7 +996,6 @@ async fn adopt(
                 queue_publication: old.queue_publication,
                 run_start_waiters: old.run_start_waiters,
                 first_turn_canceled: old.first_turn_canceled,
-                reply_turns: old.reply_turns,
                 internal: old.internal,
                 reopen_queue_on_turn_started: old.reopen_queue_on_turn_started,
                 session_generation: old.session_generation,

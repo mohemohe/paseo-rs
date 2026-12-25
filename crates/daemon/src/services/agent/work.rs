@@ -105,10 +105,9 @@ pub(super) async fn sync(inner: &AgentServiceInner) {
             .iter()
             .filter_map(|(id, live)| Some((id.clone(), live.background.summary()?.count)))
             .collect();
-        inner
-            .storage
-            .work()
-            .set_live(&provider, &state.finish_subscriptions.awaited())
+        let work = inner.storage.work();
+        let awaited = subscriptions::awaited(&state, work);
+        work.set_live(&provider, &awaited)
     };
     if let Some(changes) = inner.work_changes.0.get() {
         for agent_id in changed {

@@ -4,16 +4,13 @@ use crate::services::workspace::iso8601_to_unix_ms;
 
 pub(crate) struct QueueRecovery {
     inner: Arc<AgentServiceInner>,
-    retries: Vec<(messaging::Report, String)>,
     claims: Vec<QueueClaim>,
     resumes: Vec<restart_recovery::PendingResume>,
 }
 
 impl QueueRecovery {
     pub(crate) fn start(self) {
-        for (report, error) in self.retries {
-            report.retry(&self.inner, error);
-        }
+        subscriptions::start(&self.inner);
         for resume in self.resumes {
             resume.start();
         }
@@ -41,7 +38,6 @@ impl AgentService {
                 .push(row);
         }
         let mut claims = Vec::new();
-        let mut queued = HashMap::<String, HashSet<String>>::new();
         for (id, mut rows) in recipients {
             let storage = inner.storage.clone();
             let recipient = id.clone();
@@ -71,27 +67,14 @@ impl AgentService {
                 let submitted = reconcile(inner, &id, &interrupted).await?;
                 rows.retain(|row| !submitted.contains(row.id.lossy()));
             }
-            for row in &rows {
-                if !row
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| source.lossy_value()["kind"] == "agent-notification")
-                {
-                    queued
-                        .entry(id.clone())
-                        .or_default()
-                        .insert(row.id.lossy().to_owned());
-                }
-            }
             if rows.iter().all(|row| row.held) {
                 continue;
             }
             claims.push(claim_agent_queue(inner, &id));
         }
-        let retries = messaging::restore(inner, &queued, &mut claims).await?;
+        subscriptions::restore(inner, &mut claims).await?;
         Ok(QueueRecovery {
             inner: inner.clone(),
-            retries,
             claims,
             resumes,
         })

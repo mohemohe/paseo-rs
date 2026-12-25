@@ -1267,6 +1267,7 @@ fn build_create_fields(
     let labels = parse_key_values(&repeated(matches, "label"), KeyValueKind::Label)?;
     let images = read_run_images(&repeated(matches, "image"), &image_base()?)?;
     Ok(AgentCreateFields {
+        detached: false,
         config: AgentSessionConfig {
             provider: provider.to_owned(),
             cwd,

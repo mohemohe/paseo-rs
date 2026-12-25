@@ -15,6 +15,7 @@
 pub mod agent_hooks;
 pub mod agent_message_queue;
 pub mod agent_storage;
+pub mod agent_subscriptions;
 pub mod agent_work;
 pub mod atomic_file;
 pub mod auth;

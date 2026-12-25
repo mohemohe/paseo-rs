@@ -3591,6 +3591,9 @@ pub struct AgentCreateFields {
         skip_serializing_if = "Option::is_none"
     )]
     pub background: Option<bool>,
+    /// The daemon's own: the agent does not become a child of `caller_agent_id`.
+    #[serde(skip)]
+    pub detached: bool,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(

@@ -510,6 +510,32 @@ impl<'a> SqliteAgentMessageQueueStore<'a> {
         })
     }
 
+    /// Who receives each message that is to be delivered, its id, and where it comes from.
+    /// Held messages wait for a person and are left out.
+    pub fn pending_sources(
+        &self,
+    ) -> DatabaseResult<Vec<(String, Utf16Text, Option<LosslessJson>)>> {
+        self.database.read(|sql| {
+            let mut rows = sql.prepare(
+                "SELECT recipient_id, id_json, source_json FROM agent_message_queue_items \
+                 WHERE held = 0",
+            )?;
+            let rows = rows.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (recipient, id, source) = row?;
+                let source = source.as_deref().map(decode_payload).transpose()?;
+                Ok((recipient, decode_text(&id)?, source))
+            })
+            .collect()
+        })
+    }
+
     pub fn list_by_recipient(
         &self,
         recipient_id: &str,

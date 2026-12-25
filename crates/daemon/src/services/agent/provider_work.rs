@@ -63,7 +63,9 @@ impl AgentService {
                 .update_with(&id, |record| {
                     let previous = record.labels.len();
                     record.labels.retain(|key, _| {
-                        key != "paseo.parent-agent-id" && !key.starts_with("paseo.open-agent-tab.")
+                        key != "paseo.parent-agent-id"
+                            && key != "paseo.parent-server-id"
+                            && !key.starts_with("paseo.open-agent-tab.")
                     });
                     if previous != record.labels.len() {
                         record.updated_at = iso8601_utc_now();
@@ -77,6 +79,7 @@ impl AgentService {
         .and_then(|result| result);
         let error = match result {
             Ok(record) => {
+                subscriptions::detached(&self.inner, &agent_id).await;
                 let workspace = record.workspace_id.clone();
                 broadcast_agent_upsert(self.inner.clone(), record, None).await;
                 if let Some(id) = workspace {

@@ -313,28 +313,6 @@ impl DaemonHandle {
             .set_interrupt_session_timeout(timeout);
     }
 
-    /// Test-only gate: pauses persistence of withdrawn turns' cancellation reports until
-    /// the test drops or sends on each `proceed` sender it receives.
-    #[doc(hidden)]
-    pub fn gate_cancel_withdrawn_turns_for_tests(
-        &self,
-        reached: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
-    ) {
-        let hook: crate::services::agent::BeforeCancelWithdrawnTurnsHook = Arc::new(move || {
-            let reached = reached.clone();
-            Box::pin(async move {
-                let (proceed, proceeding) = tokio::sync::oneshot::channel();
-                if reached.send(proceed).is_ok() {
-                    let _ = proceeding.await;
-                }
-            })
-        });
-        self.runtime
-            .services
-            .agent
-            .set_before_cancel_withdrawn_turns_hook(Some(hook));
-    }
-
     /// The main TCP listener. Panics for a Unix listener, where callers should
     /// use [Self::listen_address] instead.
     pub fn local_addr(&self) -> SocketAddr {
