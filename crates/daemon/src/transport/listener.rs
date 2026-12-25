@@ -1,6 +1,8 @@
 use super::{DaemonError, file_download};
 use paseo_core::{ListenTarget, parse_listen_string, split_listen};
 use std::{io, net::SocketAddr};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -11,6 +13,8 @@ pub(super) enum Target {
     Tcp(String, u16),
     #[cfg(unix)]
     Unix(String),
+    #[cfg(windows)]
+    Pipe(String),
 }
 
 pub(super) fn parse(listen: &str) -> Result<(Target, Vec<String>), DaemonError> {
@@ -40,10 +44,14 @@ pub(super) fn parse(listen: &str) -> Result<(Target, Vec<String>), DaemonError> 
                 reason: "Unix socket listen targets are not supported on this platform".into(),
             });
         }
+        #[cfg(windows)]
+        ListenTarget::Pipe { path } => Target::Pipe(path),
+        #[cfg(not(windows))]
         ListenTarget::Pipe { .. } => {
             return Err(DaemonError::UnsupportedListen {
                 listen: listen.to_owned(),
-                reason: "Windows named pipe listen targets are not supported by paseo-rs".into(),
+                reason: "Windows named pipe listen targets are not supported on this platform"
+                    .into(),
             });
         }
     };
@@ -54,6 +62,9 @@ pub(crate) enum Listener {
     Tcp(TcpListener, SocketAddr),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener, String, SocketFile),
+    /// The end that the next client gets, and the name.
+    #[cfg(windows)]
+    Pipe(tokio::sync::Mutex<NamedPipeServer>, String),
 }
 
 #[cfg(unix)]
@@ -115,6 +126,13 @@ impl Listener {
                 let inode = path.symlink_metadata()?.ino();
                 Ok(Self::Unix(listener, published, SocketFile { path, inode }))
             }
+            #[cfg(windows)]
+            Target::Pipe(path) => {
+                let mut options = ServerOptions::new();
+                // Another daemon may listen there.
+                let server = options.first_pipe_instance(true).create(&path)?;
+                Ok(Self::Pipe(server.into(), path))
+            }
         }
     }
 
@@ -123,6 +141,8 @@ impl Listener {
             Self::Tcp(_, address) => (address.to_string(), Some(*address)),
             #[cfg(unix)]
             Self::Unix(_, published, _guard) => (published.clone(), None),
+            #[cfg(windows)]
+            Self::Pipe(_, path) => (path.clone(), None),
         }
     }
 
@@ -135,6 +155,17 @@ impl Listener {
             }
             #[cfg(unix)]
             Self::Unix(listener, ..) => Ok(Incoming::Unix(listener.accept().await?.0)),
+            #[cfg(windows)]
+            Self::Pipe(server, path) => {
+                let mut server = server.lock().await;
+                if let Err(error) = server.connect().await {
+                    // The client has left already. The next one can come.
+                    let _ = server.disconnect();
+                    return Err(error);
+                }
+                let next = ServerOptions::new().create(path)?;
+                Ok(Incoming::Pipe(std::mem::replace(&mut *server, next)))
+            }
         }
     }
 }
@@ -143,6 +174,8 @@ pub(crate) enum Incoming {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    Pipe(NamedPipeServer),
 }
 
 pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -165,6 +198,12 @@ impl Incoming {
             #[cfg(unix)]
             Self::Unix(stream) => Some(Box::new(
                 file_download::route(stream.into_split(), services, None, false)
+                    .await
+                    .ok()??,
+            )),
+            #[cfg(windows)]
+            Self::Pipe(stream) => Some(Box::new(
+                file_download::route(tokio::io::split(stream), services, None, false)
                     .await
                     .ok()??,
             )),

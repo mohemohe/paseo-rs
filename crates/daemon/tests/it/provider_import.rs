@@ -123,6 +123,26 @@ fn requests(home: &Path, method: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Changes the provider options that agent `id` is stored with.
+fn edit_options(home: &Path, id: &Value, edit: impl Fn(&mut Value)) {
+    let name = format!("{}.json", id.as_str().unwrap());
+    let mut pending = vec![home.join("agents")];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path).unwrap().flatten() {
+            if entry.path().is_dir() {
+                pending.push(entry.path());
+            } else if entry.file_name() == name.as_str() {
+                let record = fs::read_to_string(entry.path()).unwrap();
+                let mut record: Value = serde_json::from_str(&record).unwrap();
+                edit(&mut record["config"]["providerOptions"]);
+                fs::write(entry.path(), record.to_string()).unwrap();
+                return;
+            }
+        }
+    }
+    panic!("no stored agent");
+}
+
 async fn list(client: &mut Client) -> Value {
     client
         .request(
@@ -208,6 +228,10 @@ async fn codex_session_imports_with_its_history_and_resumes_after_a_restart() {
         if resumes == 2 {
             drop(client);
             daemon.shutdown().await.unwrap();
+            // Options an old version stored.
+            edit_options(home.path(), id, |options| {
+                options["fast_mode"] = true.into()
+            });
             daemon = start(home.path()).await;
             client = Client::connect(&daemon, None).await;
         }
@@ -232,10 +256,30 @@ async fn codex_session_imports_with_its_history_and_resumes_after_a_restart() {
             }})
         );
         assert_eq!(turns[resumes - 1]["effort"], "low");
+        let tier = if resumes == 2 {
+            json!("fast")
+        } else {
+            Value::Null
+        };
+        assert_eq!(turns[resumes - 1]["serviceTier"], tier);
+        let fetch = json!({"type":"fetch_agent_request","agentId":id});
+        let agent = client.request(fetch, "fetch_agent_response").await["agent"].clone();
+        assert_eq!(agent["options"]["service_tier"], tier, "{agent}");
         assert!(turns[resumes - 1].get("sandboxPolicy").is_none());
         assert!(turns[resumes - 1].get("approvalPolicy").is_none());
     }
     assert!(requests(home.path(), "thread/start").is_empty());
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    edit_options(home.path(), id, |options| options["web_search"] = 1.into());
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let send = json!({"type":"send_agent_message_request","agentId":id,"text":"Continue"});
+    let ack = client.request(send, "send_agent_message_response").await;
+    assert_eq!(ack["accepted"], false, "{ack}");
+    let error = ack["error"].as_str().unwrap_or_default();
+    assert!(error.contains("providerOptions.web_search"), "{ack}");
     daemon.shutdown().await.unwrap();
 }
 

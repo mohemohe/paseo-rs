@@ -87,6 +87,7 @@ fn assert_no_pid_lock(home: &TempDir) {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn paseo_listen_env_overrides_config_listen() {
     let home = home_with_config(CONFIG_WITH_PIPE_LISTEN);
@@ -140,6 +141,7 @@ fn invalid_extra_listen_addresses_are_rejected_distinctly() {
     assert_no_pid_lock(&home);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn config_listen_is_used_without_overrides() {
     let home = home_with_config(CONFIG_WITH_PIPE_LISTEN);

@@ -376,6 +376,12 @@ async fn a_switch_keeps_the_conversation_and_hands_it_to_the_new_provider() {
 async fn a_conversation_goes_to_codex_and_back() {
     let mut f = Fixture::new("stream", None).await;
     f.idle_on("claude").await;
+    let extra = json!({"provider": "codex", "providerOptions": {"sandbox_mode": "none"}});
+    let reply = f.switch("refused", extra).await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("providerOptions.sandbox_mode"), "{reply}");
+    f.idle_on("claude").await;
     let extra = json!({"provider": "codex", "model": "gpt-test", "modeId": "full-access"});
     let reply = f.switch("over to you", extra).await;
     assert_eq!(reply["accepted"], true, "{reply}");

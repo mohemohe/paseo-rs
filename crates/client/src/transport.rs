@@ -130,6 +130,12 @@ pub(crate) async fn open(
                 "Unix sockets are not supported on this platform",
             ));
         }
+        DaemonTransport::Pipe { path } => {
+            let pipe = paseo_relay::connect_pipe(path).await.map_err(|e| {
+                ClientError::connect(format!("cannot connect to daemon named pipe: {e}"))
+            })?;
+            (request("ws://localhost/ws", password)?, pipe)
+        }
         DaemonTransport::Ssh {
             user,
             host,

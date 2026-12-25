@@ -736,6 +736,8 @@ async fn start_daemon_internal(
         listener::Target::Tcp(host, port) => Some((host.clone(), *port)),
         #[cfg(unix)]
         listener::Target::Unix(_) => None,
+        #[cfg(windows)]
+        listener::Target::Pipe(_) => None,
     };
     let listener = match Listener::bind(main).await {
         Ok(listener) => listener,
@@ -1738,6 +1740,8 @@ async fn run_connection(
         },
         #[cfg(unix)]
         listener::Incoming::Unix(_) => Peer::LocalIpc,
+        #[cfg(windows)]
+        listener::Incoming::Pipe(_) => Peer::LocalIpc,
     };
     let mut headers = BTreeMap::new();
     let Some(stream) = stream.websocket(&services).await else {
@@ -3082,7 +3086,10 @@ mod tests {
         }
         let (_, extras) = listener::parse("0, example:1234, example:1234").unwrap();
         assert_eq!(extras, ["example:1234"]);
+        #[cfg(not(windows))]
         assert_unsupported("pipe://paseo", "Windows named pipe listen targets");
+        #[cfg(windows)]
+        assert!(listener::parse(r"pipe://\\.\pipe\paseo").is_ok());
     }
 
     #[cfg(unix)]
@@ -3110,6 +3117,7 @@ mod tests {
                 .to_string()
                 .starts_with("invalid daemon listen target `127.0.0.1:`")
         );
+        #[cfg(not(windows))]
         assert!(
             listen_error("pipe://paseo")
                 .to_string()

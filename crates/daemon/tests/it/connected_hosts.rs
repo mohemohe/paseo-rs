@@ -313,7 +313,7 @@ async fn pipe_targets_are_rejected_on_add_outside_windows() {
             .await;
         assert_eq!(rejected["code"], "invalid_connection", "{connection}");
         assert_eq!(
-            rejected["error"], "Windows named pipe targets are not supported by paseo-rs.",
+            rejected["error"], "Windows named pipe targets are not supported on this platform.",
             "{connection}"
         );
     }
@@ -341,7 +341,7 @@ async fn pipe_targets_are_rejected_on_update_outside_windows() {
             .await;
         assert_eq!(rejected["code"], "invalid_connection", "{pipe}");
         assert_eq!(
-            rejected["error"], "Windows named pipe targets are not supported by paseo-rs.",
+            rejected["error"], "Windows named pipe targets are not supported on this platform.",
             "{pipe}"
         );
     }

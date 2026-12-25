@@ -2231,6 +2231,8 @@ fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
         paseo_client::DaemonTransport::Tcp { .. } => Some(target.transport),
         #[cfg(unix)]
         paseo_client::DaemonTransport::Unix { .. } => Some(target.transport),
+        #[cfg(windows)]
+        paseo_client::DaemonTransport::Pipe { .. } => Some(target.transport),
         _ => None,
     }
 }
@@ -2261,7 +2263,7 @@ impl std::fmt::Debug for ConnectListen {
 pub(crate) fn local_workspace_endpoint(endpoint: &str) -> bool {
     use paseo_client::DaemonTransport;
     match download_transport(endpoint) {
-        Some(DaemonTransport::Unix { .. }) => true,
+        Some(DaemonTransport::Unix { .. } | DaemonTransport::Pipe { .. }) => true,
         Some(DaemonTransport::Tcp { authority, .. }) => {
             // Only trust literal loopback addresses and the exact localhost name.
             authority == "localhost"
@@ -2600,6 +2602,14 @@ async fn download_with_config(
         #[cfg(unix)]
         DaemonTransport::Unix { socket_path } => {
             let connect = tokio::net::UnixStream::connect(socket_path);
+            let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
+                .await
+                .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
+                .map_err(|e| e.to_string())?;
+            http_download(stream, "localhost", &token, destination, size, lang).await
+        }
+        DaemonTransport::Pipe { path } => {
+            let connect = paseo_client::connect_pipe(&path);
             let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
                 .await
                 .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?

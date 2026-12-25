@@ -21,6 +21,7 @@ pub use client::{
 pub use invite::{direct_invite_link, invite_of_link, relay_invite_link};
 pub use network_tunnel::{NetworkTunnel, NetworkTunnelOpenError, NetworkTunnelStream};
 pub use paseo_protocol::FileTransferEncoding;
+pub use paseo_relay::connect_pipe;
 pub use requests::{
     ScheduleCreateOptions, SchedulePatch, agent_config_apply_request, agent_fork_context_request,
     agent_queue_promote_request, agent_queue_sync_request, agent_queue_withdraw_request,

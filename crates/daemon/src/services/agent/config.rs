@@ -103,6 +103,18 @@ pub(super) fn convert_codex_fast_mode(options: &mut ProviderOptions) -> Result<(
     Ok(())
 }
 
+/// Converts what an old version stored. What cannot be read stays, and fails the agent that
+/// starts with it.
+pub(super) fn upgrade_codex_record(record: &mut StoredAgentRecord) {
+    if let StoredOptionalNullable::Value(config) = &mut record.config
+        && let StoredOptionalNullable::Value(stored) = &mut config.provider_options
+    {
+        let mut options = stored.clone().into_iter().collect();
+        let _ = convert_codex_fast_mode(&mut options);
+        *stored = options.into_iter().collect();
+    }
+}
+
 /// Upstream `applyProviderOptionsPatch`: `null` removes a key.
 fn apply_options_patch(options: &ProviderOptions, patch: &ProviderOptions) -> ProviderOptions {
     let mut next = options.clone();

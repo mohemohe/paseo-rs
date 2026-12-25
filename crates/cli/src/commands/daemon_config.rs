@@ -235,7 +235,10 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
 // Match describeDaemonTarget for validated endpoints. Only routing values are public.
 fn restart_hint_host(host: &str) -> String {
     let host = host.trim();
-    if host.starts_with('/') || host.starts_with("~/") || host.starts_with("unix://") {
+    if ["/", "~/", "unix://", "pipe://", r"\\.\pipe\"]
+        .iter()
+        .any(|socket| host.starts_with(socket))
+    {
         return host.to_owned();
     }
     if matches!(paseo_relay::Offer::parse(host), Some(Ok(_))) {

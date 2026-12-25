@@ -640,6 +640,9 @@ async fn open_target(
         config.mode_id = optional_to_stored(mode.clone());
         record.last_mode_id = optional_string_to_stored(mode);
         record.config = StoredOptionalNullable::Value(config);
+        if provider.kind == ProviderKind::Codex {
+            config::upgrade_codex_record(&mut record);
+        }
         let session = start_non_claude_for_record(inner, &record, None, None, "create").await?;
         if let Some(session_id) = session.session_id() {
             let handle = session_handle(&provider.id, &session, session_id);

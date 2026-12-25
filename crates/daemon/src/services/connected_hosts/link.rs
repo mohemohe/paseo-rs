@@ -342,10 +342,11 @@ async fn dial_failure(process: Option<&Arc<SshProcess>>, fallback: Error) -> Err
     failure
 }
 
+#[cfg(not(windows))]
 pub(super) fn pipe_unsupported() -> Error {
     error(
         "invalid_connection",
-        "Windows named pipe targets are not supported by paseo-rs.",
+        "Windows named pipe targets are not supported on this platform.",
     )
 }
 
@@ -602,10 +603,13 @@ impl ConnectedHostsService {
                 *ssh_slot.lock().unwrap() = Some(Arc::clone(&process));
                 (stream, Some(process))
             } else if let Some(path) = &target.socket_path {
-                if target.pipe {
-                    return Err(pipe_unsupported());
-                }
-                (connect_unix(path).await?, None)
+                let stream = if target.pipe {
+                    let pipe = paseo_relay::connect_pipe(path).await;
+                    pipe.map_err(|_| offline())?
+                } else {
+                    connect_unix(path).await?
+                };
+                (stream, None)
             } else {
                 let host = request.uri().host().ok_or_else(offline)?;
                 let port = request

@@ -276,6 +276,8 @@ pub enum DaemonTransport {
     },
     /// WebSocket over a Unix socket at request path /ws.
     Unix { socket_path: PathBuf },
+    /// WebSocket over a Windows named pipe at request path /ws.
+    Pipe { path: String },
     /// WebSocket over an SSH stdio tunnel.
     Ssh {
         user: Option<String>,
@@ -302,6 +304,7 @@ impl fmt::Debug for DaemonTransport {
         f.write_str(match self {
             Self::Tcp { .. } => "Tcp",
             Self::Unix { .. } => "Unix",
+            Self::Pipe { .. } => "Pipe",
             Self::Ssh { .. } => "Ssh",
             Self::Relay(_) => "Relay",
         })
@@ -432,6 +435,20 @@ fn parse_endpoint_with_home(
                     Some(rest) => home().join(rest.trim_start_matches('/')),
                     None => PathBuf::from(path),
                 },
+            },
+            password: None,
+            invite: None,
+            local: true,
+        });
+    }
+    if input.starts_with("pipe://") || input.starts_with(r"\\.\pipe\") {
+        let path = input.strip_prefix("pipe://").unwrap_or(input);
+        if path.is_empty() {
+            return Err(invalid_endpoint());
+        }
+        return Ok(DaemonEndpoint {
+            transport: DaemonTransport::Pipe {
+                path: path.to_owned(),
             },
             password: None,
             invite: None,
@@ -612,6 +629,10 @@ pub fn endpoint_matches_published_listen(
                 (Ok(a), Ok(b)) if a == b
             )
         }
+        // Windows compares the names of pipes without case.
+        (DaemonTransport::Pipe { path: a }, DaemonTransport::Pipe { path: b }) => {
+            a.eq_ignore_ascii_case(b)
+        }
         (
             DaemonTransport::Tcp {
                 authority: a,
@@ -706,6 +727,21 @@ mod tests {
     }
 
     #[test]
+    fn named_pipes() {
+        for raw in [r"\\.\pipe\paseo", r"pipe://\\.\pipe\paseo"] {
+            let endpoint = parse_daemon_endpoint(raw).unwrap();
+            let path = r"\\.\pipe\paseo".to_owned();
+            assert_eq!(endpoint.transport, DaemonTransport::Pipe { path }, "{raw}");
+            assert!(endpoint.local, "{raw}");
+            assert_eq!(normalize_host_target(raw).unwrap(), raw);
+            let same = |listen| endpoint_matches_published_listen(&endpoint, listen);
+            assert!(same(r"\\.\pipe\Paseo"), "{raw}");
+            assert!(!same(r"\\.\pipe\other"), "{raw}");
+        }
+        assert!(parse_daemon_endpoint("pipe://").is_err());
+    }
+
+    #[test]
     fn credentials_are_decoded_and_redacted() {
         for base in ["tcp://host:42", "ws://host/custom", "ssh://deploy@host"] {
             let endpoint =
@@ -778,8 +814,7 @@ mod tests {
             "alice:secret@localhost:6767",
             "unix://",
             "~",
-            "pipe://test",
-            r"\\.\pipe\paseo",
+            "pipe://",
             r"C:\Users\socket",
             "relay://host:42/server?password=secret",
             "https://app.paseo.sh/#offer=secret",

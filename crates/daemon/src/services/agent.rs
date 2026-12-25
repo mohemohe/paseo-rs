@@ -5431,10 +5431,14 @@ async fn resume_non_claude(
             session,
             ProviderSession::OpenCode(_) | ProviderSession::OpenCode2(_)
         );
+        let codex = matches!(session, ProviderSession::Codex(_));
         tokio::task::spawn_blocking(move || {
             storage.update_with(&id, |record| {
                 if opencode {
                     create_config::upgrade_legacy_record(record);
+                }
+                if codex {
+                    config::upgrade_codex_record(record);
                 }
                 if let Some(controls) = controls.filter(|controls| !controls.is_empty()) {
                     record.controls = Some(controls);
@@ -5532,6 +5536,9 @@ async fn resume_agent_session(
         let reason = if resuming { "resume" } else { "create" };
         if resolved_provider.kind == ProviderKind::OpenCode {
             create_config::upgrade_legacy_record(&mut record);
+        }
+        if resolved_provider.kind == ProviderKind::Codex {
+            config::upgrade_codex_record(&mut record);
         }
         let session = resume_non_claude(&inner, &record, resume_session_id, reason)
             .await
@@ -7364,6 +7371,7 @@ async fn start_non_claude_for_record(
     }
     let own = config::stored_provider_options(record);
     let options = config::merged_options(provider.options.clone(), Some(&own));
+    provider_options::check(provider.kind, &options)?;
     let opened = paseo_mcp::open(inner, record, reason, provider.kind, &options).await?;
     let started = launch_non_claude(
         inner,

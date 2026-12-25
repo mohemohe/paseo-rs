@@ -56,6 +56,42 @@ pub async fn reach(host: &str, port: u16, secure: bool) -> Result<Box<dyn Io>, S
     reach_through(&proxy::ENVIRONMENT, host, port, secure).await
 }
 
+/// Connects to a named pipe of this machine.
+#[cfg(windows)]
+pub async fn connect_pipe(path: &str) -> std::io::Result<Box<dyn Io>> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    // Anything else names a file, or a pipe of another machine.
+    let prefix = path.get(..9).unwrap_or_default();
+    if !prefix.eq_ignore_ascii_case(r"\\.\pipe\") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            r"a named pipe is \\.\pipe\<name>",
+        ));
+    }
+    // The daemon has not made room for the next client yet.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        match ClientOptions::new().open(path) {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            opened => return Ok(Box::new(opened?)),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn connect_pipe(_path: &str) -> std::io::Result<Box<dyn Io>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows named pipes are not supported on this platform",
+    ))
+}
+
 async fn reach_through(
     proxies: &Proxies,
     host: &str,

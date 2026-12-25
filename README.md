@@ -17,7 +17,7 @@ The MVP vertical slice for macOS contains:
 - multi-provider support matching upstream Paseo defaults (`claude`, `codex`, `copilot`, `opencode`, `pi`, `omp` disabled by default, `antigravity`, `muse`), opt-in bundled ACP providers (`fx`, `goose`, `hermes`, `hoplite`), adding/removing catalog ACP providers via Settings → プロバイダー, and custom providers via `config.json` or `paseo-rs provider add` / `paseo-rs provider remove`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugins that register a provider or a usage source, or use Node.js built-ins or the Node-side SDK run in an embedded Node-compatible host. Plugin RPCs support subscriptions and binary results and events; the host API covers the upstream lifecycle hooks, settings, providers, usage sources, tunnel providers, React hooks and components, React Native primitives, React Query `useMutation`, AbortController/AbortSignal, and a broad Zod subset. `paseo-harness` and the upstream bundled server plugins compile and load.
 
-Not implemented: computed dynamic imports, full React/React Native parity, daemon-side TLS, and Windows named pipes.
+Not implemented: computed dynamic imports, full React/React Native parity, and daemon-side TLS.
 
 ## Dependency pins
 
@@ -292,7 +292,7 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `UNKNOWN_ERROR` includes local config path, validation and write failures and unexpected shutdown replies. `CONFIG_SAVED_RELOAD_FAILED` means the edit was saved but the reload request failed. Fix the reported error and retry `daemon reload`. An invalid file on explicit reload returns the daemon's `handler_error`.
 - `CONFIG_INVALID` (`daemon run` or local `daemon status`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
-- `LISTEN_UNSUPPORTED` (`daemon run`): Windows named pipes, or Unix sockets on platforms without Unix socket support.
+- `LISTEN_UNSUPPORTED` (`daemon run`): Windows named pipes on other platforms, or Unix sockets on platforms without Unix socket support.
 - `AGENT_RESUME_FAILED` (`agent send`): the daemon could not resume the agent. The CLI checks `errorCode: "agent_resume_failed"` first and falls back to the `Failed to resume agent:` prefix for upstream and older daemons. Other rejected sends use `SEND_FAILED`.
 - `MISSING_AGENT_ID` (`agent reload`): the id is missing or blank.
 - `AGENT_NOT_FOUND` (`agent reload`): the id, prefix or title did not match an agent.
