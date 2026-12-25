@@ -827,9 +827,23 @@ fn a_far_subagents_chat_names_the_parent_on_its_host() {
     });
     settle(&mut rt);
     assert!(texts(&rt).iter().any(|text| text == "Far parent"));
+    rt.update(|state, _| {
+        let host = json!({
+            "registrationId": "r", "serverId": "srv-a", "label": "A",
+            "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+            "status": "online", "targetDescription": "a", "lastOnlineAt": null,
+            "nextRetryAt": null, "error": null
+        });
+        state.connected_hosts = vec![serde_json::from_value(host).unwrap()];
+    });
     rt.click(&format!("{callout}-open"));
-    let view = rt.state.remote_agent.as_ref().unwrap();
-    assert!(view.is("srv-a", "agent-review"));
+    // Its host is shown, where the agent opens in its workspace.
+    assert_eq!(crate::state::displayed_host_id(&rt.state), "srv-a");
+    let link = rt.state.pending_agent_link.as_ref().unwrap();
+    assert_eq!(
+        (&*link.server_id, &*link.agent_id),
+        ("srv-a", "agent-review")
+    );
 }
 
 #[test]

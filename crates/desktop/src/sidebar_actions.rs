@@ -2043,7 +2043,17 @@ pub(crate) fn open_pr_link(state: &mut State, url: &str) {
 
 pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
     state.open_menu = None;
-    state.open_remote_agent(server, agent);
+    go_to_agent(state, server, agent);
+}
+
+/// Opens an agent of any connected host, in its workspace when that host has it.
+fn go_to_agent(state: &mut State, server_id: &str, agent_id: &str) {
+    state.pending_host_workspace = None;
+    state.pending_agent_link = Some(crate::internal_link::AgentLink {
+        server_id: server_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+    });
+    crate::internal_link::resolve(state);
 }
 
 /// A plugin's `navigation.openAgent`.
@@ -2058,15 +2068,10 @@ pub(crate) fn open_plugin_agent(state: &mut State, server_id: &str, agent_id: &s
             select_agent(state, &workspace, agent_id);
         } else {
             // It may be archived.
-            state.pending_agent_link = Some(crate::internal_link::AgentLink {
-                server_id: server_id.to_owned(),
-                agent_id: agent_id.to_owned(),
-            });
-            crate::internal_link::resolve(state);
+            go_to_agent(state, server_id, agent_id);
         }
     } else {
-        state.page = Page::Workspace;
-        state.open_remote_agent(server_id, agent_id);
+        go_to_agent(state, server_id, agent_id);
     }
     state.sync_settings_screen();
 }

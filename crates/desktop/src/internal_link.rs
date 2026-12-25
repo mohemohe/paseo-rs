@@ -77,20 +77,24 @@ pub(crate) fn resolve(state: &mut State) {
         });
         let online = connected
             .is_some_and(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online);
-        if is_manager || online {
+        let known = connected.is_some();
+        let AgentLink {
+            server_id,
+            agent_id,
+        } = link.clone();
+        // Unsaved changes would be lost with the tabs of the host shown.
+        let unsaved = (is_manager || online) && state.publish_unsaved() > 0;
+        if (is_manager || online) && !unsaved {
             // Switch to the agent's host; the workspace is selected once its directory arrives.
-            let server_id = link.server_id.clone();
             state.page = Page::Workspace;
             select_host(state, &server_id);
             return;
         }
-        if connected.is_some() {
-            // A known host that is offline falls back to the remote agent view.
-            let server_id = link.server_id.clone();
-            let agent_id = link.agent_id.clone();
+        if known || unsaved {
+            // A host that is offline, or cannot be shown now, falls back to the remote agent view.
             state.pending_agent_link = None;
             state.page = Page::Workspace;
-            crate::sidebar_actions::open_peer_link(state, &server_id, &agent_id);
+            state.open_remote_agent(&server_id, &agent_id);
             return;
         }
         // A cold launch can deliver ServerInfo before the first host directory.
@@ -123,7 +127,7 @@ pub(crate) fn resolve(state: &mut State) {
         let agent_id = link.agent_id.clone();
         state.pending_agent_link = None;
         state.page = Page::Workspace;
-        crate::sidebar_actions::open_peer_link(state, &server_id, &agent_id);
+        state.open_remote_agent(&server_id, &agent_id);
         return;
     }
     let message = match history_target(state, link) {

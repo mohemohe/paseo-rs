@@ -2171,13 +2171,46 @@ mod host_tests {
         let tabs = &rt.state.history_controls.archived_tabs;
         assert!(tabs.contains_key("archived"));
 
+        let mut peer: paseo_protocol::ConnectedHost = serde_json::from_value(serde_json::json!({
+            "registrationId": "r", "serverId": "peer", "label": "Peer",
+            "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+            "status": "offline", "targetDescription": "peer", "lastOnlineAt": null,
+            "nextRetryAt": null, "error": null
+        }))
+        .unwrap();
+        rt.state.connected_hosts = vec![peer.clone()];
         send(&mut rt, open_agent("peer", "agent-review"));
         assert_eq!(rt.state.page, Page::Workspace);
         let remote = rt.state.remote_agent.as_ref().unwrap();
-        assert_eq!(
-            (remote.server_id.as_str(), remote.agent_id.as_str()),
-            ("peer", "agent-review")
-        );
+        assert!(remote.is("peer", "agent-review"));
+
+        // So does one that is online while a file is being edited.
+        peer.status = paseo_protocol::HostStatus::Online;
+        rt.state.connected_hosts = vec![peer];
+        rt.state.close_remote_agent();
+        crate::state::file_tab::open_dirty_file(&mut rt.state, "src/main.rs");
+        send(&mut rt, open_agent("peer", "agent-review"));
+        assert!(rt.state.remote_agent.is_some());
+        assert!(rt.state.pending_agent_link.is_none());
+        assert!(rt.state.visible_error.is_none());
+        assert_eq!(crate::state::displayed_host_id(&rt.state), host);
+        rt.state.files.clear();
+
+        // A host that is online is shown instead, with the agent in its workspace.
+        let mut there = rt.state.workspaces[0].clone();
+        there.id = "ws-peer".into();
+        there.agents.truncate(1);
+        there.agents[0].id = "agent-far".into();
+        send(&mut rt, open_agent("peer", "agent-far"));
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(crate::state::displayed_host_id(&rt.state), "peer");
+        assert!(rt.state.remote_agent.is_none());
+        rt.state.workspaces = vec![there];
+        rt.state.directory_loaded = true;
+        crate::internal_link::resolve(&mut rt.state);
+        assert_eq!(rt.state.selected_workspace, "ws-peer");
+        assert_eq!(rt.state.selected_agent, "agent-far");
+        assert!(rt.state.remote_agent.is_none());
     }
 
     #[test]

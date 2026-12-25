@@ -4348,71 +4348,33 @@ fn t3_peer_links_resolve_host_and_archive() {
     };
     let remote = key("Remote title から送信");
     let archived = key("old から送信");
-    let workspace = rt.state.selected_workspace.clone();
-    let agent = rt.state.selected_agent.clone();
-    assert_ne!(agent, "agent-review");
-    rt.click(&remote);
-    assert_eq!(rt.state.selected_workspace, workspace);
-    assert_eq!(rt.state.selected_agent, agent);
-    assert!(
-        !rt.state
-            .outgoing_actions
-            .iter()
-            .any(|action| matches!(action, MockOutgoingAction::ExternalUrlRequested { .. }))
-    );
-    let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
-    assert!(!rt.accessibility_tree().nodes.iter().any(|(_, node)| {
-        node.author_id() == Some("sidebar-toast")
-            && node.label().is_some_and(|label| label.contains(message))
-    }));
-    let bridge = commands;
-    let commands: Vec<_> = bridge.try_iter().collect();
-    assert!(
-        commands.iter().any(|command| matches!(
-            command,
-            BridgeCommand::WatchRemoteAgent { server_id, agent_id }
-                if server_id == "remote" && agent_id == "agent-review"
-        )),
-        "{commands:?}"
-    );
-    let fetch = commands
-        .iter()
-        .find_map(|command| match command {
-            BridgeCommand::FetchRemoteAgent {
-                server_id,
-                agent_id,
-                before,
-                ..
-            } => Some((server_id, agent_id, before)),
-            _ => None,
-        })
-        .expect("remote agent fetch");
-    assert_eq!(fetch.0.as_str(), "remote");
-    assert_eq!(fetch.1.as_str(), "agent-review");
-    assert!(fetch.2.is_none());
-    assert!(rt.find("remote-agent-view").is_some());
-    assert!(bridge.try_recv().is_err());
-    rt.state.close_remote_agent();
-    rt.frame(0.016);
-    assert!(matches!(
-        bridge.try_recv(),
-        Ok(BridgeCommand::UnwatchRemoteAgent { .. })
-    ));
-    // Leaving the remote view returns the composer to the local agent, whose catalogue key
-    // differs from the remote host's, so it revalidates the local provider catalogue.
-    assert!(matches!(
-        bridge.try_recv(),
-        Ok(BridgeCommand::FetchProviders { .. })
-    ));
-    assert!(bridge.try_recv().is_err());
     rt.click(&archived);
     assert!(matches!(
-        bridge.try_recv(),
+        commands.try_recv(),
         Ok(BridgeCommand::FetchArchivedTimeline { agent_id, .. }) if agent_id == "old"
     ));
-    assert!(bridge.try_recv().is_err());
+    assert!(commands.try_recv().is_err());
     assert!(rt.find("archived-agent-indicator").is_some());
     assert!(rt.find("composer-box").is_none());
+
+    // An agent of another host opens in its workspace, with that host shown.
+    rt.update(|state, _| {
+        let workspace = state.selected_workspace.clone();
+        crate::state::select_agent(state, &workspace, "agent-claude");
+    });
+    rt.frame(0.016);
+    rt.click(&remote);
+    assert_eq!(crate::state::displayed_host_id(&rt.state), "remote");
+    let link = rt.state.pending_agent_link.as_ref().unwrap();
+    assert_eq!(
+        (&*link.server_id, &*link.agent_id),
+        ("remote", "agent-review")
+    );
+    assert!(commands.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::SelectHost { server_id, .. } if server_id == "remote"
+    )));
+    assert!(rt.state.remote_agent.is_none());
 }
 
 #[test]
@@ -4669,14 +4631,9 @@ fn remote_peer_link_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>)
     (state, commands)
 }
 
-fn peer_link_key(rt: &Runtime<State>, label: &str) -> String {
-    rt.accessibility_tree()
-        .nodes
-        .iter()
-        .find(|(_, node)| node.label() == Some(label))
-        .and_then(|(_, node)| node.author_id())
-        .unwrap()
-        .to_owned()
+fn show_remote_agent(rt: &mut Runtime<State>) {
+    rt.update(|state, _| state.open_remote_agent("remote", "agent-review"));
+    rt.frame(0.016);
 }
 
 fn remote_entry(id: &str, seq: u64, body: &str) -> crate::state::TimelineEntry {
@@ -4743,12 +4700,12 @@ fn a_prompt_names_its_author_on_a_shared_host() {
 }
 
 #[test]
-fn remote_peer_link_fetches_remote_agent_without_toast() {
+fn a_remote_agent_is_fetched_without_a_toast() {
     let (state, commands) = remote_peer_link_state();
     let selected_workspace = state.selected_workspace.clone();
     let selected_agent = state.selected_agent.clone();
     let mut rt = runtime(state);
-    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    show_remote_agent(&mut rt);
     let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
     assert!(!rt.accessibility_tree().nodes.iter().any(|(_, node)| {
         node.author_id() == Some("sidebar-toast")
@@ -4782,7 +4739,7 @@ fn remote_agent_reply_populates_read_only_view_and_loads_older() {
     let (sender, events) = std::sync::mpsc::channel();
     state.bridge_events = Some(events);
     let mut rt = runtime(state);
-    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    show_remote_agent(&mut rt);
     let fetches = remote_fetches(&commands);
     assert_eq!(fetches.len(), 1);
     let request_id = fetches[0].2;
@@ -4877,7 +4834,7 @@ fn remote_agent_stale_reply_ignored_and_error_allows_retry() {
     let (sender, events) = std::sync::mpsc::channel();
     state.bridge_events = Some(events);
     let mut rt = runtime(state);
-    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    show_remote_agent(&mut rt);
     let fetches = remote_fetches(&commands);
     assert_eq!(fetches.len(), 1);
     let request_id = fetches[0].2;
@@ -4974,7 +4931,7 @@ fn remote_agent_loading_errors_when_host_changes_and_can_retry() {
     let (sender, events) = std::sync::mpsc::channel();
     state.bridge_events = Some(events);
     let mut rt = runtime(state);
-    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    show_remote_agent(&mut rt);
     let fetches = remote_fetches(&commands);
     assert_eq!(fetches.len(), 1);
     let request_id = fetches[0].2;
@@ -5037,7 +4994,7 @@ fn remote_agent_loading_errors_when_connection_drops_and_can_retry() {
     let (sender, events) = std::sync::mpsc::channel();
     state.bridge_events = Some(events);
     let mut rt = runtime(state);
-    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    show_remote_agent(&mut rt);
     let fetches = remote_fetches(&commands);
     assert_eq!(fetches.len(), 1);
     let request_id = fetches[0].2;
