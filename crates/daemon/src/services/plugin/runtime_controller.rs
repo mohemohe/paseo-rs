@@ -545,7 +545,7 @@ impl PluginRuntimeController {
         let services = Arc::clone(&self.services);
         let handle = tokio::runtime::Handle::current();
         let settings_events = Arc::clone(&self.events);
-        let notifications = Mutex::new(super::notifications::Dispatcher::default());
+        let notifications = super::notifications::Dispatcher::default();
         let paseo_host = {
             let delivery_worker = worker.clone();
             Arc::new(super::paseo::PaseoHost::new(
@@ -583,10 +583,7 @@ impl PluginRuntimeController {
                 };
                 match event.clone() {
                     PluginHostEvent::NotificationSend { request_id, input } => {
-                        let send = notifications
-                            .lock()
-                            .expect("notification dispatcher poisoned")
-                            .dispatch(agent.clone(), plugin_id.clone(), input);
+                        let send = notifications.dispatch(agent.clone(), plugin_id.clone(), input);
                         handle.spawn(async move {
                             let _ = worker.notification_send_result(request_id, send.await);
                         });

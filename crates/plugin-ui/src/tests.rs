@@ -4903,6 +4903,49 @@ fn timeline_renderer_registration_errors() {
 }
 
 #[test]
+fn project_icon_names_the_project_it_shows() {
+    let runtime = start_synthetic(
+        r##"import { createElement as h } from "react";
+        import { ProjectIcon } from "@getpaseo/plugin/client/ui";
+        export default function contribute(client) {
+            client.addWorkspacePanel({
+                id: "icons", title: "Icons", locations: ["workspace"],
+                Component() {
+                    const project = {kind: "project", hostId: "host", id: "p"};
+                    return h("View", null,
+                        h(ProjectIcon, {project}),
+                        h(ProjectIcon, {project, size: 18, displayName: "Shown"}),
+                        h(ProjectIcon, {size: -1, displayName: " "}));
+                },
+            });
+            return function cleanup() {};
+        }"##,
+    )
+    .unwrap();
+    let tree = runtime.render_workspace_panel("icons", input()).unwrap();
+    let icons: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::ProjectIcon,
+                props,
+                ..
+            } => Some(json!(props)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        icons,
+        [
+            json!({"projectId": "p", "hostId": "host", "size": 16.0}),
+            json!({"projectId": "p", "hostId": "host", "size": 18.0, "displayName": "Shown"}),
+            json!({"projectId": "", "hostId": "", "size": 16.0}),
+        ]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn provider_icon_exports_defaults_and_explicit_props_and_warns_once() {
     let runtime = start_synthetic(
         r##"import { createElement as h } from "react";

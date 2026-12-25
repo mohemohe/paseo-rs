@@ -1,4 +1,4 @@
-//! Paseo v0.20.3 orchestration skills. Only catalog names become filesystem paths.
+//! The orchestration skills of upstream. Only catalog names become filesystem paths.
 use paseo_core::{
     config::AgentSkillSelection as Stored, read_persisted_config, save_persisted_config,
 };

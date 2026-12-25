@@ -1304,26 +1304,66 @@ pub(super) fn identity_color(key: &str) -> Color {
     hex(&format!("#{value:06x}")).unwrap_or(Color::BLACK)
 }
 
-/// Upstream's 16 pt letter avatar: a 4 pt-radius square in the project's identity colour.
-fn project_avatar(key: &str, name: &str) -> El {
-    el().size(16.0, 16.0)
-        .radius(4.0)
+/// Upstream's letter avatar: a rounded square in the project's identity colour.
+fn project_avatar(key: &str, name: &str, size: f32) -> El {
+    let font = if size == 16.0 {
+        AVATAR_TEXT
+    } else {
+        let points = (size * 0.5).round().max(9.0);
+        TextStyle::new(points, 600.0).lh((points * 4.0 / 3.0).ceil())
+    };
+    let initial = project_initial(name);
+    let initial = if initial.is_empty() { "?" } else { &initial };
+    el().size(size, size)
+        .radius((size * 0.25).round())
         .center()
         .fill(identity_color(key))
-        .child(
-            text(project_initial(name))
-                .font(AVATAR_TEXT)
-                .color(Color::WHITE),
-        )
+        .child(text(initial).font(font).color(Color::WHITE))
 }
 
 /// A project's uploaded icon once the displayed host sent it, else its letter avatar.
 fn project_icon(state: &State, server_id: &str, id: &str, avatar_key: &str, name: &str) -> El {
+    sized_project_icon(state, server_id, id, avatar_key, name, 16.0)
+}
+
+/// The icon of a project that a plugin refers to.
+pub(crate) fn plugin_project_icon(
+    state: &State,
+    server_id: &str,
+    id: &str,
+    name: Option<&str>,
+    size: f32,
+) -> El {
+    let known = (server_id == crate::state::displayed_host_id(state))
+        .then(|| state.projects.iter().find(|project| project.id == id))
+        .flatten();
+    let key = known.map(|project| project.view_key.clone());
+    let key = key.filter(|key| !key.is_empty()).unwrap_or_else(|| {
+        serde_json::to_string(&[server_id, id]).expect("strings are always JSON")
+    });
+    let name = name
+        .or(known.map(|project| project.name.as_str()))
+        .unwrap_or(id);
+    sized_project_icon(state, server_id, id, &key, name, size)
+}
+
+fn sized_project_icon(
+    state: &State,
+    server_id: &str,
+    id: &str,
+    avatar_key: &str,
+    name: &str,
+    size: f32,
+) -> El {
     (server_id.is_empty() || server_id == crate::state::displayed_host_id(state))
         .then(|| state.row_actions.project.icons.image(id))
         .flatten()
-        .map(|image| el().size(16., 16.).radius(4.).pixels(image.pixels()))
-        .unwrap_or_else(|| project_avatar(avatar_key, name))
+        .map(|image| {
+            el().size(size, size)
+                .radius((size * 0.25).round())
+                .pixels(image.pixels())
+        })
+        .unwrap_or_else(|| project_avatar(avatar_key, name, size))
 }
 
 fn project_block(

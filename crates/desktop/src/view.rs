@@ -33,7 +33,7 @@ mod tracks;
 mod update;
 mod workspace;
 pub(crate) mod zoom_geometry;
-pub(crate) use sidebar::{nav_row_with_icon, shortcut_chord};
+pub(crate) use sidebar::{nav_row_with_icon, plugin_project_icon, shortcut_chord};
 
 #[cfg(test)]
 pub(crate) use workspace::RING_TURN;

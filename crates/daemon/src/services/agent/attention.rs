@@ -211,10 +211,11 @@ impl AgentService {
         }
     }
 
+    /// Returns `false` if the user already looks at the agent it is about.
     pub(crate) async fn deliver_plugin_notification(
         &self,
         mut payload: PluginNotificationPayload,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let delivery = self
             .inner
             .attention
@@ -270,7 +271,7 @@ impl AgentService {
                     .await;
             }
         }
-        Ok(())
+        Ok(plan != Plan::Suppressed)
     }
 }
 

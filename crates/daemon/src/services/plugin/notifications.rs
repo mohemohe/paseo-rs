@@ -2,6 +2,7 @@
 mod validation;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use paseo_protocol::{PluginNotificationOpen, PluginNotificationPayload};
@@ -34,12 +35,12 @@ struct Scope {
 }
 
 #[derive(Default)]
-pub(super) struct Dispatcher {
+struct Limits {
     scopes: HashMap<Option<String>, Scope>,
     agent_ceiling: Bucket,
 }
 
-impl Dispatcher {
+impl Limits {
     fn admit(
         &mut self,
         agent: Option<String>,
@@ -76,29 +77,43 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// The key of a notification that nobody got may be used again.
+    fn forget(&mut self, agent: &Option<String>, key: Option<&str>) {
+        if let (Some(scope), Some(key)) = (self.scopes.get_mut(agent), key) {
+            scope.keys.remove(key);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Dispatcher(Arc<Mutex<Limits>>);
+
+impl Dispatcher {
     // Admit in host request order, then await delivery outside the supervisor loop.
     pub(super) fn dispatch(
-        &mut self,
+        &self,
         service: Option<AgentService>,
         plugin_id: String,
         raw: Value,
     ) -> impl Future<Output = Result<Value, String>> + use<> {
+        let limits = Arc::clone(&self.0);
         let prepared = validation::validate(raw).map(|input| {
             let agent = match &input.open {
                 Some(PluginNotificationOpen::Agent { agent_id }) => Some(agent_id.clone()),
                 _ => None,
             };
-            let admission = self.admit(agent, input.key.clone(), Instant::now());
-            (admission, input)
+            let mut limits = limits.lock().expect("notification limits poisoned");
+            let admission = limits.admit(agent.clone(), input.key.clone(), Instant::now());
+            (admission, agent, input)
         });
         async move {
-            let (admission, input) = prepared?;
+            let (admission, agent, input) = prepared?;
             if let Err(status) = admission {
                 return Ok(json!({ "status": status }));
             }
             let service = service.ok_or("Plugin has no daemon connection")?;
             let notification_id = uuid::Uuid::new_v4().to_string();
-            service
+            let delivered = service
                 .deliver_plugin_notification(PluginNotificationPayload {
                     subscription_id: None,
                     server_id: None,
@@ -110,8 +125,16 @@ impl Dispatcher {
                     data: input.data,
                     should_notify: false,
                 })
-                .await?;
-            Ok(json!({"status":"sent", "notificationId":notification_id}))
+                .await;
+            if delivered != Ok(true) {
+                let mut limits = limits.lock().expect("notification limits poisoned");
+                limits.forget(&agent, input.key.as_deref());
+            }
+            Ok(if delivered? {
+                json!({"status":"sent", "notificationId":notification_id})
+            } else {
+                json!({"status":"suppressed", "reason":"focused"})
+            })
         }
     }
 }
@@ -122,7 +145,7 @@ mod tests {
 
     #[test]
     fn scope_refill_and_key_expiry() {
-        let mut dispatcher = Dispatcher::default();
+        let mut dispatcher = Limits::default();
         let now = Instant::now();
         let key = Some("key".to_owned());
         dispatcher.admit(None, key.clone(), now).unwrap();
@@ -143,7 +166,7 @@ mod tests {
 
     #[test]
     fn shared_ceiling_only_charges_agent_targets() {
-        let mut dispatcher = Dispatcher::default();
+        let mut dispatcher = Limits::default();
         let now = Instant::now();
         for id in 0..60 {
             dispatcher

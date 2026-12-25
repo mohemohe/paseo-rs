@@ -559,6 +559,8 @@ pub enum HostComponentKind {
     SettingsAction,
     SettingsSwitch,
     ProviderIcon,
+    /// The icon of the project `projectId` of `hostId`.
+    ProjectIcon,
     Icon,
     ComposerPill,
     /// `Toggle`, `Select`, `Combobox` or `Action`, as its `control` prop says.

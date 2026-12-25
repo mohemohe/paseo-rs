@@ -950,6 +950,19 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             )
             .key(path.clone())
         }
+        HostComponentKind::ProjectIcon => {
+            let Some(state) = context.state else {
+                return el().size(0., 0.);
+            };
+            crate::view::plugin_project_icon(
+                state,
+                style_string(props, "hostId").unwrap_or_default(),
+                style_string(props, "projectId").unwrap_or_default(),
+                style_string(props, "displayName"),
+                style_number(props, "size").unwrap_or(16.),
+            )
+            .key(path.clone())
+        }
         HostComponentKind::Shortcut => {
             let keys = style_string(props, "action")
                 .and_then(|action| crate::plugin_shortcuts::frame_labels(plugin_id, action));
@@ -1765,7 +1778,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         element = element.role(role);
     } else {
         element = match component {
-            HostComponentKind::ProviderIcon => element.role("img"),
+            HostComponentKind::ProviderIcon | HostComponentKind::ProjectIcon => element.role("img"),
             HostComponentKind::Pressable
             | HostComponentKind::SidebarRow
             | HostComponentKind::SidebarFooterIcon

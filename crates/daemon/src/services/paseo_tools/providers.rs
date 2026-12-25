@@ -49,9 +49,10 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             concat!(
                 "List agent profiles: named provider/model/mode bundles a human configured for specific ",
                 "kinds of work. Read each profile's `notes` to pick the one that fits the task you're ",
-                "delegating, then copy its `provider`, `model`, `modeId`, `thinkingOptionId`, ",
-                "`systemPrompt` (as `settings.systemPrompt`), and `options` (as `settings.features`) ",
-                "into create_agent (there is no `profile` parameter). ",
+                "delegating, then map it into create_agent (there is no `profile` parameter): ",
+                "`provider` and `model` combined as `provider/model` go to `provider`, `modeId` to ",
+                "`settings.modeId`, `thinkingOptionId` to `settings.thinkingOptionId`, `systemPrompt` ",
+                "to `settings.systemPrompt`, and `options` to `settings.features`. ",
                 "Returns an empty list if none are configured. When host usage reporting is enabled, ",
                 "usage is keyed by report ID and matching profiles reference it in usageReportIds. ",
                 "Factor usage, exhaustion, reset times and staleness into profile choice alongside notes."
@@ -188,7 +189,9 @@ async fn execute(
         }
         "list_models" => {
             let provider = args["provider"].as_str().ok_or("provider is required")?;
-            let entry = ctx.agent()?.provider_catalog(provider, None).await?;
+            let caller = scope.resolved_caller()?;
+            let cwd = caller.as_ref().map(|caller| caller.cwd.as_str());
+            let entry = ctx.agent()?.provider_catalog(provider, cwd).await?;
             let mut models = entry.models.unwrap_or_default();
             models.retain(|model| model.is_selectable != Some(false));
             Ok(json!({"provider":provider,"models":models}))

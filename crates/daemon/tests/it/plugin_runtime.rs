@@ -648,13 +648,20 @@ async fn plugin_notification_fans_out_only_to_authorized_subscriptions_with_one_
             "open":{"type":"agent", "agentId":agent}, "data":{"count":1}
         });
         let result = notify(&mut admin, input).await;
-        let id = result["notificationId"].as_str().unwrap();
-        uuid::Uuid::parse_str(id).unwrap();
-        assert_eq!(result, json!({"status":"sent","notificationId":id}));
+        let mut id = result["notificationId"].clone();
+        if expected_winners == 0 {
+            assert_eq!(result, json!({"status":"suppressed","reason":"focused"}));
+        } else {
+            uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap();
+            assert_eq!(result, json!({"status":"sent","notificationId":id}));
+        }
         let mut seen = vec![];
         let mut winners = 0;
         for _ in 0..3 {
             let event = client.event("plugin.notification").await;
+            if id.is_null() {
+                id = event["notificationId"].clone();
+            }
             let subscription = &event["subscriptionId"];
             assert!(*subscription == muted || eligible.contains(subscription));
             assert!(!seen.contains(subscription));
@@ -675,6 +682,21 @@ async fn plugin_notification_fans_out_only_to_authorized_subscriptions_with_one_
             );
         }
         assert_eq!(winners, expected_winners);
+    }
+    // Nobody got the suppressed one, so its key is still free once the user looks elsewhere.
+    client
+        .send_session(json!({
+            "type":"client_heartbeat", "deviceType":"web", "focusedAgentId":null,
+            "lastActivityAt":"2099-01-01T09:00:00.000+0900", "appVisible":true
+        }))
+        .await;
+    subscribe_notifications(&mut client, false).await;
+    for expected in ["sent", "deduplicated"] {
+        let input = json!({
+            "title":"Hello", "body":"World", "key":"private",
+            "open":{"type":"agent", "agentId":"focused"}
+        });
+        assert_eq!(notify(&mut admin, input).await["status"], expected);
     }
     // The send RPC awaits delivery. A pong drains any earlier, unwanted frames.
     for observer in [&mut denied, &mut legacy] {

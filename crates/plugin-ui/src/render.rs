@@ -391,7 +391,8 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "SettingsRow" => HostComponentKind::SettingsRow,
         "SettingsSelect" => HostComponentKind::SettingsSelect,
         "SettingsAction" => HostComponentKind::SettingsAction,
-        "ProviderIcon" | "ProjectIcon" => HostComponentKind::ProviderIcon,
+        "ProviderIcon" => HostComponentKind::ProviderIcon,
+        "ProjectIcon" => HostComponentKind::ProjectIcon,
         "Icon" => HostComponentKind::Icon,
         "ComposerPill" => HostComponentKind::ComposerPill,
         "ComposerControl" => HostComponentKind::ComposerControl,
@@ -951,6 +952,36 @@ fn neutralize_element(
     }
     if component == HostComponentKind::WorkspaceRowBadge {
         return neutralize_row_badge(&props_object, key, instance_id, context);
+    }
+    if component == HostComponentKind::ProjectIcon {
+        let project = props_object.get(js_string!("project"), context)?;
+        for (name, member) in [("hostId", "hostId"), ("projectId", "id")] {
+            let value = match project.as_object() {
+                Some(project) => project.get(boa_engine::JsString::from(member), context)?,
+                None => JsValue::undefined(),
+            };
+            let value = value.as_string().map(|s| s.to_std_string_escaped());
+            props.insert(name.into(), Value::String(value.unwrap_or_default()));
+        }
+        let size = props_object.get(js_string!("size"), context)?.as_number();
+        let size = size.filter(|size| size.is_finite() && *size > 0.0);
+        props.insert("size".into(), Value::from(size.unwrap_or(16.0)));
+        let name = props_object.get(js_string!("displayName"), context)?;
+        if let Some(name) = name.as_string().map(|s| s.to_std_string_escaped())
+            && !name.trim().is_empty()
+        {
+            props.insert("displayName".into(), Value::String(name));
+        }
+        return Ok(NeutralNode::Element {
+            component,
+            key,
+            props,
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: None,
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        });
     }
     if component == HostComponentKind::ProviderIcon {
         let provider = props_object
