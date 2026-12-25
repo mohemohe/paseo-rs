@@ -146,6 +146,26 @@ pub(crate) fn reconcile(state: &mut State, listed: bool) {
     }
 }
 
+/// Gives up the theme of a host that is no longer registered, once the hosts are known.
+pub(crate) fn forget_removed_host(state: &mut State) {
+    let Some(stored) = &state.settings.plugin_theme_snapshot else {
+        return;
+    };
+    let server = &stored.server_id;
+    // A host that was never reached has no id yet.
+    let registered = host_id(state) == Some(server.as_str())
+        || state.connected_hosts.iter().any(|host| {
+            let id = host.server_id.as_option();
+            id.is_none_or(|id| id == server)
+        });
+    if registered {
+        return;
+    }
+    let mut themes = options(state).into_iter();
+    let next = themes.find(|theme| theme.id == stored.id && theme.server_id != *server);
+    update_settings(state, |settings| settings.plugin_theme_snapshot = next);
+}
+
 /// The palette of a contributed theme. Each is built once and kept: views borrow it for good,
 /// and a session sees only a handful.
 pub(crate) fn palette(theme: &PluginThemeContribution) -> Palette {

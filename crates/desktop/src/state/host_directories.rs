@@ -9,6 +9,8 @@ pub struct HostWorkspaceDirectory {
     pub entities: std::sync::Arc<paseo_plugin_ui::PluginEntities>,
     pub loaded: bool,
     pub machine_kind: Option<String>,
+    /// The revision of each project's icon, for the projects that can have one.
+    pub icon_revisions: BTreeMap<String, String>,
 }
 
 impl State {

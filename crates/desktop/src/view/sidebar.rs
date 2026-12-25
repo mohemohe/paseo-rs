@@ -1334,9 +1334,13 @@ pub(crate) fn plugin_project_icon(
     name: Option<&str>,
     size: f32,
 ) -> El {
-    let known = (server_id == crate::state::displayed_host_id(state))
-        .then(|| state.projects.iter().find(|project| project.id == id))
-        .flatten();
+    let projects = if server_id == crate::state::displayed_host_id(state) {
+        Some(&state.projects)
+    } else {
+        let host = state.host_directories.get(server_id);
+        host.map(|host| &host.projects)
+    };
+    let known = projects.and_then(|projects| projects.iter().find(|project| project.id == id));
     let key = known.map(|project| project.view_key.clone());
     let key = key.filter(|key| !key.is_empty()).unwrap_or_else(|| {
         serde_json::to_string(&[server_id, id]).expect("strings are always JSON")
@@ -1355,9 +1359,7 @@ fn sized_project_icon(
     name: &str,
     size: f32,
 ) -> El {
-    (server_id.is_empty() || server_id == crate::state::displayed_host_id(state))
-        .then(|| state.row_actions.project.icons.image(id))
-        .flatten()
+    crate::project_icons::image(state, server_id, id)
         .map(|image| {
             el().size(size, size)
                 .radius((size * 0.25).round())

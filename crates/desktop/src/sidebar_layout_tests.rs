@@ -168,6 +168,7 @@ fn two_host_state() -> State {
         "remote".into(),
         HostWorkspaceDirectory {
             entities: Default::default(),
+            icon_revisions: Default::default(),
             machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),
@@ -576,6 +577,7 @@ fn rows_with_the_same_workspace_id_on_two_hosts_keep_distinct_keys() {
         "remote".into(),
         HostWorkspaceDirectory {
             entities: Default::default(),
+            icon_revisions: Default::default(),
             machine_kind: None,
             workspaces: vec![Workspace {
                 id: "shared".into(),

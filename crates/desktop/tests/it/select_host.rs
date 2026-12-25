@@ -115,8 +115,8 @@ fn workspace_create_request(request_id: String, path: &Path) -> SessionInboundMe
     }))
 }
 
-pub(crate) async fn create_workspace_at(address: &str, home: &Path, directory: &str) -> String {
-    let mut client = DaemonClient::connect(
+async fn connect_to(address: &str, home: &Path) -> DaemonClient {
+    DaemonClient::connect(
         address,
         home,
         Duration::from_secs(2),
@@ -128,7 +128,11 @@ pub(crate) async fn create_workspace_at(address: &str, home: &Path, directory: &
         ),
     )
     .await
-    .expect("test client should connect");
+    .expect("test client should connect")
+}
+
+pub(crate) async fn create_workspace_at(address: &str, home: &Path, directory: &str) -> String {
+    let mut client = connect_to(address, home).await;
     let workspace_path = home.join(directory);
     std::fs::create_dir_all(&workspace_path).expect("create workspace directory");
     let request_id = new_request_id();
@@ -322,17 +326,59 @@ fn other_host_directory_updates_live_when_workspaces_change() {
                 if server_id == &remote_id && directory.loaded
         )
     });
+    // A daemon finds no icons in its own home.
+    let remote_folder = tempfile::tempdir().expect("peer project");
+    let icon = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#;
+    std::fs::write(remote_folder.path().join("favicon.svg"), icon).expect("write the project icon");
     let remote_workspace = tokio.block_on(create_workspace_at(
         &remote_address,
         remote_home.path(),
-        "live-remote",
+        remote_folder.path().to_str().expect("a UTF-8 path"),
     ));
-    wait_for_event(&handle, "peer directory update", |event| {
+    let updated = wait_for_event(&handle, "peer directory update", |event| {
         matches!(
             event,
             BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
                 if server_id == &remote_id
                     && directory.workspaces.iter().any(|workspace| workspace.id == remote_workspace)
+        )
+    });
+
+    // The icons of its projects are read without displaying it.
+    let BridgeEvent::HostWorkspaceDirectory {
+        result: Ok(directory),
+        ..
+    } = updated
+    else {
+        unreachable!()
+    };
+    let (project, _) = directory.icon_revisions.first_key_value().expect("an icon");
+    let (reply, icon) = paseo_desktop::bridge::ProjectReply::channel();
+    let icons = vec![(project.clone(), reply)];
+    let server_id = remote_id.clone();
+    let read = BridgeCommand::HostProjectIcons { server_id, icons };
+    handle.commands.send(read).expect("read the project icon");
+    let icon = icon.recv_timeout(WAIT).expect("the icon is answered");
+    assert!(icon.expect("the icon is read").is_some());
+
+    // A project without workspaces shows up as well.
+    let empty = tempfile::tempdir().expect("a project without workspaces");
+    tokio.block_on(async {
+        let mut client = connect_to(&remote_address, remote_home.path()).await;
+        let id = new_request_id();
+        let path = empty.path().to_str().expect("a UTF-8 path");
+        let request = paseo_client::project_add_request(&id, path);
+        let added = tokio::time::timeout(WAIT, client.request(request, &id)).await;
+        added.expect("adding timed out").expect("add the project");
+        client.close().await;
+    });
+    let name = empty.path().file_name().unwrap().to_str().unwrap();
+    wait_for_event(&handle, "the project without workspaces", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == &remote_id
+                    && directory.projects.iter().any(|project| project.name == name)
         )
     });
 

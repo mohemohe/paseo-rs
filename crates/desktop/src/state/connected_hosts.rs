@@ -366,6 +366,7 @@ pub(crate) fn apply_connected_hosts(
                     })
             });
             state.reconcile_schedules(false);
+            crate::plugin_themes::forget_removed_host(state);
             if let Some(id) = &state.host_management.removing
                 && !state
                     .connected_hosts

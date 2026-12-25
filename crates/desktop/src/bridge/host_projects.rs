@@ -265,18 +265,47 @@ pub(super) async fn icon(
         ProjectAction::GetIcon => false,
         ProjectAction::Rename(_) => return Err(UNEXPECTED.into()),
     };
+    let icon = read_icon(&mut client, project, connector.lang.get()).await?;
+    Ok((icon, custom))
+}
+
+async fn read_icon(
+    client: &mut DaemonClient,
+    project: &str,
+    lang: Lang,
+) -> Result<Option<String>, String> {
     let id = new_request_id();
     let request = paseo_client::project_icon_get_request(&id, project);
-    match client.request(request, &id).await.map_err(error)? {
-        ProjectIconGetResponse { payload } if payload.project_id == project => {
+    let response = client.request(request, &id).await;
+    match response.map_err(|e| connected_host_error(lang, e))? {
+        SessionOutboundMessage::ProjectIconGetResponse { payload }
+            if payload.project_id == project =>
+        {
             if let Some(message) = payload.error.as_option() {
                 return Err(message.clone());
             }
-            Ok((
-                payload.icon.as_option().map(|icon| icon.data.clone()),
-                custom,
-            ))
+            Ok(payload.icon.as_option().map(|icon| icon.data.clone()))
         }
         _ => Err(UNEXPECTED.into()),
+    }
+}
+
+/// Reads the icons over one connection. One that is not answered was not read.
+pub(super) async fn icons(
+    connector: &ComposerConnector,
+    server: &str,
+    icons: Vec<(String, ProjectIconReply)>,
+    waker: &BridgeWaker,
+) {
+    let client = host_client(connector, server).await.ok();
+    let client = client.filter(|client| client.supports_project_custom_icon());
+    let Some(mut client) = client else {
+        drop(icons);
+        waker();
+        return;
+    };
+    for (project, reply) in icons {
+        reply.send(read_icon(&mut client, &project, connector.lang.get()).await);
+        waker();
     }
 }

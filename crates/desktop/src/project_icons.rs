@@ -1,9 +1,10 @@
 use crate::bridge::{BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply};
+use crate::state::{HostWorkspaceDirectory, State, displayed_host};
 use base64::prelude::*;
 use paseo_protocol::ProjectIconSource;
 use rune::{Image, ImageCache};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::mpsc::{Receiver, Sender, TryRecvError},
 };
 
@@ -30,6 +31,49 @@ enum Entry {
     Decoding(Image),
     Ready(Image),
     Missing,
+    /// It could not be read.
+    Failed,
+}
+
+impl Entry {
+    /// Whether it became an image, and whether it still waits.
+    fn poll(&mut self, cache: &ImageCache) -> (bool, bool) {
+        if let Self::Fetching(rx) = self {
+            *self = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return (false, true),
+                Ok(Ok(Some(data))) => match BASE64_STANDARD.decode(data) {
+                    Ok(bytes) => Self::Decoding(cache.load_scaled(bytes, 16., 2.)),
+                    Err(_) => Self::Missing,
+                },
+                // A null icon is a cache hit until the effective revision changes.
+                Ok(Ok(None)) => Self::Missing,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => Self::Failed,
+            };
+        }
+        let Self::Decoding(image) = self else {
+            return (false, false);
+        };
+        if !image.is_ready() {
+            return (false, true);
+        }
+        *self = if image.error().is_none() {
+            Self::Ready(image.clone())
+        } else {
+            Self::Missing
+        };
+        (true, false)
+    }
+
+    fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Ready(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    fn waits(&self) -> bool {
+        matches!(self, Self::Fetching(_) | Self::Decoding(_))
+    }
 }
 
 #[derive(Default)]
@@ -68,45 +112,105 @@ impl Icons {
         let mut changed = false;
         let mut pending = false;
         for (_, entry) in self.entries.values_mut() {
-            if let Entry::Fetching(rx) = entry {
-                match rx.try_recv() {
-                    Err(TryRecvError::Empty) => {
-                        pending = true;
-                        continue;
-                    }
-                    Ok(Ok(Some(data))) => {
-                        *entry = match BASE64_STANDARD.decode(data) {
-                            Ok(bytes) => Entry::Decoding(cache.load_scaled(bytes, 16., 2.)),
-                            Err(_) => Entry::Missing,
-                        }
-                    }
-                    // A null icon is a cache hit until the effective revision changes.
-                    Ok(Ok(None)) => *entry = Entry::Missing,
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => *entry = Entry::Missing,
-                }
-            }
-            if let Entry::Decoding(image) = entry {
-                if image.is_ready() {
-                    *entry = if image.error().is_none() {
-                        Entry::Ready(image.clone())
-                    } else {
-                        Entry::Missing
-                    };
-                    changed = true;
-                } else {
-                    pending = true;
-                }
-            }
+            let (ready, waits) = entry.poll(cache);
+            changed |= ready;
+            pending |= waits;
         }
         (changed, pending)
     }
 
     pub(crate) fn image(&self, id: &str) -> Option<&Image> {
-        match &self.entries.get(id)?.1 {
-            Entry::Ready(image) => Some(image),
-            _ => None,
+        self.entries.get(id)?.1.image()
+    }
+
+    /// Whether the icon is still being read, or was not asked for yet.
+    fn waits(&self, id: &str) -> bool {
+        self.entries.get(id).is_none_or(|(_, entry)| entry.waits())
+    }
+}
+
+/// The icons of the hosts that are not displayed, by host and project.
+#[derive(Default)]
+pub(crate) struct HostIcons {
+    hosts: HashMap<String, HashMap<String, (String, Entry)>>,
+}
+
+impl HostIcons {
+    /// Reads the icons that changed. Those that could not be read are asked for again once
+    /// their host was offline.
+    pub(crate) fn update(
+        &mut self,
+        directories: &BTreeMap<String, HostWorkspaceDirectory>,
+        displayed: Option<&str>,
+        online: impl Fn(&str) -> bool,
+        commands: Option<&Sender<BridgeCommand>>,
+    ) {
+        self.hosts.retain(|host, _| directories.contains_key(host));
+        for (host, directory) in directories {
+            if displayed == Some(host) || directory.icon_revisions.is_empty() {
+                continue;
+            }
+            let online = online(host);
+            let icons = self.hosts.entry(host.clone()).or_default();
+            icons.retain(|id, (revision, entry)| {
+                directory.icon_revisions.get(id) == Some(revision)
+                    && (online || !matches!(entry, Entry::Failed))
+            });
+            if !online {
+                continue;
+            }
+            let mut wanted = Vec::new();
+            for (id, revision) in &directory.icon_revisions {
+                if !icons.contains_key(id) {
+                    let (reply, rx) = ProjectReply::channel();
+                    icons.insert(id.clone(), (revision.clone(), Entry::Fetching(rx)));
+                    wanted.push((id.clone(), reply));
+                }
+            }
+            if let Some(commands) = commands.filter(|_| !wanted.is_empty()) {
+                let _ = commands.send(BridgeCommand::HostProjectIcons {
+                    server_id: host.clone(),
+                    icons: wanted,
+                });
+            }
         }
     }
+
+    pub(crate) fn poll(&mut self, cache: &ImageCache) -> (bool, bool) {
+        let mut changed = false;
+        let mut pending = false;
+        for (_, entry) in self.hosts.values_mut().flat_map(HashMap::values_mut) {
+            let (ready, waits) = entry.poll(cache);
+            changed |= ready;
+            pending |= waits;
+        }
+        (changed, pending)
+    }
+
+    /// What was asked for will not be answered, so it is asked for again.
+    pub(crate) fn disconnected(&mut self) {
+        for icons in self.hosts.values_mut() {
+            icons.retain(|_, (_, entry)| !matches!(entry, Entry::Fetching(_) | Entry::Failed));
+        }
+    }
+
+    fn image(&self, host: &str, id: &str) -> Option<&Image> {
+        self.hosts.get(host)?.get(id)?.1.image()
+    }
+}
+
+/// The icon of a project of any host. One of the displayed host keeps the image it had before
+/// until its own is read.
+pub(crate) fn image<'a>(state: &'a State, server_id: &str, id: &str) -> Option<&'a Image> {
+    let project = &state.row_actions.project;
+    let displayed = displayed_host(state);
+    if server_id.is_empty() || displayed == Some(server_id) || displayed.is_none() {
+        let own = project.icons.image(id);
+        if own.is_some() || !project.icons.waits(id) {
+            return own;
+        }
+    }
+    project.host_icons.image(server_id, id)
 }
 
 fn upload(bytes: &[u8]) -> Result<ProjectIconSource, String> {
@@ -196,6 +300,73 @@ mod tests {
             }
             assert_eq!(cache.image("p").is_some(), ok);
         }
+    }
+
+    #[test]
+    fn icons_of_other_hosts_are_read_together_and_again_after_a_failure() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let (tx, rx) = std::sync::mpsc::channel();
+        let images = ImageCache::new(std::sync::Arc::new(|| {}));
+        let mut state = State::default();
+        state.active_host = Some("here".into());
+        let mut directory = HostWorkspaceDirectory::default();
+        for id in ["a", "b"] {
+            directory.icon_revisions.insert(id.into(), "1".into());
+        }
+        let mut directories = BTreeMap::from([("far".to_owned(), directory)]);
+        let mut icons = HostIcons::default();
+        let update = |icons: &mut HostIcons, directories: &_, online| {
+            icons.update(directories, Some("here"), |_| online, Some(&tx));
+            let asked = rx.try_iter().next();
+            asked.map(|command| match command {
+                BridgeCommand::HostProjectIcons { server_id, icons } => {
+                    assert_eq!(server_id, "far");
+                    icons
+                }
+                other => panic!("{other:?}"),
+            })
+        };
+        assert!(update(&mut icons, &directories, false).is_none());
+        let mut asked = update(&mut icons, &directories, true).unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(update(&mut icons, &directories, true).is_none());
+        let (id, failed) = asked.pop().unwrap();
+        assert_eq!(id, "b");
+        failed.send(Err("lost".into()));
+        asked.pop().unwrap().1.send(Ok(Some(PNG.into())));
+        icons.poll(&images);
+        if let Entry::Decoding(image) = &icons.hosts["far"]["a"].1 {
+            image.wait().unwrap();
+        }
+        icons.poll(&images);
+        assert!(icons.image("far", "a").is_some());
+        assert!(icons.image("far", "b").is_none());
+
+        // The failed one is read again once the host was away, a changed one at once.
+        assert!(update(&mut icons, &directories, true).is_none());
+        assert!(update(&mut icons, &directories, false).is_none());
+        let asked = update(&mut icons, &directories, true).unwrap();
+        assert_eq!(asked.iter().map(|(id, _)| &**id).collect::<Vec<_>>(), ["b"]);
+        let far = directories.get_mut("far").unwrap();
+        far.icon_revisions.remove("b");
+        state.row_actions.project.host_icons = icons;
+        assert!(image(&state, "far", "a").is_some());
+        assert!(image(&state, "here", "a").is_none());
+        // Its host is shown now, whose own answer is still to come.
+        crate::sidebar_rows::disconnect(&mut state);
+        state.active_host = Some("far".into());
+        assert!(image(&state, "far", "a").is_some());
+
+        let mut icons = std::mem::take(&mut state.row_actions.project.host_icons);
+        far.icon_revisions.insert("a".into(), "2".into());
+        let asked = update(&mut icons, &directories, true).unwrap();
+        assert_eq!(asked.iter().map(|(id, _)| &**id).collect::<Vec<_>>(), ["a"]);
+        // Nobody answers once the connection is gone.
+        icons.disconnected();
+        assert_eq!(update(&mut icons, &directories, true).unwrap().len(), 1);
+        directories.clear();
+        assert!(update(&mut icons, &directories, true).is_none());
+        assert!(icons.hosts.is_empty());
     }
 
     #[test]

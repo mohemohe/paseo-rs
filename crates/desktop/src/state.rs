@@ -8398,6 +8398,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
                 workspaces: state.workspaces.clone(),
                 projects: state.projects.clone(),
                 loaded: true,
+                icon_revisions: state.row_actions.project.headers.icon_revisions(),
             },
         );
     }

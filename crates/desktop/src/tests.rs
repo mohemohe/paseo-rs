@@ -8321,6 +8321,7 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
         "remote".into(),
         crate::state::HostWorkspaceDirectory {
             entities: Default::default(),
+            icon_revisions: Default::default(),
             machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),

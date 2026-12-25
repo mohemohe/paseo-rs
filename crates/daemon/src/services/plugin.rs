@@ -818,12 +818,9 @@ impl PluginService {
             let Some(source_path) = current_source_path else {
                 return;
             };
-            if self
-                .start_plugin_runtime(&plugin_id, &source_path)
-                .await
-                .is_err()
-            {
-                eprintln!("failed to start configured plugin {plugin_id}");
+            if let Err(error) = self.start_plugin_runtime(&plugin_id, &source_path).await {
+                let message = error.message;
+                eprintln!("failed to start configured plugin {plugin_id}: {message}");
             }
         }))
         .await;

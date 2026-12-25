@@ -248,6 +248,15 @@ pub struct ProjectHeaders {
 }
 
 impl ProjectHeaders {
+    /// The projects of the host that can have an icon.
+    pub(crate) fn icon_revisions(&self) -> BTreeMap<String, String> {
+        let revisions = self.revisions.iter();
+        let revisions = revisions.filter_map(|(id, (revision, _))| Some((id, revision.as_ref()?)));
+        revisions
+            .map(|(id, revision)| (id.clone(), revision.clone()))
+            .collect()
+    }
+
     /// A known project's icon revision and whether it has a custom icon.
     pub fn icon_state(&self, project_id: &str) -> Option<(Option<&str>, bool)> {
         self.revisions
@@ -256,6 +265,8 @@ impl ProjectHeaders {
     }
 }
 
+/// The data of a project's icon, if it has one, or why it could not be read.
+pub type ProjectIconReply = ProjectReply<Result<Option<String>, String>>;
 pub type HostIconResult = Result<(Option<String>, bool), String>;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1179,6 +1190,11 @@ pub enum BridgeCommand {
         action: ProjectAction,
         reply: ProjectReply<HostIconResult>,
     },
+    /// Reads the icons of projects of a host that is not displayed.
+    HostProjectIcons {
+        server_id: String,
+        icons: Vec<(String, ProjectIconReply)>,
+    },
     ProjectAction {
         project_id: String,
         action: ProjectAction,
@@ -1570,6 +1586,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::HostProjectIcon { .. } => formatter.write_str("HostProjectIcon(..)"),
+            Self::HostProjectIcons { .. } => formatter.write_str("HostProjectIcons(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             BridgeCommand::Schedule(..) => formatter.write_str("Schedule(..)"),
@@ -6974,6 +6991,7 @@ fn drain_disconnected_commands(
             }
             Ok(
                 BridgeCommand::HostProjectIcon { .. }
+                | BridgeCommand::HostProjectIcons { .. }
                 | BridgeCommand::ProjectAction { .. }
                 | BridgeCommand::Setup(_)
                 | BridgeCommand::WatchSetup(_)
@@ -10051,6 +10069,13 @@ async fn run_connected(
                                     cache.host_tasks.spawn(async move {
                                         reply.send(host_projects::icon(&connector, &server_id, &project_id, action).await);
                                         waker();
+                                    });
+                                }
+                                Ok(BridgeCommand::HostProjectIcons { server_id, icons }) => {
+                                    let connector = checkout_connector.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        host_projects::icons(&connector, &server_id, icons, &waker).await;
                                     });
                                 }
                                 Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {

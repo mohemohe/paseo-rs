@@ -1761,6 +1761,7 @@ fn sidebar_badges(state: &mut State) {
         "build".into(),
         crate::state::HostWorkspaceDirectory {
             entities: Default::default(),
+            icon_revisions: Default::default(),
             machine_kind: Some("cloud".into()),
             workspaces: vec![remote],
             projects: Vec::new(),

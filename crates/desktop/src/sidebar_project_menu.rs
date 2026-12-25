@@ -4,9 +4,9 @@ use crate::bridge::{
     BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply, RemoveProjectError, WorkspaceAction,
 };
 use crate::i18n::{tr, trf};
-use crate::project_icons::{self, Icons, Picker, Response};
+use crate::project_icons::{self, HostIcons, Icons, Picker, Response};
 use crate::sidebar_model::{ProjectGroup, workspace_host};
-use crate::state::{State, Workspace};
+use crate::state::{State, Workspace, displayed_host, host_id};
 use crate::theme::{Theme, metrics, type_scale};
 use crate::view::action_button;
 use crate::{icons, sidebar_actions, sidebar_archive, sidebar_rows};
@@ -41,6 +41,7 @@ pub(crate) struct ProjectActions {
     support: Option<Receiver<ProjectHeaders>>,
     pub(crate) headers: ProjectHeaders,
     pub(crate) icons: Icons,
+    pub(crate) host_icons: HostIcons,
     editing: Option<String>,
     input: TextEdit,
     picker: Option<(String, Picker)>,
@@ -504,6 +505,33 @@ fn confirm(s: &mut State, tx: &mut Tx) {
     }
 }
 
+fn poll_host_icons(s: &mut State, tx: &mut Tx, changed: &mut bool) {
+    if !s.live_mode {
+        return;
+    }
+    let mut icons = std::mem::take(&mut s.row_actions.project.host_icons);
+    let connected = s.is_connected();
+    let manager = host_id(s);
+    let online = |host: &str| {
+        let mut hosts = s.connected_hosts.iter();
+        connected
+            && (manager == Some(host)
+                || hosts.any(|other| {
+                    other.server_id.as_option().is_some_and(|id| id == host)
+                        && other.enabled
+                        && other.status == paseo_protocol::HostStatus::Online
+                }))
+    };
+    let commands = s.bridge_commands.as_ref();
+    icons.update(&s.host_directories, displayed_host(s), online, commands);
+    let (ready, pending) = icons.poll(&s.compose.image_cache);
+    *changed |= ready;
+    if pending {
+        tx.wake_after(WAIT);
+    }
+    s.row_actions.project.host_icons = icons;
+}
+
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let lang = s.settings.lang();
     let mut changed = s.poll_settings_icon(tx);
@@ -518,6 +546,8 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     let (ready, pending) = project.icons.poll(&s.compose.image_cache);
     changed |= ready;
+    poll_host_icons(s, tx, &mut changed);
+    let project = &mut s.row_actions.project;
     if pending {
         tx.wake_after(WAIT);
     }

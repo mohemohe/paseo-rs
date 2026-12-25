@@ -128,6 +128,44 @@ fn a_selected_theme_follows_its_plugin_and_outlives_a_restart() {
 }
 
 #[test]
+fn the_theme_of_a_host_that_was_removed_is_given_up() {
+    let mut state = State::default();
+    state.server_info.get_or_insert_default().server_id = "manager".into();
+    let hosts = |ids: &[Option<&str>]| -> Vec<paseo_protocol::ConnectedHost> {
+        let hosts = ids.iter().map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "registrationId": "r", "serverId": id, "label": "Far",
+                "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                "status": "offline", "targetDescription": "far", "lastOnlineAt": null,
+                "nextRetryAt": null, "error": null
+            }))
+            .unwrap()
+        });
+        hosts.collect()
+    };
+    for (server, connected, kept) in [
+        ("far", vec![Some("far")], true),
+        ("far", vec![None], true),
+        ("manager", vec![], true),
+        ("far", vec![Some("other")], false),
+    ] {
+        crate::state::update_settings(&mut state, |settings| {
+            settings.theme = ThemeSetting::Plugin;
+            settings.plugin_theme_id = Some("catppuccin/theme/mocha".into());
+            settings.plugin_theme_snapshot = Some(PluginThemeSnapshot {
+                id: "catppuccin/theme/mocha".into(),
+                server_id: server.into(),
+                contribution: mocha(),
+            });
+        });
+        state.connected_hosts = hosts(&connected);
+        forget_removed_host(&mut state);
+        assert_eq!(selected(&state).is_some(), kept, "{server} {connected:?}");
+    }
+    assert_eq!(state.theme_preference, ThemePreference::System);
+}
+
+#[test]
 fn settings_keep_the_theme_in_the_shape_upstream_reads() {
     let mut snapshot = PluginThemeSnapshot {
         id: "catppuccin/theme/mocha".into(),

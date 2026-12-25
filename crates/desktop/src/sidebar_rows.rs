@@ -449,7 +449,11 @@ fn mark(state: &mut State, id: &str, unread: bool, tx: &mut Tx) {
 pub(crate) fn disconnect(state: &mut State) {
     archive::disconnect(state);
     close_row_menu(state);
+    let mut icons = std::mem::take(&mut state.row_actions.project.host_icons);
     state.row_actions = Default::default();
+    // The connection also drops when another host is shown, whose icons these may be.
+    icons.disconnected();
+    state.row_actions.project.host_icons = icons;
     sidebar_labels::disconnect(state);
 }
 

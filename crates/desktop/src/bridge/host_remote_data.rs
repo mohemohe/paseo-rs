@@ -248,18 +248,20 @@ async fn run_subscription(
                 Ok(message) => message,
                 Err(_) => break,
             };
-            let SessionOutboundMessage::WorkspaceUpdate { payload } = message else {
-                continue;
-            };
-            let belongs = match *payload {
-                WorkspaceUpdateKind::Upsert {
-                    subscription_id: update_id,
-                    ..
-                }
-                | WorkspaceUpdateKind::Remove {
-                    subscription_id: update_id,
-                    ..
-                } => subscription_routes(&subscription_id, update_id.as_ref()),
+            let belongs = match message {
+                SessionOutboundMessage::WorkspaceUpdate { payload } => match *payload {
+                    WorkspaceUpdateKind::Upsert {
+                        subscription_id: update_id,
+                        ..
+                    }
+                    | WorkspaceUpdateKind::Remove {
+                        subscription_id: update_id,
+                        ..
+                    } => subscription_routes(&subscription_id, update_id.as_ref()),
+                },
+                // A project without workspaces changes without a workspace update.
+                SessionOutboundMessage::ProjectUpdate { .. } => true,
+                _ => false,
             };
             if !belongs {
                 continue;
@@ -337,6 +339,11 @@ async fn read_directory(
     // Read the other snapshots first so the workspace subscription request is the last one on
     // this connection; its response snapshot then covers anything created in between and no
     // subsequent request can discard the updates that follow.
+    if subscribe {
+        // A host without these events still sends the updates of workspaces.
+        let events = [SessionEventSubscription::ProjectUpdate];
+        let _ = client.observe_events(&events, None).await;
+    }
     let supports_project_list = client.supports_project_list();
     let listed = if supports_project_list {
         Some(project_list(lang, client).await)
@@ -364,6 +371,13 @@ async fn read_directory(
             root_path: project.root_path,
             view_key: project.view_key,
             non_git: project.non_git,
+        })
+        .collect();
+    let icon_revisions = listed
+        .iter()
+        .filter_map(|project| {
+            let revision = project.project_icon_revision.clone()?;
+            Some((project.project_id.clone(), revision))
         })
         .collect();
     let entities = host_entities(lang, server_id, &page, agents.clone(), &listed);
@@ -402,6 +416,7 @@ async fn read_directory(
             entities: entities.into(),
             loaded: true,
             machine_kind: client.server_info().machine_kind.as_value().cloned(),
+            icon_revisions,
         },
         subscription_id,
     ))
