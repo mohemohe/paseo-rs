@@ -7,8 +7,8 @@ use rune_kit::{Kit, MenuItem, context_menu};
 
 use crate::i18n::{tr, trf};
 use crate::sidebar_actions::{
-    LinkAction, LinkPath, describe_timeline_link, drain_link_copy, open_agent_link,
-    open_link_in_workspace, open_web_link, run_timeline_link,
+    LinkAction, LinkPath, describe_timeline_link, drain_link_copy, enter_link_workspace,
+    open_agent_link, open_link_in_workspace, open_web_link, run_timeline_link,
 };
 use crate::state::{Page, State};
 use crate::{file_links, icons};
@@ -20,6 +20,8 @@ pub(crate) struct LinkMenu {
     target: String,
     /// Where the link's agent runs: its relative paths start there.
     cwd: Option<PathBuf>,
+    /// The workspace of that agent.
+    workspace: Option<String>,
     point: PointerPress,
     leads_to: Destination,
 }
@@ -40,6 +42,7 @@ pub(crate) fn open(
     host: Option<String>,
     target: &str,
     cwd: Option<PathBuf>,
+    workspace: Option<String>,
     point: PointerPress,
 ) {
     let leads_to = if file_links::is_web_link(target) {
@@ -56,6 +59,7 @@ pub(crate) fn open(
         host,
         target: target.to_owned(),
         cwd,
+        workspace,
         point,
         leads_to,
     });
@@ -202,10 +206,13 @@ pub(crate) fn menu(state: &State, kit: &Kit, layer: &mut Vec<El>) -> Option<El> 
                 }
                 opens = action.opens();
                 let (host, target) = (link.host.clone(), link.target.clone());
-                let cwd = link.cwd.clone();
+                let (cwd, workspace) = (link.cwd.clone(), link.workspace.clone());
                 menu = menu.item(item(key, label, glyph).on_select_tx(
                     move |state: &mut State, tx| {
                         state.link_menu = None;
+                        if action.opens() {
+                            enter_link_workspace(state, workspace.as_deref(), &target);
+                        }
                         run_timeline_link(state, host.as_deref(), &target, cwd.as_deref(), action);
                         drain_link_copy(state, tx);
                     },

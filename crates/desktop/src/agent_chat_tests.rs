@@ -490,6 +490,104 @@ fn a_chat_without_a_composer_only_shows_the_conversation() {
 }
 
 #[test]
+fn an_archived_agents_chat_is_read_only_until_it_is_unarchived() {
+    use crate::state::{HistoryEntry, PeerLookup};
+
+    let (mut rt, sent) = panel(&[json!({"agentId": "old", "composer": {}})]);
+    let ready = |state: &mut State, _: &mut rune::Tx| {
+        state.directory_loaded = true;
+        state.server_info.get_or_insert_default().server_id = "here".into();
+    };
+    rt.update(ready);
+    settle(&mut rt);
+    assert!(sent.try_iter().any(|command| matches!(
+        command,
+        BridgeCommand::FetchPeer { server_id, agent_id } if server_id == "here" && agent_id == "old"
+    )));
+    let row = HistoryEntry {
+        archive: None,
+        has_workspace_placement: true,
+        agent_id: "old".into(),
+        title: "Old".into(),
+        workspace_id: Some("ws-plugins".into()),
+        provider: "Claude Code".into(),
+        status_label: String::new(),
+        archived: true,
+        cwd: "/repo".into(),
+        updated: "2026-12-01T00:00:00Z".into(),
+    };
+    rt.update(|state, _| {
+        let found = PeerLookup::Resolved(Some(Box::new(row)));
+        let mut peers = state.peer_senders.borrow_mut();
+        peers.insert(("here".into(), "old".into()), found);
+    });
+    settle(&mut rt);
+    let reply = sent.try_iter().find_map(|command| match command {
+        BridgeCommand::FetchArchivedTimeline { reply, .. } => Some(reply),
+        _ => None,
+    });
+    reply.unwrap().send(Ok(crate::bridge::ArchivedTimelinePage {
+        entries: vec![crate::state::TimelineEntry {
+            id: "saved".into(),
+            kind: crate::state::TimelineKind::User,
+            body: "Archived prompt".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    let tab = &rt.state.history_controls.archived_tabs["old"];
+    assert_eq!(tab.workspace_id.as_deref(), Some("ws-plugins"));
+    rt.update(|state, _| assert!(state.poll_timeline_viewport()));
+    settle(&mut rt);
+    assert!(rt.find("timeline-entry-saved").is_some());
+    let shown = rt.elements().into_iter().filter_map(|el| el.key);
+    let shown: Vec<String> = shown.collect();
+    assert!(!shown.iter().any(|key| key.ends_with("-composer")));
+    let unarchive = shown
+        .iter()
+        .find(|key| key.ends_with("archived-agent-unarchive"));
+    let (page, tab) = (rt.state.page.clone(), rt.state.active_tab.clone());
+    rt.click(unarchive.unwrap());
+    let request = sent.try_iter().find_map(|command| match command {
+        BridgeCommand::RefreshHistoryAgent {
+            request_id,
+            agent_id,
+        } if agent_id == "old" => Some(request_id),
+        _ => None,
+    });
+    let request = request.unwrap();
+    rt.update(move |state, _| {
+        let agent = crate::state::AgentSession {
+            id: "old".into(),
+            ..Default::default()
+        };
+        state.workspaces[0].agents.push(agent);
+        crate::sidebar_actions::reconcile_history_open(state, Some(&request));
+    });
+    settle(&mut rt);
+    // The chat goes on where it is.
+    assert!(rt.state.history_controls.reopening.is_none());
+    assert_eq!((&rt.state.page, &rt.state.active_tab), (&page, &tab));
+    let owner = chat(&rt, "old");
+    assert!(rt.find(&key(&owner, "composer")).is_some());
+    assert!(rt.state.history_controls.archived_tabs.is_empty());
+}
+
+#[test]
+fn a_file_link_opens_in_the_workspace_of_the_chats_agent() {
+    let (mut rt, _sent) = panel(&[json!({"agentId": "agent-counter"})]);
+    rt.update(|state, _| {
+        let workspace = "ws-plugins".to_owned();
+        let enter = crate::sidebar_actions::enter_link_workspace;
+        enter(state, Some(&workspace), "https://example.com/a.rs");
+        enter(state, Some(&workspace), "paseo://h/here/agent/a");
+        assert_eq!(state.selected_workspace, "ws-paseo");
+        enter(state, Some(&workspace), "src/lib.rs:3");
+        assert_eq!(state.selected_workspace, "ws-plugins");
+    });
+}
+
+#[test]
 fn a_subagents_chat_without_a_composer_names_its_model_and_parent() {
     let (mut rt, _sent) = panel(&[json!({"agentId": "agent-counter"})]);
     let owner = chat(&rt, "agent-counter");

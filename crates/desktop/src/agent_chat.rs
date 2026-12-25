@@ -8,11 +8,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rune::{El, Tx, col, text};
+use rune::{El, Tx, col, row, text};
 use serde_json::Value;
 
 use crate::i18n::tr;
-use crate::state::{ActiveTab, AgentSession, ComposerDraftKey, Page, State};
+use crate::internal_link::{AgentLink, history_target, load_archived};
+use crate::state::{ActiveTab, AgentSession, ComposerDraftKey, Page, PeerLookup, State};
 use crate::theme::{Theme, type_scale};
 use crate::view::{Chrome, session};
 
@@ -93,11 +94,17 @@ pub(crate) struct AgentChats {
     focus: Option<(u64, Front)>,
     /// The chats whose timelines are subscribed to.
     synced: BTreeMap<u64, Chat>,
+    /// The agents of the chats that no workspace lists, which may be archived: in the last frame,
+    /// in the current one so far, and those looked up.
+    unlisted: RefCell<BTreeSet<String>>,
+    drawing_unlisted: RefCell<BTreeSet<String>>,
+    looked_up: BTreeSet<String>,
 }
 
 impl AgentChats {
     pub fn begin(&self, chrome: Chrome) {
         self.drawing.borrow_mut().clear();
+        self.drawing_unlisted.borrow_mut().clear();
         self.place.set(Place::Aside);
         self.chrome.set(Some(chrome));
     }
@@ -106,6 +113,7 @@ impl AgentChats {
     pub fn end(&self) -> Vec<El> {
         self.chrome.set(None);
         self.shown.replace(self.drawing.take());
+        self.unlisted.replace(self.drawing_unlisted.take());
         self.layer.take()
     }
 
@@ -212,8 +220,9 @@ impl State {
 
     /// Follows the chats that came and went with the last frame.
     pub(crate) fn sync_chats(&mut self) -> bool {
+        let archived = self.sync_archived_chats();
         if !self.chats.changed() {
-            return false;
+            return archived;
         }
         self.chats.synced = self.chats.shown.borrow().clone();
         self.chats.focus = self
@@ -223,6 +232,53 @@ impl State {
             .filter(|(id, _)| self.chats.synced.contains_key(id));
         self.sync_composer_owner();
         true
+    }
+
+    /// Reads the archived agents of the chats, and forgets those that no chat or tab shows.
+    fn sync_archived_chats(&mut self) -> bool {
+        let unlisted = self.chats.unlisted.borrow().clone();
+        let looked_up = std::mem::take(&mut self.chats.looked_up);
+        for id in looked_up.difference(&unlisted) {
+            if !crate::internal_link::has_archived_tab(self, id) {
+                self.history_controls.archived_reads.remove(id);
+                self.history_controls.archived_tabs.remove(id);
+            }
+        }
+        let mut changed = false;
+        for id in &unlisted {
+            if self.history_controls.archived_tabs.contains_key(id) {
+                continue;
+            }
+            let Some(link) = self.own_agent_link(id) else {
+                continue;
+            };
+            if !looked_up.contains(id) {
+                // It may have been archived since something else asked for it.
+                let key = (link.server_id.clone(), link.agent_id.clone());
+                let mut peers = self.peer_senders.borrow_mut();
+                if !matches!(peers.get(&key), Some(PeerLookup::Pending)) {
+                    peers.remove(&key);
+                }
+            }
+            if let PeerLookup::Resolved(Some(row)) = history_target(self, &link)
+                && row.archived
+            {
+                load_archived(self, &row);
+                changed = true;
+            }
+        }
+        self.chats.looked_up = unlisted;
+        changed
+    }
+
+    /// An agent of the displayed host, once it is known which agents it lists.
+    fn own_agent_link(&self, agent_id: &str) -> Option<AgentLink> {
+        let ready = self.directory_loaded && self.saved_directory.is_none() && self.is_connected();
+        let server_id = crate::state::displayed_host(self).filter(|_| ready)?;
+        (!agent_id.is_empty()).then(|| AgentLink {
+            server_id: server_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+        })
     }
 }
 
@@ -278,21 +334,6 @@ fn chat(
         let agent = workspace.agents.iter().find(|agent| agent.id == agent_id)?;
         Some((workspace, agent))
     });
-    let Some((workspace, agent)) = found else {
-        let message = if state.directory_loaded || !state.live_mode {
-            "エージェントが見つかりません"
-        } else {
-            "読み込み中…"
-        };
-        return unavailable(tr(lang, message), t);
-    };
-    let composer = props.get("composer").map(|composer| ChatComposer {
-        plain: composer.get("controls").and_then(Value::as_str) == Some("none"),
-        placeholder: composer
-            .get("placeholder")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    });
     let place = state.chats.place.get();
     // The chat stays the same one as its tab moves to another pane.
     let steady = match place {
@@ -304,6 +345,18 @@ fn chat(
     (panel, steady.unwrap_or(path), tab, agent_id).hash(&mut hasher);
     // Workspace panes count up from zero.
     let id = hasher.finish() | 1 << 63;
+    let Some((workspace, agent)) = found else {
+        let mut unlisted = state.chats.drawing_unlisted.borrow_mut();
+        unlisted.insert(agent_id.to_owned());
+        return unlisted_chat(state, chrome, agent_id, id, t);
+    };
+    let composer = props.get("composer").map(|composer| ChatComposer {
+        plain: composer.get("controls").and_then(Value::as_str) == Some("none"),
+        placeholder: composer
+            .get("placeholder")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    });
     let mut owner = ComposerDraftKey::new(&workspace.id, &agent.id);
     owner.chat = Some(id);
     let has_composer = composer.is_some();
@@ -350,6 +403,74 @@ fn chat(
                 state.focus_composer_owner(&owner);
             }
         })
+}
+
+/// The chat of an agent that no workspace lists: an archived one, or none at all.
+fn unlisted_chat(state: &State, chrome: Chrome, agent_id: &str, id: u64, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let Some(tab) = state.history_controls.archived_tabs.get(agent_id) else {
+        let lookup = state.own_agent_link(agent_id).map(|link| {
+            let peers = state.peer_senders.borrow();
+            peers.get(&(link.server_id, link.agent_id)).cloned()
+        });
+        let found = matches!(lookup, Some(Some(PeerLookup::Resolved(Some(_)))));
+        let asking = matches!(lookup, Some(None | Some(PeerLookup::Pending)));
+        let loading = state.live_mode && !state.directory_loaded;
+        let message = if found || asking || loading {
+            "読み込み中…"
+        } else {
+            "エージェントが見つかりません"
+        };
+        return unavailable(tr(lang, message), t);
+    };
+    let mut layer = state.chats.layer.take();
+    let content = session::session_content(
+        state,
+        &tab.session,
+        t,
+        chrome,
+        &mut layer,
+        session::SessionAccess::ReadOnly,
+        Some(id),
+    );
+    state.chats.layer.replace(layer);
+    let reopening = state.history_controls.reopening.as_ref();
+    let restoring = reopening.is_some_and(|open| open.agent_id == agent_id);
+    let label = if restoring {
+        tr(lang, "アーカイブを解除中")
+    } else {
+        tr(lang, "アーカイブを解除")
+    };
+    let agent = agent_id.to_owned();
+    let unarchive = crate::view::action_button(
+        crate::view::pane_key(Some(id), "archived-agent-unarchive"),
+        label,
+        label,
+        !restoring && state.is_connected(),
+        t.surface2,
+        t.foreground,
+        move |state: &mut State, _| {
+            let Some(link) = state.own_agent_link(&agent) else {
+                return;
+            };
+            if let PeerLookup::Resolved(Some(row)) = history_target(state, &link) {
+                crate::sidebar_actions::unarchive_in_place(state, &row);
+            }
+        },
+    );
+    col().w_full().items_center().child(content).child(
+        row()
+            .key(crate::view::pane_key(Some(id), "archived-agent-indicator"))
+            .center_y()
+            .gap(12.0)
+            .py(12.0)
+            .child(
+                text(tr(lang, "このエージェントはアーカイブされています"))
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            )
+            .child(unarchive),
+    )
 }
 
 fn unavailable(message: &'static str, t: &Theme) -> El {

@@ -101,9 +101,11 @@ impl SessionPane<'_> {
         if self.remote {
             return selected;
         }
+        let archived = state.history_controls.archived_tabs.get(&self.agent.id);
+        let archived_in = archived.and_then(|tab| tab.workspace_id.as_ref());
         let holds = |workspace: &&crate::state::Workspace| {
             let mut agents = workspace.agents.iter();
-            agents.any(|agent| agent.id == self.agent.id)
+            agents.any(|agent| agent.id == self.agent.id) || archived_in == Some(&workspace.id)
         };
         selected
             .filter(holds)
@@ -1549,6 +1551,8 @@ struct Prose<'a> {
     server: Option<&'a str>,
     /// Where relative links and images are.
     cwd: &'a str,
+    /// The workspace of the agent whose reply it is.
+    workspace: Option<&'a str>,
     /// Whether it is a file, whose images may be anywhere in the workspace.
     file: bool,
     /// What the find panel looks for.
@@ -1565,6 +1569,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         source,
         server,
         cwd,
+        workspace: home,
         file,
         find: (query, active),
         streaming,
@@ -1601,6 +1606,8 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
     let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
     let link_help_cwd = link_cwd.clone();
     let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
+    let link_home = home.map(str::to_owned);
+    let menu_home = link_home.clone();
     let markdown = Markdown::new(body.to_string())
         .images(resolve)
         .highlights(highlights::assistant(&body, query, active, t, chips))
@@ -1609,6 +1616,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         .selectable(true)
         .copy_source(true)
         .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+            crate::sidebar_actions::enter_link_workspace(state, link_home.as_deref(), url);
             crate::sidebar_actions::open_timeline_link_at(
                 state,
                 link_host.as_deref(),
@@ -1617,7 +1625,8 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
             );
         })
         .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
-            crate::link_menu::open(state, menu_host.clone(), url, menu_cwd.clone(), point);
+            let (host, cwd) = (menu_host.clone(), menu_cwd.clone());
+            crate::link_menu::open(state, host, url, cwd, menu_home.clone(), point);
         })
         .link_help(move |target| {
             file_links::file_link_help_at(
@@ -1665,6 +1674,7 @@ pub(super) fn document(state: &State, key: String, source: &str, directory: &str
                 source,
                 server,
                 cwd: directory,
+                workspace: None,
                 file: true,
                 find: ("", None),
                 streaming: false,
@@ -1721,6 +1731,9 @@ fn assistant_message(
     t: &Theme,
 ) -> El {
     let references = crate::sidebar_actions::forge_references(workspace);
+    let home = workspace
+        .filter(|_| server_id.is_none())
+        .map(|w| w.id.as_str());
     let workspace = workspace.map(|w| w.path.as_str());
     let key = format!("timeline-entry-{}", entry.id);
     let lang = state.settings.lang();
@@ -1740,7 +1753,7 @@ fn assistant_message(
         (body_digest(query), active, references.clone()),
         rune_kit::math::version(&key),
         (server, cwd, images.version(reply_id)),
-        workspace,
+        (workspace, home),
         body_digest(&entry.body),
         streaming,
         footer_below,
@@ -1756,6 +1769,7 @@ fn assistant_message(
                 source: &entry.body,
                 server,
                 cwd,
+                workspace: home,
                 file: false,
                 find: (query, active),
                 streaming,
@@ -2336,6 +2350,8 @@ fn tool_row(
             || cwd.is_some_and(std::path::Path::is_dir))
     {
         let cwd = cwd.map(std::path::Path::to_owned);
+        let home = session.workspace(state).filter(|_| !session.remote);
+        let home = home.map(|workspace| workspace.id.clone());
         header.push_child(el().grow(1.0));
         header.push_child(
             el().key(format!("{key}-open-file"))
@@ -2349,6 +2365,7 @@ fn tool_row(
                 .hover_fill(t.interaction_highlight)
                 .group_opacity(0.0, 1.0)
                 .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                    crate::sidebar_actions::enter_file_workspace(state, home.as_deref());
                     crate::sidebar_actions::open_timeline_file_at(
                         state,
                         path.clone(),

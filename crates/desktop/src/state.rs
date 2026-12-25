@@ -889,6 +889,8 @@ pub(crate) struct WorkspaceRecovery {
 #[derive(Default)]
 pub(crate) struct ArchivedTab {
     pub session: AgentSession,
+    /// The workspace of the agent.
+    pub workspace_id: Option<String>,
     // Only success advances this cursor, so a retry repeats the failed read.
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
@@ -1004,6 +1006,8 @@ pub(crate) enum HistoryPhase {
 
 pub(crate) struct HistoryOpen {
     pub phase: HistoryPhase,
+    /// Set when what the user looks at shows the agent anyway.
+    pub stay: bool,
     pub has_workspace_placement: bool,
     pub request_id: String,
     pub agent_id: String,

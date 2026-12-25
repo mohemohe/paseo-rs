@@ -140,9 +140,7 @@ pub(crate) fn resolve(state: &mut State) {
 }
 
 pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry) {
-    use crate::state::{
-        AgentSession, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_workspace,
-    };
+    use crate::state::{WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_workspace};
     let agent_id = row.agent_id.clone();
     let tab = WorkspaceTab::ArchivedAgent {
         agent_id: agent_id.clone(),
@@ -176,7 +174,14 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
     };
     state.page = Page::Workspace;
     select_workspace(state, &workspace);
-    let mut session = AgentSession {
+    load_archived(state, row);
+    open_workspace_tab(state, tab);
+}
+
+/// Reads the conversation of an archived agent.
+pub(crate) fn load_archived(state: &mut State, row: &crate::state::HistoryEntry) {
+    let agent_id = row.agent_id.clone();
+    let mut session = crate::state::AgentSession {
         id: agent_id.clone(),
         title: row.title.clone(),
         provider: row.provider.clone(),
@@ -187,15 +192,24 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
         agent_id.clone(),
         crate::state::ArchivedTab {
             session,
+            workspace_id: row.workspace_id.clone(),
             ..Default::default()
         },
     );
     state.request_archived_timeline(&agent_id, None);
-    open_workspace_tab(state, tab);
+}
+
+/// Whether a tab of a workspace shows the archived agent.
+pub(crate) fn has_archived_tab(state: &State, agent_id: &str) -> bool {
+    let slot = crate::state::WorkspaceTabSlot::Other(crate::state::WorkspaceTab::ArchivedAgent {
+        agent_id: agent_id.to_owned(),
+    });
+    let mut layouts = state.workspace_tabs.values();
+    layouts.any(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&slot)))
 }
 
 // Share the sender-link cache so a cold launch can also resolve an archived agent.
-fn history_target(state: &State, link: &AgentLink) -> PeerLookup {
+pub(crate) fn history_target(state: &State, link: &AgentLink) -> PeerLookup {
     for history in [&state.history_controls.archived, &state.history] {
         if let HistoryState::Loaded(rows) = history
             && let Some(row) = rows

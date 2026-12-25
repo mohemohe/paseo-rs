@@ -935,6 +935,14 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
 }
 
 fn select_listed(state: &mut State, agent_id: &str) -> bool {
+    let restored = state.history_controls.reopening.as_ref();
+    if restored.is_some_and(|open| open.stay) {
+        let listed = state.agent_by_id(agent_id).is_some();
+        if listed {
+            state.history_controls.reopening = None;
+        }
+        return listed;
+    }
     let target = state
         .visible_workspaces()
         .find(|w| w.agents.iter().any(|a| a.id == agent_id))
@@ -945,6 +953,14 @@ fn select_listed(state: &mut State, agent_id: &str) -> bool {
     state.page = Page::Workspace;
     select_agent(state, &workspace, agent_id);
     true
+}
+
+/// Unarchives an agent where it is shown, without going to its workspace.
+pub(crate) fn unarchive_in_place(state: &mut State, entry: &HistoryEntry) {
+    restore_history_entry(state, entry);
+    if let Some(open) = &mut state.history_controls.reopening {
+        open.stay = true;
+    }
 }
 
 fn history_workspace_missing(state: &mut State) {
@@ -1020,6 +1036,7 @@ fn restore_history_agent(state: &mut State, agent_id: &str, entry: Option<&Histo
         request_id: id.clone(),
         agent_id: agent_id.into(),
         phase,
+        stay: false,
         has_workspace_placement,
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
     });
@@ -2186,6 +2203,24 @@ pub(crate) fn open_timeline_link_at(
     };
     let link = timeline_link(state, server_id, path, lines, cwd, inline_code, true);
     begin_timeline_link(state, link);
+}
+
+/// Goes to the workspace of the agent whose link is followed, if the link is to a file: a plugin's
+/// chat may show the agent anywhere (upstream `openInlineFile`).
+pub(crate) fn enter_link_workspace(state: &mut State, workspace: Option<&str>, target: &str) {
+    let to_file = !file_links::is_web_link(target)
+        && crate::internal_link::parse_agent_link(target).is_none()
+        && crate::external_links::classify(target).is_none()
+        && file_links::file_link_location(target).is_some();
+    if to_file {
+        enter_file_workspace(state, workspace);
+    }
+}
+
+pub(crate) fn enter_file_workspace(state: &mut State, workspace: Option<&str>) {
+    if let Some(workspace) = workspace.filter(|id| *id != state.selected_workspace) {
+        crate::state::select_workspace(state, workspace);
+    }
 }
 
 /// Opens a web link in a browser tab of the workspace, through the host's proxy when the address
