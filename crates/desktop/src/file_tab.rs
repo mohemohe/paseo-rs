@@ -184,6 +184,60 @@ pub(crate) struct Stamp {
     revision: Option<String>,
 }
 
+/// The line breaks of a file (upstream `FileLineSeparator`). The editor's are all `\n`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum LineBreak {
+    #[default]
+    Lf,
+    CrLf,
+    Cr,
+}
+
+impl LineBreak {
+    /// The first one of `text`.
+    fn of(text: &str) -> Self {
+        match text.find(['\r', '\n']).map(|at| &text[at..]) {
+            Some(rest) if rest.starts_with("\r\n") => Self::CrLf,
+            Some(rest) if rest.starts_with('\r') => Self::Cr,
+            _ => Self::Lf,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+            Self::Cr => "\r",
+        }
+    }
+
+    /// How large `text` of the editor is in the file.
+    fn file_size(self, text: &str) -> u64 {
+        let more = match self {
+            Self::CrLf => text.bytes().filter(|byte| *byte == b'\n').count(),
+            _ => 0,
+        };
+        (text.len() + more) as u64
+    }
+
+    /// `text` of the editor as the file has it.
+    fn file_text(self, text: &str) -> String {
+        match self {
+            Self::Lf => text.to_owned(),
+            _ => text.replace('\n', self.as_str()),
+        }
+    }
+}
+
+/// `text` of a file as the editor has it.
+fn editor_text(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
 pub(crate) enum Conflict {
     Changed(Option<Stamp>),
     Deleted,
@@ -204,8 +258,13 @@ pub(crate) struct Model {
     path: String,
     pub(crate) edit: TextEdit,
     pub(crate) vim: Vim,
-    // The last acknowledged text, never the contents of a dirty editor.
+    // The last acknowledged text, never the contents of a dirty editor. Its line breaks are the
+    // editor's.
     base: Option<(Stamp, String)>,
+    /// The size of the file on disk.
+    size: u64,
+    /// What the file breaks its lines with.
+    line_break: LineBreak,
     /// The image when the daemon classified the file as an image.
     pub(crate) image: Option<ImageState>,
     saving: Option<String>,
@@ -243,18 +302,13 @@ impl Model {
 
     // Use the disk size so a draft that grows too large can still be trimmed.
     pub(crate) fn read_only(&self) -> bool {
-        self.image.is_some()
-            || self
-                .base
-                .as_ref()
-                .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
+        self.image.is_some() || (self.base.is_some() && self.size > MAX_EDITABLE_BYTES)
     }
 
     /// The size of the file on disk, and the lines of the text shown.
     pub(crate) fn extent(&self) -> (u64, usize) {
-        let size = self.base.as_ref().map_or(0, |(_, text)| text.len());
         let lines = self.edit.text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        (size as u64, lines)
+        (self.size, lines)
     }
 
     /// The line and column of `byte`, from 1. A column is a UTF-16 unit, as upstream counts.
@@ -324,7 +378,7 @@ impl Model {
         !self.saving()
             && !self.read_only()
             && !self.reloading
-            && self.edit.text.len() as u64 <= MAX_EDITABLE_BYTES
+            && self.line_break.file_size(&self.edit.text) <= MAX_EDITABLE_BYTES
             && match &self.conflict {
                 None => !overwrite && self.dirty(),
                 Some(Conflict::Changed(Some(_))) => overwrite,
@@ -391,7 +445,7 @@ impl Model {
             FileOperation::Write {
                 cwd: self.cwd.clone(),
                 path: self.path.clone(),
-                content: self.edit.text.clone(),
+                content: self.line_break.file_text(&self.edit.text),
                 expected_modified_at: stamp.modified_at.clone(),
                 expected_revision: stamp.revision.clone(),
             },
@@ -444,7 +498,10 @@ impl Model {
         });
     }
 
-    fn load(&mut self, stamp: Stamp, text: String) {
+    fn load(&mut self, stamp: Stamp, content: String) {
+        let size = content.len() as u64;
+        let line_break = LineBreak::of(&content);
+        let text = editor_text(content);
         if !self.reloading && self.dirty() && self.edit.text != text {
             // A read may have begun while clean, or on reconnect with unsaved edits.
             self.conflict = self
@@ -452,7 +509,7 @@ impl Model {
                 .as_ref()
                 .is_some_and(|(old, _)| *old != stamp)
                 .then_some(Conflict::Changed(
-                    (text.len() as u64 <= MAX_EDITABLE_BYTES).then_some(stamp),
+                    (size <= MAX_EDITABLE_BYTES).then_some(stamp),
                 ));
             self.edited = true;
             return;
@@ -464,6 +521,7 @@ impl Model {
             self.edit.focused = focused;
         }
         self.base = Some((stamp, text));
+        (self.size, self.line_break) = (size, line_break);
         self.conflict = None;
         self.reloading = false;
         if let Some((start, end)) = self.pending_line.take() {
@@ -533,9 +591,10 @@ impl Model {
             Ok(FileReply::Written(FileWriteResult::Written {
                 modified_at,
                 revision,
-                ..
+                size,
             })) => {
                 if let Some(sent) = self.saving.take() {
+                    self.size = size;
                     // Edits made between pressing Save and the acknowledgement stay dirty.
                     self.base = Some((
                         Stamp {
@@ -1371,6 +1430,45 @@ mod tests {
         assert!(file.dirty() && !file.read_only() && !file.can_save(false));
         file.edit.text.truncate(2);
         assert!(file.can_save(false));
+    }
+
+    #[test]
+    fn edits_are_saved_with_the_line_breaks_of_the_file() {
+        for (content, saved) in [
+            ("a\r\nb\n", "a\r\nx\r\nb\r\n"),
+            ("a\rb\r", "a\rx\rb\r"),
+            ("a\nb\r\n", "a\nx\nb\n"),
+        ] {
+            let (tx, rx) = channel();
+            let mut file = Model::default();
+            let stamp = || Stamp {
+                modified_at: "now".into(),
+                revision: None,
+            };
+            file.load(stamp(), content.into());
+            assert_eq!(file.edit.text, "a\nb\n");
+            assert_eq!(file.extent(), (content.len() as u64, 3));
+            assert!(!file.dirty());
+            file.edit.set_caret(1);
+            file.edit.insert("\nx");
+            file.save(Some(&tx), false);
+            let FileOperation::Write { content, .. } = request(&rx).operation else {
+                panic!("a write");
+            };
+            assert_eq!(content, saved);
+            let size = file.line_break.file_size(&file.edit.text);
+            assert_eq!(size, saved.len() as u64);
+            file.reply(
+                Ok(FileReply::Written(FileWriteResult::Written {
+                    modified_at: "later".into(),
+                    revision: None,
+                    size: saved.len() as u64,
+                })),
+                None,
+            );
+            assert_eq!(file.extent(), (saved.len() as u64, 4));
+            assert!(!file.dirty());
+        }
     }
 
     #[test]

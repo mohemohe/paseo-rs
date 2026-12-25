@@ -115,7 +115,6 @@ fn moves() {
         ("|a\nb\nc\nd\ne\nf\ng", "\u{4}", "a\nb\nc\nd\ne\n|f\ng"),
         ("|日本 語", "w", "日本 |語"),
         ("|e\u{301}a", "l", "e\u{301}|a"),
-        ("|a\r\nb", "$j", "a\r\n|b"),
     ]);
 }
 
@@ -138,7 +137,6 @@ fn operators() {
         ("f(|a, b)", "dt)", "f(|)"),
         ("f(|a, b)", "d%", "f|, b)"),
         ("|f(a)b", "d%", "|b"),
-        ("|a\r\nb", "dd", "|b"),
         ("|foo bar", "yiwP", "fo|ofoo bar"),
         ("|a\nb", "yyp", "a\n|a\nb"),
         ("a\n|b", "yyP", "a\n|b\nb"),
@@ -152,22 +150,10 @@ fn operators() {
         ("|a\n  b", "J", "a| b"),
         ("|a\nb\nc", "3J", "a b| c"),
         ("|abc", "2rx", "x|xc"),
+        ("|abc\nd", "lr\n", "a\n|c\nd"),
+        ("|ab\nc", "vlr\n", "|\n\n\nc"),
         ("a|b", "r\n", "a\n|"),
         ("|", "x", "|"),
-    ]);
-}
-
-#[test]
-fn line_breaks_are_those_of_the_file() {
-    check(&[
-        ("|a\r\nb", "yyp", "a\r\n|a\r\nb"),
-        ("a\r\n|b", "yyp", "a\r\nb\r\n|b"),
-        ("|a\r\nb", "ddp", "b\r\n|a"),
-        ("|a\r\nb", "ox\u{1b}", "a\r\n|x\r\nb"),
-        ("a\r\n|b", "Ox\u{1b}", "a\r\n|x\r\nb"),
-        ("|abc\r\nd", "lr\n", "a\r\n|c\r\nd"),
-        ("|ab\r\nc", "vlr\n", "|\r\n\r\n\r\nc"),
-        ("|a\r\nb\r\nc", "yjGVp", "a\r\nb\r\n|a\r\nb"),
     ]);
 }
 

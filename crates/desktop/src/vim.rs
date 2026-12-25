@@ -127,7 +127,7 @@ pub(crate) struct Memory {
 
 #[derive(Clone)]
 struct Register {
-    /// Lines end with a newline, which is `\n` whatever the file's are.
+    /// Lines end with a newline.
     text: String,
     lines: bool,
 }
@@ -297,8 +297,6 @@ pub(crate) struct Vim {
     /// [`Insert::before`] of a command that may begin the insert mode.
     before: Option<(String, usize, usize)>,
     repeat: Option<Repeat>,
-    /// The file's line break, also once it has only one line.
-    line_break: Option<&'static str>,
     /// The editor as the last key left it, with its history.
     left: Option<TextEdit>,
 }
@@ -514,14 +512,13 @@ fn parse(keys: &str, visual: bool) -> Parse<(Option<usize>, Command)> {
     Ok((count, command))
 }
 
-// Positions in the text. A line break is one character, `\r\n` too.
+// Positions in the text, whose line breaks are all `\n`.
 
 fn next(text: &str, at: usize) -> usize {
     let mut chars = text[at..].char_indices().peekable();
     match chars.next() {
         None => return at,
         Some((_, '\n')) => return at + 1,
-        Some((_, '\r')) if text[at + 1..].starts_with('\n') => return at + 2,
         Some(_) => {}
     }
     // What combines with a character stays with it.
@@ -540,25 +537,12 @@ fn prev(text: &str, at: usize) -> usize {
     let mut chars = text[..at].char_indices().rev().peekable();
     while let Some((offset, c)) = chars.next() {
         let before = chars.peek().map(|(_, c)| *c);
-        let joined = match c {
-            '\n' => before == Some('\r'),
-            _ => (c.width() == Some(0) || before == Some('\u{200d}')) && before != Some('\n'),
-        };
-        if !joined {
+        let combines = c.width() == Some(0) || before == Some('\u{200d}');
+        if !combines || c == '\n' || before == Some('\n') {
             return offset;
         }
     }
     0
-}
-
-/// The first line break of `text`.
-fn line_break(text: &str) -> Option<&'static str> {
-    let newline = text.find('\n')?;
-    Some(if text[..newline].ends_with('\r') {
-        "\r\n"
-    } else {
-        "\n"
-    })
 }
 
 fn char_at(text: &str, at: usize) -> Option<char> {
@@ -571,15 +555,9 @@ fn line_start(text: &str, at: usize) -> usize {
 
 /// The end of the line, before its break.
 fn line_end(text: &str, at: usize) -> usize {
-    let Some(end) = text[at..].find('\n').map(|newline| at + newline) else {
-        return text.len();
-    };
-    let start = line_start(text, at);
-    if text[start..end].ends_with('\r') {
-        end - 1
-    } else {
-        end
-    }
+    text[at..]
+        .find('\n')
+        .map_or(text.len(), |newline| at + newline)
 }
 
 /// The start of the line after; `None` on the last.
@@ -1027,7 +1005,6 @@ impl Vim {
 
     fn sync(&mut self, edit: &TextEdit) {
         let text = &edit.text;
-        self.line_break = line_break(text).or(self.line_break);
         if self.seen != (edit.anchor, edit.focus) {
             self.column = None;
         }
@@ -1746,16 +1723,13 @@ impl Vim {
                 let cursor = self.cursor;
                 let line = line_start(text, cursor)..line_end(text, cursor);
                 let indent = text[line.start..first_non_blank(text, cursor)].to_owned();
-                let newline = self.line_break.unwrap_or("\n");
                 let (to, typed, back) = match at {
                     InsertAt::Cursor => (cursor, String::new(), 0),
                     InsertAt::After => (next(text, cursor).min(line.end), String::new(), 0),
                     InsertAt::LineStart => (first_non_blank(text, cursor), String::new(), 0),
                     InsertAt::LineEnd => (line.end, String::new(), 0),
-                    InsertAt::LineBelow => (line.end, format!("{newline}{indent}"), 0),
-                    InsertAt::LineAbove => {
-                        (line.start, format!("{indent}{newline}"), newline.len())
-                    }
+                    InsertAt::LineBelow => (line.end, format!("\n{indent}"), 0),
+                    InsertAt::LineAbove => (line.start, format!("{indent}\n"), 1),
                 };
                 edit.break_history_group();
                 edit.set_caret(to);
@@ -1771,11 +1745,7 @@ impl Vim {
                 let text = &edit.text;
                 if self.mode.visual() {
                     let range = self.selection(text, false).0;
-                    let to = match to {
-                        '\n' => self.line_break.unwrap_or("\n").to_owned(),
-                        to => to.to_string(),
-                    };
-                    let replaced = map_chars(&text[range.clone()], |_| to.clone());
+                    let replaced = map_chars(&text[range.clone()], |_| to.to_string());
                     self.mode = Mode::Normal;
                     self.cursor = range.start;
                     return replace(edit, range, &replaced);
@@ -1789,9 +1759,8 @@ impl Vim {
                 }
                 let start = self.cursor;
                 if to == '\n' {
-                    let newline = self.line_break.unwrap_or("\n");
-                    self.cursor = start + newline.len();
-                    return replace(edit, start..end, newline);
+                    self.cursor = start + 1;
+                    return replace(edit, start..end, "\n");
                 }
                 self.cursor = start + to.len_utf8() * (times - 1);
                 replace(edit, start..end, &to.to_string().repeat(times))
@@ -1910,7 +1879,7 @@ impl Vim {
         if matches!(op, Operator::Delete | Operator::Change | Operator::Yank)
             && (lines || !range.is_empty())
         {
-            let mut kept = text[range.clone()].replace("\r\n", "\n");
+            let mut kept = text[range.clone()].to_owned();
             if lines {
                 kept.push('\n');
             }
@@ -1980,11 +1949,10 @@ impl Vim {
             return false;
         };
         let text = &edit.text;
-        let newline = self.line_break.unwrap_or("\n");
-        let mut pasted = register.text.repeat(times).replace('\n', newline);
+        let mut pasted = register.text.repeat(times);
         if self.mode.visual() {
             let (range, lines) = self.selection(text, false);
-            let mut taken = text[range.clone()].replace("\r\n", "\n");
+            let mut taken = text[range.clone()].to_owned();
             if lines {
                 taken.push('\n');
             }
@@ -1996,10 +1964,10 @@ impl Vim {
             let mut start = range.start;
             if register.lines {
                 if lines {
-                    pasted.truncate(pasted.len() - newline.len());
+                    pasted.pop();
                 } else {
-                    pasted.insert_str(0, newline);
-                    start += newline.len();
+                    pasted.insert(0, '\n');
+                    start += 1;
                 }
             }
             let end = range.start + pasted.len();
@@ -2019,9 +1987,9 @@ impl Vim {
                 match next_line(text, self.cursor) {
                     Some(line) => (line, line),
                     None => {
-                        pasted.truncate(pasted.len() - newline.len());
-                        pasted.insert_str(0, newline);
-                        (text.len(), text.len() + newline.len())
+                        pasted.pop();
+                        pasted.insert(0, '\n');
+                        (text.len(), text.len() + 1)
                     }
                 }
             };
@@ -2151,7 +2119,7 @@ fn recase(op: Operator, text: &str) -> String {
 fn map_chars(text: &str, map: impl Fn(char) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(c, '\n' | '\r') {
+        if c == '\n' {
             out.push(c);
         } else {
             out.push_str(&map(c));
