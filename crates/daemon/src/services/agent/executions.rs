@@ -3,8 +3,8 @@
 use super::*;
 use paseo_core::agent_storage::AgentOwner;
 use paseo_protocol::{
-    AgentSessionConfig, AgentStatus, DaemonPermission, HubExecutionAgentStreamPayload,
-    HubExecutionAgentUpdatePayload, HubExecutionIssue,
+    AgentSessionConfig, AgentStatus, DaemonPermission, HubExecutionAgentCreateError,
+    HubExecutionAgentStreamPayload, HubExecutionAgentUpdatePayload, HubExecutionIssue,
 };
 use std::sync::Mutex as StdMutex;
 
@@ -206,15 +206,22 @@ impl AgentService {
         &self,
         owner: AgentOwner,
         mut request: AgentCreateRequest,
-    ) -> Result<(), String> {
-        Box::pin(self.complete_config(&mut request.fields.config, None, false)).await?;
+    ) -> Result<(), HubExecutionAgentCreateError> {
+        let config = &mut request.fields.config;
+        Box::pin(self.complete_config(config, None, false)).await?;
+        // The creation says why there is no such provider.
+        if let Some(provider) = resolve_provider(&self.inner, config.provider.trim()).await?
+            && provider.enabled
+        {
+            config::settle_create_options(&provider, config)?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         request.agent_id = Some(paseo_protocol::UuidString::new(&id)?);
         self.inner.executions.creating().insert(id.clone(), owner);
         let created = Box::pin(self.create_standalone(request, None)).await;
         self.inner.executions.creating().remove(&id);
         match created?.error.into_option() {
-            Some(error) => Err(error),
+            Some(error) => Err(error.into()),
             None => Ok(()),
         }
     }

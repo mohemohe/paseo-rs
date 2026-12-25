@@ -326,6 +326,25 @@ async fn an_older_hub_runs_watches_and_archives_the_agent_of_an_execution() {
         );
         assert_eq!(executions(home.path()).len(), 0);
     }
+    let mut wrong = request.clone();
+    wrong["providerOptions"] = json!({"allowedTools": ["Read", 1], "extra": true});
+    let refused = ask(&mut session, RUN, wrong).await;
+    let reasons = [
+        "Invalid input: expected string, received number",
+        "Unrecognized key: \"extra\"",
+    ];
+    let message = format!(
+        "Invalid providerOptions for 'claude': providerOptions.allowedTools[1]: {}; providerOptions: {}",
+        reasons[0], reasons[1]
+    );
+    assert_eq!(
+        refused["error"],
+        json!({"code": "provider_options_invalid", "provider": "claude", "message": message,
+        "issues": [
+            {"path": ["allowedTools", 1], "message": reasons[0]},
+            {"path": [], "message": reasons[1]},
+        ]})
+    );
 
     let mut first = request.clone();
     first["worktree"] = json!({"mode": "branch-off", "newBranch": "hub-run", "base": "main"});

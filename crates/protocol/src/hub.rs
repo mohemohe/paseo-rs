@@ -261,6 +261,22 @@ pub enum HubExecutionAgentCreateError {
     },
 }
 
+impl HubExecutionAgentCreateError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::ProviderOptionsInvalid { message, .. }
+            | Self::ToolPolicyUnsupported { message, .. }
+            | Self::CreateFailed { message } => message,
+        }
+    }
+}
+
+impl From<String> for HubExecutionAgentCreateError {
+    fn from(message: String) -> Self {
+        Self::CreateFailed { message }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubExecutionAgentCreateResponsePayload {

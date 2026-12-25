@@ -722,7 +722,7 @@ async fn rejects_self_unsupported_provider_and_invalid_settings() {
         (
             "create_agent",
             json!({"title":"Test","provider":"claude/sonnet","initialPrompt":"x","settings":{"features":{"unknown":true}}}),
-            "Unknown Claude provider option",
+            "Unrecognized key: \"unknown\"",
         ),
         (
             "create_agent",

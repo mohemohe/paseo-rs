@@ -80,8 +80,9 @@ async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let opencode = install(home.path());
-    let config =
-        json!({"version": 1, "agents": {"providers": {"opencode": {"command": [opencode]}}}});
+    let config = json!({"version": 1, "agents": {"providers": {"opencode": {
+        "command": [opencode], "options": {"auto_accept": true, "permission": "ask"},
+    }}}});
     fs::write(home.path().join("config.json"), config.to_string()).unwrap();
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
@@ -106,14 +107,29 @@ async fn auto_accept_is_offered_and_switches_while_the_agent_runs() {
     let agent = &created["agent"];
     let id = &agent["id"];
     assert_eq!(keys(&agent["controls"]), ["auto_accept"], "{created}");
-    let applied = client
-        .request(
-            json!({"type": "agent.config.apply.request", "agentId": id,
-                "config": {"options": {"auto_accept": true}}}),
-            "agent.config.apply.response",
-        )
-        .await;
-    assert_eq!(applied["accepted"], true, "{applied}");
+    for (options, error) in [
+        (
+            json!({"permission": "allow"}),
+            "providerOptions.permission: cannot change on a running session",
+        ),
+        (
+            json!({"auto_accept": "yes"}),
+            "providerOptions.auto_accept: Invalid input: expected boolean, received string",
+        ),
+    ] {
+        let request = json!({"type": "agent.config.apply.request", "agentId": id,
+            "config": {"options": options}});
+        let refused = client.request(request, "agent.config.apply.response").await;
+        assert_eq!(refused["accepted"], false, "{refused}");
+        assert!(refused.to_string().contains(error), "{refused}");
+    }
+    // The reset goes back to what the provider is configured with.
+    for auto_accept in [json!(false), Value::Null] {
+        let request = json!({"type": "agent.config.apply.request", "agentId": id,
+            "config": {"options": {"auto_accept": auto_accept, "permission": null}}});
+        let applied = client.request(request, "agent.config.apply.response").await;
+        assert_eq!(applied["accepted"], true, "{applied}");
+    }
     let sent = client
         .request(
             json!({"type": "send_agent_message_request", "agentId": id, "text": "go"}),

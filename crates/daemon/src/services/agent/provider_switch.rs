@@ -646,9 +646,8 @@ async fn open_target(
             record.persistence = StoredOptionalNullable::Value(handle);
         }
         config::store_session_controls(&mut record, &session);
-        let mut options: paseo_protocol::ProviderOptions =
-            provider.options.clone().into_iter().collect();
-        options.extend(stored_provider_options_map(&record));
+        let own = config::stored_provider_options(&record);
+        let options = config::merged_options(provider.options.clone(), Some(&own));
         return Ok(Target {
             record,
             session,
@@ -712,8 +711,8 @@ async fn restore_tools(inner: &AgentServiceInner, source: &StoredAgentRecord) {
     let Ok(Some(provider)) = resolve_provider(inner, &source.provider).await else {
         return;
     };
-    let mut options: BTreeMap<String, Value> = provider.options.into_iter().collect();
-    options.extend(stored_provider_options_map(source));
+    let own = config::stored_provider_options(source);
+    let options = config::merged_options(provider.options, Some(&own));
     if let Err(error) = paseo_mcp::open(inner, source, "refresh", provider.kind, &options).await {
         eprintln!(
             "restoring plugin tools after a provider switch failed: agent_id={} error={error}",

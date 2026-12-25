@@ -128,10 +128,7 @@ impl Run {
                 let success = created.is_ok();
                 let (agent, error) = match created {
                     Ok(agent) => (Some(Box::new(agent)), None),
-                    Err(message) => (
-                        None,
-                        Some(HubExecutionAgentCreateError::CreateFailed { message }),
-                    ),
+                    Err(error) => (None, Some(error)),
                 };
                 SessionOutboundMessage::HubExecutionAgentCreateResponse {
                     payload: Box::new(HubExecutionAgentCreateResponsePayload {
@@ -200,13 +197,13 @@ impl Run {
     async fn create(
         &self,
         request: HubExecutionAgentCreateRequest,
-    ) -> Result<AgentSnapshot, String> {
+    ) -> Result<AgentSnapshot, HubExecutionAgentCreateError> {
         const CREATION: &str = "agent creation";
         not_blank("executionId", &request.execution_id)?;
         not_blank("prompt", &request.prompt)?;
         not_blank("cwd", &request.cwd)?;
         if !Path::new(&request.cwd).is_absolute() {
-            return Err("Hub agent cwd must be absolute".to_owned());
+            return Err("Hub agent cwd must be absolute".to_owned().into());
         }
         let agents = &self.services.agent;
         let owner = self.owner(&request.execution_id);
@@ -230,7 +227,7 @@ impl Run {
                 let (provider, model) = (provider.trim(), model.trim());
                 if provider.is_empty() || model.is_empty() {
                     let error = "provider must use the <provider>/<model> format";
-                    return Err(error.to_owned());
+                    return Err(error.to_owned().into());
                 }
                 (provider.to_owned(), Some(model.to_owned()))
             }
@@ -260,7 +257,8 @@ impl Run {
             agents.create_execution(owner.clone(), create).await?;
             self.check_authority(CREATION)?;
             let record = agents.execution(&owner).await?;
-            let record = record.ok_or("The agent of the Hub execution was deleted")?;
+            let record =
+                record.ok_or_else(|| "The agent of the Hub execution was deleted".to_owned())?;
             workspace_of(&record)?;
             Ok(agents.execution_snapshot(&record).await)
         };

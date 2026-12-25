@@ -23,6 +23,7 @@ mod plugin_policy;
 mod prompt;
 mod provider_archive;
 mod provider_instances;
+mod provider_options;
 mod provider_snapshot;
 mod provider_switch;
 mod provider_work;
@@ -2271,16 +2272,8 @@ impl AgentService {
         if !resolved_provider.enabled {
             return Err(format!("Provider '{requested_provider}' is disabled"));
         }
-        let agent_config = &mut request.fields.config;
-        agent_config.provider_options = config::fold_feature_values(
-            agent_config.feature_values.take().as_ref(),
-            agent_config.provider_options.as_ref(),
-        );
-        if resolved_provider.kind == ProviderKind::Codex
-            && let Some(options) = &mut agent_config.provider_options
-        {
-            config::convert_codex_fast_mode(options)?;
-        }
+        config::settle_create_options(&resolved_provider, &mut request.fields.config)
+            .map_err(paseo_protocol::HubExecutionAgentCreateError::into_message)?;
 
         if resolved_provider.kind != ProviderKind::Claude {
             return self
@@ -2574,12 +2567,10 @@ impl AgentService {
             agent_config.mode_id = resolved_provider.default_mode_id.clone();
         }
         let stored_config = serializable_config(&agent_config)?;
-        let effective: paseo_protocol::ProviderOptions = resolved_provider
-            .options
-            .clone()
-            .into_iter()
-            .chain(agent_config.provider_options.clone().unwrap_or_default())
-            .collect();
+        let effective = config::merged_options(
+            resolved_provider.options.clone(),
+            agent_config.provider_options.as_ref(),
+        );
 
         let (mut initial_prompt, receipt) = match workspace_prompt {
             Some(prepared) => (prepared.prompt, Some(prepared.receipt)),
@@ -5547,7 +5538,8 @@ async fn resume_agent_session(
             .map_err(|error| {
                 AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)
             })?;
-        let options = stored_provider_options_map(&record);
+        let own = config::stored_provider_options(&record);
+        let options = config::merged_options(resolved_provider.options, Some(&own));
         let commands =
             spawn_session_monitor(inner, agent_id.to_owned(), session, &record, options).await;
         if commands.is_closed() {
@@ -6140,7 +6132,7 @@ fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
             request.fields.config.provider_options.as_ref(),
         )
     {
-        config::validate_claude_options(&options, false)?;
+        provider_options::check(ProviderKind::Claude, &options)?;
     }
     if request.fields.internal == Some(true) {
         return Err(
@@ -6567,7 +6559,21 @@ pub(super) fn read_provider_registry(
     let overrides = read_provider_overrides(home)?;
     let inputs: BTreeMap<String, ProviderOverrideInput> = overrides
         .iter()
-        .map(|(id, ov)| (id.clone(), override_to_input(ov)))
+        .map(|(id, ov)| {
+            let mut input = override_to_input(ov);
+            // Before the options of a provider go over those of the one that it extends.
+            if id == "codex" || ov.extends.as_deref() == Some("codex") {
+                for options in [&mut input.options, &mut input.params] {
+                    *options = options.take().map(|options| {
+                        let mut options = options.into_iter().collect();
+                        // What cannot be read stays, and fails the agent that starts with it.
+                        let _ = config::convert_codex_fast_mode(&mut options);
+                        options.into_iter().collect()
+                    });
+                }
+            }
+            (id.clone(), input)
+        })
         .collect();
     Ok(resolve_provider_registry(&inputs))
 }
@@ -7343,15 +7349,6 @@ async fn is_claude_record(inner: &AgentServiceInner, record: &StoredAgentRecord)
         .is_some_and(|p| p.kind == ProviderKind::Claude)
 }
 
-fn stored_provider_options_map(record: &StoredAgentRecord) -> paseo_protocol::ProviderOptions {
-    record
-        .config
-        .as_option()
-        .and_then(|c| c.provider_options.as_option())
-        .map(|opts| opts.clone().into_iter().collect())
-        .unwrap_or_default()
-}
-
 async fn start_non_claude_for_record(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
@@ -7365,14 +7362,8 @@ async fn start_non_claude_for_record(
     if !provider.enabled {
         return Err(format!("Provider '{}' is disabled", record.provider));
     }
-    let mut options: BTreeMap<String, Value> = provider.options.clone().into_iter().collect();
-    if let Some(cfg_opts) = record
-        .config
-        .as_option()
-        .and_then(|config| config.provider_options.as_option())
-    {
-        options.extend(cfg_opts.clone());
-    }
+    let own = config::stored_provider_options(record);
+    let options = config::merged_options(provider.options.clone(), Some(&own));
     let opened = paseo_mcp::open(inner, record, reason, provider.kind, &options).await?;
     let started = launch_non_claude(
         inner,
