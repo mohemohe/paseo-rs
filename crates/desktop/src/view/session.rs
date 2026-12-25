@@ -416,6 +416,17 @@ pub(crate) fn session_content(
     super::composer::file_drop_zone(pane, state, t)
 }
 
+/// What plugins draw at the end of a chat on another host that has no items yet.
+pub(crate) fn remote_chat_footers(
+    state: &State,
+    view: &crate::state::RemoteAgentView,
+    key: impl Fn(&str) -> String,
+    t: &Theme,
+) -> Option<El> {
+    super::plugin_pills::chat_footers(state, &view.server_id, &view.agent_id, key, t)
+        .map(super::content_width)
+}
+
 /// Permission cards for the remote view when it has no timeline rows to render through
 /// `session_content`.
 pub(crate) fn remote_permission_cards(
@@ -716,11 +727,11 @@ fn timeline_entries(
         above = Some(Shape::Prompt);
     }
     if child.is_none()
-        && !session.remote
-        && !state.history_controls.archived_tabs.contains_key(&agent.id)
+        && (session.remote || !state.history_controls.archived_tabs.contains_key(&agent.id))
     {
         entries = entries.children(super::plugin_pills::chat_footers(
             state,
+            session.server_id.or(displayed).unwrap_or_default(),
             session.agent_id,
             |key| session.key(key),
             t,

@@ -14,11 +14,13 @@ use paseo_plugin_ui::{
 use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::plugin_composers::{self, ComposerStates};
-use crate::state::{Page, ShellMenu, set_open_menu};
+use crate::state::{Page, PluginRuntimeSnapshot, ShellMenu, displayed_host, set_open_menu};
 
 /// The composer plugins draw above: its agent, and the popover open over it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerMount {
+    /// The host of an agent that is not on the displayed one.
+    pub server_id: Option<String>,
     pub workspace_id: String,
     pub agent_id: Option<String>,
     /// The plugin and its open [`ComposerSurface::ItemPopover`] or `PillPopover`.
@@ -102,6 +104,17 @@ pub(crate) struct PluginPills {
     pub(crate) hinted: Option<String>,
     /// The mount last sent to the supervisor of this connection.
     sent: std::cell::RefCell<ComposerMount>,
+    /// The mount of the open agent of another host.
+    sent_remote: std::cell::RefCell<ComposerMount>,
+}
+
+/// Whose composer pills are above.
+#[derive(Clone, Copy)]
+pub(crate) struct PillOwner<'a> {
+    /// Empty for the manager.
+    pub server: &'a str,
+    pub workspace: &'a str,
+    pub agent: &'a str,
 }
 
 impl PluginPills {
@@ -166,14 +179,41 @@ pub(crate) fn menu_icons(behavior: &ComposerPillBehavior, open: &[String]) -> Ve
     paths
 }
 
+/// Whether a plugin draws something at the chats and composers of agents.
+fn adds_to_chats(plugin: &PluginRuntimeSnapshot) -> bool {
+    !plugin.composer_pills.is_empty()
+        || !plugin.composer.items.is_empty()
+        || !plugin.composer.chat_footer_items.is_empty()
+}
+
 impl State {
+    /// The agent whose composer the main pane shows. That of another host has a workspace once
+    /// it is read.
+    pub(crate) fn pill_owner(&self) -> Option<PillOwner<'_>> {
+        let Some(view) = &self.remote_agent else {
+            return Some(PillOwner {
+                server: displayed_host(self).unwrap_or_default(),
+                workspace: &self.selected_workspace,
+                agent: &self.selected_agent,
+            });
+        };
+        Some(PillOwner {
+            server: &view.server_id,
+            workspace: view.workspace_id.as_deref()?,
+            agent: &view.agent_id,
+        })
+    }
+
     /// The open plugin pill, while its workspace and agent are still the visible ones.
     pub(crate) fn open_plugin_pill(&self) -> Option<&OpenPill> {
         self.plugin_pills.open.as_ref().filter(|open| {
-            let agent = open.agent_id.as_ref();
-            self.open_menu == Some(ShellMenu::PluginPill)
-                && open.workspace_id == self.selected_workspace
-                && agent.is_none_or(|agent| *agent == self.selected_agent)
+            let shown = match &open.agent_id {
+                None => open.workspace_id == self.selected_workspace,
+                Some(agent) => self
+                    .pill_owner()
+                    .is_some_and(|own| own.workspace == open.workspace_id && own.agent == agent),
+            };
+            shown && self.open_menu == Some(ShellMenu::PluginPill)
         })
     }
 
@@ -217,11 +257,7 @@ impl State {
         if !self.live_mode || !self.is_connected() {
             return;
         }
-        let used = self.workspace_plugins().any(|plugin| {
-            !plugin.composer_pills.is_empty()
-                || !plugin.composer.items.is_empty()
-                || !plugin.composer.chat_footer_items.is_empty()
-        });
+        let used = self.workspace_plugins().any(adds_to_chats);
         let any = |test: fn(&ComposerSnapshot) -> bool| {
             let mut plugins = self.workspace_plugins();
             plugins.any(|plugin| test(&plugin.composer))
@@ -250,16 +286,62 @@ impl State {
             chats.sort_unstable();
             chats.dedup();
             mount.chats = chats;
-            if let Some(open) = self.open_plugin_pill() {
-                let surface = Some((open.plugin_id.clone(), open.surface.clone()));
-                match self.open_pill_popover(open) {
-                    Some(true) => mount.popover = surface,
-                    Some(false) => mount.menu = surface,
-                    None => {}
-                }
+            if self.remote_agent.is_none() {
+                self.mount_open_pill(&mut mount);
             }
         }
-        let mut sent = self.plugin_pills.sent.borrow_mut();
+        self.send_mount(&self.plugin_pills.sent, mount);
+        self.sync_remote_composer();
+    }
+
+    /// The same for the open agent of another host, whose own plugins draw there.
+    fn sync_remote_composer(&self) {
+        let sent = &self.plugin_pills.sent_remote;
+        let view = self.remote_agent.as_ref();
+        let view = view.filter(|view| {
+            self.page == Page::Workspace
+                && displayed_host(self) != Some(&view.server_id)
+                && self.plugins_on(&view.server_id).any(adds_to_chats)
+        });
+        let mut mount = ComposerMount::default();
+        if let Some(view) = view
+            && let Some(workspace) = &view.workspace_id
+        {
+            mount.server_id = Some(view.server_id.clone());
+            mount.workspace_id.clone_from(workspace);
+            mount.agent_id = Some(view.agent_id.clone());
+            mount.chats = vec![view.agent_id.clone()];
+            self.mount_open_pill(&mut mount);
+        }
+        let left = sent.borrow().server_id.clone();
+        if left.is_some() && left != mount.server_id {
+            let nothing = ComposerMount {
+                server_id: left,
+                ..ComposerMount::default()
+            };
+            self.send_mount(sent, nothing);
+        }
+        if mount.server_id.is_some() {
+            self.send_mount(sent, mount);
+        } else {
+            *sent.borrow_mut() = mount;
+        }
+    }
+
+    fn mount_open_pill(&self, mount: &mut ComposerMount) {
+        let Some(open) = self.open_plugin_pill() else {
+            return;
+        };
+        let surface = Some((open.plugin_id.clone(), open.surface.clone()));
+        match self.open_pill_popover(open) {
+            Some(true) => mount.popover = surface,
+            Some(false) => mount.menu = surface,
+            None => {}
+        }
+    }
+
+    fn send_mount(&self, sent: &std::cell::RefCell<ComposerMount>, mount: ComposerMount) {
+        let mut sent = sent.borrow_mut();
         if *sent != mount
             && self.bridge_commands.as_ref().is_some_and(|commands| {
                 commands
@@ -312,12 +394,17 @@ impl State {
                 .is_some_and(|pill| pill.agent().is_none()),
             _ => false,
         };
+        let (workspace_id, agent_id) = match self.pill_owner().filter(|_| !header) {
+            Some(own) => (own.workspace.to_owned(), Some(own.agent.to_owned())),
+            None if header => (self.selected_workspace.clone(), None),
+            None => return,
+        };
         set_open_menu(self, Some(ShellMenu::PluginPill));
         self.plugin_pills.hinted = None;
         self.plugin_pills.open = Some(OpenPill {
             plugin_id: plugin_id.to_owned(),
-            workspace_id: self.selected_workspace.clone(),
-            agent_id: (!header).then(|| self.selected_agent.clone()),
+            workspace_id,
+            agent_id,
             surface,
             anchor,
         });
@@ -348,7 +435,8 @@ impl State {
                 agent_id,
                 open: true,
             } => {
-                if agent_id == self.selected_agent && workspace_id == self.selected_workspace {
+                let own = self.pill_owner();
+                if own.is_some_and(|own| own.agent == agent_id && own.workspace == workspace_id) {
                     let anchor = self.plugin_pills.pressed.clone();
                     self.show_plugin_pill(&plugin_id, surface, anchor);
                 }

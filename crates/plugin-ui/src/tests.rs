@@ -3713,7 +3713,10 @@ fn plugin_terminals_are_asked_for_once_and_fail_with_the_host_reason() {
     let publish = |terminals: Vec<String>, error: Option<&str>| {
         let entities = crate::PluginEntities {
             terminals,
-            terminals_error: error.map(str::to_owned),
+            terminal_errors: error
+                .map(|error| ("host".into(), error.into()))
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         runtime.set_entities(Arc::new(entities)).unwrap();
@@ -6320,5 +6323,15 @@ fn entity_hooks_read_the_published_directory() {
         publish(&entities),
         "Mac:online | workspace-2,workspace-1 | running/S=1,idle/S=1 | Beta | Alpha | parent | Repo | kept:true"
     );
+    let host = |label: &str, status| crate::PluginHostSummary {
+        server_id: label.to_lowercase(),
+        label: label.into(),
+        status,
+    };
+    entities.hosts = vec![host("Mac", "online"), host("Far", "connecting")];
+    let hosts = |shown: String| shown.split(" | ").next().unwrap().to_owned();
+    assert_eq!(hosts(publish(&entities)), "Mac:online,Far:connecting");
+    entities.hosts[1].status = "online";
+    assert_eq!(hosts(publish(&entities)), "Mac:online,Far:online");
     runtime.shutdown().expect("shutdown");
 }

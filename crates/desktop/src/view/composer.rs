@@ -23,6 +23,7 @@ use crate::composer::{
 };
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
+use crate::plugin_composer::PillOwner;
 use crate::state::{
     ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, set_open_menu, split_host_plugin,
 };
@@ -125,24 +126,20 @@ pub(crate) fn composer(
     let view = composer::controls_view(state);
     let creating = state.compose.creating.contains_key(&key);
     let mut column = super::content_width(col().key(keys.get("composer-area"))).gap(10.0);
-    // Upstream renders the agent tracks in the agent panel only, not on a draft or a remote
-    // agent's composer, nor in a plugin's chat.
-    if !key.is_draft()
-        && !key.is_remote()
-        && key.chat.is_none()
-        && let Some(agent) = state.selected_agent()
-        && let Some(pills) = pills_row(
-            state,
-            &agent.id,
-            PillPane {
-                id: pane,
-                focused: true,
-            },
-            t,
-            layer,
-        )
-    {
-        column.push_child(pills);
+    // Upstream renders the agent tracks in the agent panel only, not on a draft, nor in a
+    // plugin's chat.
+    if !key.is_draft() && key.chat.is_none() {
+        let pane = PillPane {
+            id: pane,
+            focused: true,
+        };
+        let pills = if key.is_remote() {
+            remote_pills(state, pane, t, layer)
+        } else {
+            let agent = state.selected_agent();
+            agent.and_then(|agent| pills_row(state, &agent.id, pane, t, layer))
+        };
+        column = column.children(pills);
     }
     if !key.is_draft()
         && let Some(track) = queue::track(state, &key, t)
@@ -657,7 +654,12 @@ fn pills_row(
     let workspace = state.selected_workspace()?;
     let mut pills = Vec::new();
     super::tracks::append(state, pane, t, layer, &mut pills);
-    super::plugin_pills::append(state, agent, pane, t, layer, &mut pills);
+    let owner = PillOwner {
+        server: crate::state::displayed_host(state).unwrap_or_default(),
+        workspace: &workspace.id,
+        agent,
+    };
+    super::plugin_pills::append(state, owner, pane, t, layer, &mut pills);
     if let Some(diff) = workspace
         .diff_stat
         .filter(|diff| diff.additions > 0 || diff.deletions > 0)
@@ -686,6 +688,21 @@ fn pills_row(
             });
         pills.push(diff_pill);
     }
+    track_bar(pills, pane, t)
+}
+
+/// The pills of the open agent of another host. What needs a subscription there shows once that
+/// host is displayed.
+fn remote_pills(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+    let mut pills = Vec::new();
+    super::tracks::append_remote(state, pane, t, layer, &mut pills);
+    if let Some(owner) = state.pill_owner() {
+        super::plugin_pills::append(state, owner, pane, t, layer, &mut pills);
+    }
+    track_bar(pills, pane, t)
+}
+
+fn track_bar(pills: Vec<El>, pane: PillPane, t: &Theme) -> Option<El> {
     if pills.is_empty() {
         return None;
     }

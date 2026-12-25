@@ -8161,7 +8161,10 @@ async fn run_connected(
         checkout_connector.manager_id.as_str(),
         cache.role,
         lang.clone(),
-        plugin_timelines::spawn(checkout_connector.clone()),
+        plugin_timelines::spawn(ComposerConnector {
+            host: None,
+            ..checkout_connector.clone()
+        }),
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {

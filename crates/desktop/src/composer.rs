@@ -4881,10 +4881,6 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
-    if key.is_remote() {
-        state.send_remote_message_action(alternate);
-        return;
-    }
     let plain = state.chats.plain(&key);
     if !plain
         && let Some(command) = state
@@ -4899,6 +4895,10 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     }
     let text = state.composer.text.clone();
     if !plain && crate::completion::run_plugin_command(state, &key, &text) {
+        return;
+    }
+    if key.is_remote() {
+        state.send_remote_message_action(alternate);
         return;
     }
     exit_fullscreen(state);

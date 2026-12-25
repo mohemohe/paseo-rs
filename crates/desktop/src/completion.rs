@@ -124,9 +124,13 @@ fn plugin_commands<'a>(
         .get(owner)
         .and_then(|draft| draft.fork.as_ref())
         .is_some_and(|fork| fork.new_workspace.is_some());
-    let here = !owner.is_remote() && !new_workspace;
     let draft = owner.is_draft();
-    let plugins = state.workspace_plugins().filter(move |_| here);
+    let server = owner
+        .server_id
+        .as_deref()
+        .or(crate::state::displayed_host(state));
+    let plugins = state.plugins_on(server.unwrap_or_default());
+    let plugins = plugins.filter(move |_| !new_workspace);
     plugins.flat_map(move |plugin| {
         let commands = plugin.composer.slash_commands.iter();
         commands
@@ -152,7 +156,10 @@ pub(crate) fn run_plugin_command(state: &mut State, owner: &ComposerDraftKey, te
         name: name.to_owned(),
         args: args.trim().to_owned(),
         target: paseo_plugin_ui::CommandTarget {
-            workspace_id: Some(owner.workspace_id.clone()),
+            workspace_id: match state.remote_view_of(owner) {
+                Some(view) => view.workspace_id.clone(),
+                None => Some(owner.workspace_id.clone()),
+            },
             agent_id: (!owner.is_draft()).then(|| owner.agent_id.clone()),
         },
     };

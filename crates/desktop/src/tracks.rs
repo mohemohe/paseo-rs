@@ -393,9 +393,11 @@ impl State {
             .find(|(_, a)| a.id == *id)
     }
 
-    /// The agent's latest task list.
+    /// The agent's latest task list, also of the open agent of another host.
     pub(crate) fn agent_tasks(&self) -> &[paseo_protocol::TodoItem] {
-        self.tracked_agent()
+        let remote = self.remote_agent.as_ref().map(|view| &view.session);
+        remote
+            .or_else(|| self.tracked_agent())
             .and_then(|agent| {
                 agent
                     .timeline

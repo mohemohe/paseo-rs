@@ -14,7 +14,7 @@ use super::composer::pill;
 use super::tracks::PillPane;
 use crate::i18n::tr;
 use crate::icons;
-use crate::plugin_composer::{OpenPill, behavior_at};
+use crate::plugin_composer::{OpenPill, PillOwner, behavior_at};
 use crate::plugin_view::{PluginPalette, render_panel_tree, tree_nodes};
 use crate::state::{
     PluginRuntimeSnapshot, ShellMenu, State, dispatch_plugin_ui_event, press_plugin_composer_pill,
@@ -29,35 +29,38 @@ pub(super) const POPOVER_WIDTH: (f32, f32) = (280.0, 420.0);
 /// Upstream `PILL_ICON_SIZE`.
 const ICON: f32 = 14.0;
 
-/// The pills above the composer of `agent`.
+/// The pills above the composer of `owner`.
 pub(super) fn append(
     state: &State,
-    agent: &str,
+    owner: PillOwner<'_>,
     pane: PillPane,
     t: &Theme,
     layer: &mut Vec<El>,
     pills: &mut Vec<El>,
 ) {
-    for plugin in state.workspace_plugins() {
+    for plugin in state.plugins_on(owner.server) {
         for item in &plugin.composer.items {
-            item_pills(state, plugin, item, agent, pane, t, layer, pills);
+            item_pills(state, plugin, item, owner.agent, pane, t, layer, pills);
         }
     }
-    for (plugin, contribution) in buttons(state, Some(agent)) {
+    let plugins = state.plugins_on(owner.server);
+    for (plugin, contribution) in buttons(plugins, owner.workspace, Some(owner.agent)) {
         let place = Place::Composer(pane);
         pills.push(button(state, plugin, contribution, place, t, layer));
     }
 }
 
-/// What plugins draw at the end of an agent's chat (upstream `PluginChatFooterItems`).
+/// What plugins of `server` draw at the end of an agent's chat (upstream
+/// `PluginChatFooterItems`).
 pub(super) fn chat_footers(
     state: &State,
+    server: &str,
     agent: &str,
     pane_key: impl Fn(&str) -> String,
     t: &Theme,
 ) -> Option<El> {
     let mut items = Vec::new();
-    for plugin in state.workspace_plugins() {
+    for plugin in state.plugins_on(server) {
         let id = &plugin.plugin_id;
         for item in &plugin.composer.chat_footer_items {
             let surface = ComposerSurface::ChatFooter {
@@ -460,26 +463,31 @@ fn header_button(key: String, look: Look<'_>, t: &Theme) -> El {
 
 pub(super) type Button<'a> = (&'a PluginRuntimeSnapshot, &'a ComposerPillContribution);
 
-/// The buttons of the workspace on screen for `agent`, or for its header, in the order the plugins
-/// registered them.
-fn buttons<'a>(state: &'a State, agent: Option<&str>) -> Vec<Button<'a>> {
-    let mut buttons: Vec<_> = state
-        .workspace_plugins()
+/// The buttons of a workspace for `agent`, or for its header, in the order the plugins registered
+/// them.
+fn buttons<'a>(
+    plugins: impl Iterator<Item = &'a PluginRuntimeSnapshot>,
+    workspace: &str,
+    agent: Option<&str>,
+) -> Vec<Button<'a>> {
+    let mut buttons: Vec<_> = plugins
         .flat_map(|plugin| plugin.composer_pills.iter().map(move |pill| (plugin, pill)))
         .filter(|(_, button)| {
-            button.agent() == agent
-                && !button.hidden
-                && button.workspace_id == state.selected_workspace
+            button.agent() == agent && !button.hidden && button.workspace_id == workspace
         })
         .collect();
     buttons.sort_by_key(|(_, button)| button.order);
     buttons
 }
 
+fn header_buttons(state: &State) -> Vec<Button<'_>> {
+    buttons(state.workspace_plugins(), &state.selected_workspace, None)
+}
+
 /// The buttons that a compact header leaves to the workspace's menu.
 pub(super) fn menu_buttons(state: &State, window_width: f32) -> Vec<Button<'_>> {
     if super::is_compact(window_width) {
-        buttons(state, None)
+        header_buttons(state)
     } else {
         Vec::new()
     }
@@ -495,7 +503,7 @@ pub(super) fn header(
     if super::is_compact(window_width) {
         return None;
     }
-    let buttons = buttons(state, None);
+    let buttons = header_buttons(state);
     let limit = if window_width < 1100.0 { 1 } else { 3 };
     let (shown, rest) = buttons.split_at(limit.min(buttons.len()));
     let mut children: Vec<_> = shown

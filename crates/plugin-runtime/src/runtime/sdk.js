@@ -1,8 +1,22 @@
 // The `paseo` of client plugins: upstream's `createPaseoApi` over one session, with the displayed
 // host or with one of `paseo.hosts.client`. The host sends the messages, matches the answers and
 // restores subscriptions. `paseo.js` takes the handles of server plugins from it, whose agent
-// updates come from `shared`.
+// updates come from `shared`, and whose `connection` names the host it talks to instead.
 (function createApi(native, shared = {}) {
+    if (shared.connection) native = over(native, shared.connection);
+    /// The session with another host, over the `id` of its connection.
+    function over(session, { id, serverId }) {
+        return {
+            serverId: () => serverId,
+            request: (text, timeout) => session.request(text, timeout, id),
+            send: (text) => session.send(text, NO_TIMEOUT, id),
+            open: (text, timeout, handler, closed) => session.open(text, timeout, handler, closed, id),
+            info: () => session.info(id),
+            fetchTimeline: (agentId, options) => session.fetchTimeline(agentId, options, id),
+            openTimeline: (agentId, handler, closed) => session.openTimeline(agentId, handler, closed, id),
+        };
+    }
+
     const RPC_TIMEOUT = 60_000;
     const PROVIDER_TIMEOUT = 90_000;
     const SEND_TIMEOUT = 150_000;
@@ -925,16 +939,6 @@
     const accountsOf = ({ accounts, invitations }) =>
         invitations === undefined ? { accounts } : { accounts, invitations };
 
-    /// The session with another host, over the `id` of its connection.
-    const over = (id, serverId) => ({
-        serverId: () => serverId,
-        request: (text, timeout) => native.request(text, timeout, id),
-        send: (text) => native.send(text, NO_TIMEOUT, id),
-        open: (text, timeout, handler, closed) => native.open(text, timeout, handler, closed, id),
-        info: () => native.info(id),
-        fetchTimeline: (agentId, options) => native.fetchTimeline(agentId, options, id),
-        openTimeline: (agentId, handler, closed) => native.openTimeline(agentId, handler, closed, id),
-    });
     const hosts = {
         async list() {
             await requiresHosts();
@@ -979,7 +983,7 @@
                     link = native.connect(serverId, opened, ({ error }) => { if (error) reject(error); });
                     link.ready.catch(reject);
                 });
-                api = createApi(over(link.id, serverId));
+                api = createApi(native, { connection: { id: link.id, serverId } });
             } catch (error) {
                 await scope.release();
                 throw Object.assign(error, { code: error.code ?? "host_offline", serverId });

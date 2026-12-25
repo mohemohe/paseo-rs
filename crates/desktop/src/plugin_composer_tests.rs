@@ -912,3 +912,91 @@ fn a_pane_without_focus_shows_the_pills_of_its_own_agent() {
     let open = rt.state.open_plugin_pill().expect("the popover opens");
     assert_eq!(open.agent_id.as_deref(), Some(AGENT));
 }
+
+#[test]
+fn an_agent_of_another_host_has_the_pills_and_commands_of_its_plugins() {
+    let (mut rt, rx) = runtime(PluginRuntimeSnapshot::default());
+    let far = crate::state::host_plugin_id("far", PLUGIN);
+    rt.update(|state, tx| {
+        let mut plugin = snapshot(vec![ComposerPillContribution {
+            workspace_id: "w".into(),
+            agent_id: "a".into(),
+            ..contribution("countdown", ComposerPillBehavior::Popover)
+        }]);
+        plugin.plugin_id.clone_from(&far);
+        plugin.composer.slash_commands = vec![paseo_plugin_ui::SlashCommandContribution {
+            name: "note".into(),
+            description: String::new(),
+            argument_hint: String::new(),
+            context: "agent".into(),
+        }];
+        state.plugin_runtime_snapshots.push(plugin);
+        let mut view = state.new_remote_view("far", "a");
+        view.workspace_id = Some("w".into());
+        view.session.parent_agent_id = Some("boss".into());
+        view.session.timeline = vec![crate::state::TimelineEntry {
+            kind: crate::state::TimelineKind::Todo,
+            todos: vec![paseo_protocol::TodoItem {
+                text: "Dig".into(),
+                id: None,
+                completed: true,
+                status: None,
+                active_form: None,
+            }],
+            ..Default::default()
+        }];
+        state.remote_agent = Some(view);
+        state.sync_composer_owner();
+        state.composer.replace_text("/note it");
+        state.composer_changed(tx);
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "親に戻る") && shows(&rt, "1/1タスク"));
+    let mounts = || {
+        let mounts = rx.try_iter().filter_map(|command| match command {
+            BridgeCommand::PluginComposer(mount) if mount.server_id.is_some() => Some(mount),
+            _ => None,
+        });
+        mounts.collect::<Vec<_>>()
+    };
+    let shown = ComposerMount {
+        server_id: Some("far".into()),
+        workspace_id: "w".into(),
+        agent_id: Some("a".into()),
+        chats: vec!["a".into()],
+        ..Default::default()
+    };
+    assert_eq!(mounts(), std::slice::from_ref(&shown));
+
+    rt.click(&format!("composer-plugin-pill-{far}-countdown"));
+    settle(&mut rt);
+    let surface = ComposerSurface::PillPopover {
+        key: "key-countdown".into(),
+        path: vec![],
+    };
+    let popover = Some((far.clone(), surface));
+    assert_eq!(mounts(), [ComposerMount { popover, ..shown }]);
+    rt.update(|state, tx| {
+        state.close_plugin_pill();
+        crate::composer::submit(state, tx);
+    });
+    let ran = rx.try_iter().find_map(|command| match command {
+        BridgeCommand::RunPluginSlashCommand {
+            plugin_id, target, ..
+        } => Some((plugin_id, target)),
+        _ => None,
+    });
+    let target = paseo_plugin_ui::CommandTarget {
+        workspace_id: Some("w".into()),
+        agent_id: Some("a".into()),
+    };
+    assert_eq!(ran, Some((far, target)));
+
+    rt.update(|state, _| state.remote_agent = None);
+    settle(&mut rt);
+    let nothing = ComposerMount {
+        server_id: Some("far".into()),
+        ..Default::default()
+    };
+    assert_eq!(mounts().last(), Some(&nothing));
+}

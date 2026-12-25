@@ -195,6 +195,8 @@ pub(crate) fn conversation(
             {
                 content.push_child(cards);
             }
+            let footers = session::remote_chat_footers(state, view, key, t);
+            content = content.children(footers);
         } else {
             content.push_child(session::session_content(
                 state,

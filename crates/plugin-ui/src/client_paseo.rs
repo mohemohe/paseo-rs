@@ -16,8 +16,8 @@ use crate::types::{
     HostCallError, HostCompletion, PluginClientHost, PluginSessionRequest, RpcEventSink, RpcOutput,
 };
 
-/// The `paseo` object, one per runtime.
-pub(crate) fn create(context: &mut Context) -> JsResult<JsObject> {
+/// The `paseo` object, one per runtime, and the `{client, keep}` of `hosts.js`.
+pub(crate) fn create(context: &mut Context) -> JsResult<(JsObject, JsObject)> {
     type Native = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
     let natives: [(&str, Native); 8] = [
         ("request", |_, args, context| request(args, true, context)),
@@ -34,13 +34,21 @@ pub(crate) fn create(context: &mut Context) -> JsResult<JsObject> {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
         native.set(JsString::from(name), function, true, context)?;
     }
-    context
-        .eval(Source::from_bytes(paseo_plugin_runtime::PLUGIN_SDK_JS))?
-        .as_callable()
-        .ok_or_else(|| type_error("invalid paseo factory"))?
-        .call(&JsValue::undefined(), &[native.into()], context)?
-        .as_object()
-        .ok_or_else(|| type_error("invalid paseo factory"))
+    let factory = context.eval(Source::from_bytes(paseo_plugin_runtime::PLUGIN_SDK_JS))?;
+    let paseo = made(&factory, &[native.clone().into()], context)?;
+    let hosts = context.eval(Source::from_bytes(include_str!("hosts.js")))?;
+    let connected = NativeFunction::from_copy_closure(crate::host::paseo_host_connected)
+        .to_js_function(context.realm());
+    let hosts = made(&hosts, &[factory, native.into(), connected.into()], context)?;
+    Ok((paseo, hosts))
+}
+
+/// What a factory of the runtime's own scripts returns.
+fn made(factory: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsObject> {
+    let invalid = || type_error("invalid paseo factory");
+    let factory = factory.as_callable().ok_or_else(invalid)?;
+    let made = factory.call(&JsValue::undefined(), args, context)?;
+    made.as_object().ok_or_else(invalid)
 }
 
 fn server_id(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

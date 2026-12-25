@@ -68,7 +68,7 @@ impl State {
         }
     }
 
-    pub(super) fn new_remote_view(&self, server_id: &str, agent_id: &str) -> RemoteAgentView {
+    pub(crate) fn new_remote_view(&self, server_id: &str, agent_id: &str) -> RemoteAgentView {
         let host_label = self
             .connected_hosts
             .iter()

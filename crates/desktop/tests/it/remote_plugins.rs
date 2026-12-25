@@ -34,9 +34,12 @@ export const greeting = defineRpc({
 });"#;
 
 /// Draws every prompt as a card that greets through the plugin's server when it is pressed.
-const CLIENT: &str = r##"import { useRpc, useWorkspace, useWorkspaces } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+const CLIENT: &str = r##"import {
+  getPaseoClient, useHosts, useRpc, useTerminals, useWorkspace, useWorkspaces,
+} from "@getpaseo/plugin/client";
+import { ComposerPill, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { greeting } from "./shared/greeting";
@@ -62,6 +65,25 @@ function Board({ workspaceId, host }) {
 
 const Entry = ({ of }) => <Text>{"Seen " + useWorkspace(of, (workspace) => workspace.name)}</Text>;
 const Seen = () => <View>{useWorkspaces().map((ref) => <Entry key={ref.key} of={ref} />)}</View>;
+
+// Asks each host itself how many workspaces it has.
+function Corner() {
+  const hosts = useHosts();
+  const terminals = useTerminals();
+  const [counts, setCounts] = useState([]);
+  useEffect(() => {
+    Promise.all(hosts.map(async ({ serverId, status }) => {
+      const { entries } = await getPaseoClient(serverId).workspaces.list();
+      return status + " " + entries.length;
+    })).then(setCounts, (error) => setCounts([error.message]));
+  }, [hosts]);
+  return (
+    <View>
+      <Text>The corner</Text>
+      <Text>{[...counts, terminals.length].join()}</Text>
+    </View>
+  );
+}
 
 export default function contribute(client) {
   client.addTheme({
@@ -102,7 +124,15 @@ export default function contribute(client) {
     icon: "Blocks",
     Component: () => <Text>Peer mark</Text>,
   });
-  client.addScreen({ id: "corner", title: "Corner", Component: () => <Text>The corner</Text> });
+  client.addComposerPillItem({
+    id: "pace",
+    title: "Pace",
+    Component: ({ workspaceId }) => {
+      const name = useWorkspace(workspaceId, (workspace) => workspace.name);
+      return <ComposerPill label={"Pace in " + name} />;
+    },
+  });
+  client.addScreen({ id: "corner", title: "Corner", Component: Corner });
   client.addSidebarHeaderItem({
     id: "corner",
     title: "Peer corner",
@@ -251,6 +281,9 @@ fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
     pump_until(&mut rt, started, "the peer's answer", |rt| {
         shows(rt, "Peer greets Ada")
     });
+    pump_until(&mut rt, started, "the peer's pill", |rt| {
+        shows(rt, "Pace in workspace")
+    });
     assert!(rt.state.available_plugin_panels().is_empty());
     // What is not about a workspace shows for every host.
     assert!(shows(&rt, "Peer corner"));
@@ -290,6 +323,9 @@ fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
     press(&mut rt, "Peer corner");
     pump_until(&mut rt, started, "the peer's screen", |rt| {
         shows(rt, "The corner")
+    });
+    pump_until(&mut rt, started, "what each host has", |rt| {
+        shows(rt, "online 0,online 1,0")
     });
 
     // Its settings, themes and sidebar views do not wait for it to be displayed.

@@ -89,6 +89,21 @@ fn all_bindings(state: &State) -> impl Iterator<Item = PluginBinding<'_>> {
     plugins.flat_map(move |plugin| bindings(state, plugin))
 }
 
+/// The bindings of the window's plugins, and those that a plugin has for the components of its
+/// sidebar view while the window shows the same plugin of another host.
+fn shown_bindings(state: &State) -> impl Iterator<Item = PluginBinding<'_>> {
+    let views = state.plugin_surfaces.iter();
+    let mut views = views.filter(|panel| panel.location == SIDEBAR_VIEW && panel.tree.is_some());
+    let view = views.find(|view| !state.plugin_in_window(&view.plugin_id));
+    let mut plugins = state.plugin_runtime_snapshots.iter();
+    let other = view.and_then(|view| plugins.find(|plugin| plugin.plugin_id == view.plugin_id));
+    let scoped = other
+        .into_iter()
+        .flat_map(move |plugin| bindings(state, plugin))
+        .filter(|binding| binding.scope.is_some());
+    all_bindings(state).chain(scoped)
+}
+
 pub(crate) fn sections(state: &State) -> Vec<PluginSection<'_>> {
     let sections = state.window_plugins().map(|plugin| {
         let actions = &plugin.shortcuts.actions;
@@ -297,7 +312,7 @@ fn ask(state: &mut State, plugin_id: &str, action: &str, surfaces: Vec<u64>) -> 
 
 /// The bindings that apply now, with how deep their scope sits: 0 for none.
 pub(crate) fn active(state: &State) -> Vec<(usize, PluginBinding<'_>)> {
-    let mut bindings: Vec<_> = all_bindings(state)
+    let mut bindings: Vec<_> = shown_bindings(state)
         .filter(|binding| binding.strokes.is_some())
         .collect();
     let mut scopes: BTreeMap<&str, Vec<&SurfaceShortcuts>> = BTreeMap::new();
@@ -322,7 +337,7 @@ pub(crate) fn active(state: &State) -> Vec<(usize, PluginBinding<'_>)> {
 
 /// The keys shown for an action: those of its first binding.
 pub(crate) fn action_labels(state: &State, plugin_id: &str, action: &str) -> Option<Vec<String>> {
-    let mut bindings = all_bindings(state);
+    let mut bindings = shown_bindings(state);
     bindings
         .find(|binding| {
             binding.plugin_id == plugin_id
@@ -339,7 +354,7 @@ thread_local! {
 
 pub(crate) fn begin_frame(state: &State) {
     let mut labels = BTreeMap::new();
-    for binding in all_bindings(state) {
+    for binding in shown_bindings(state) {
         if let Some(keys) = binding.labels() {
             let key = (binding.plugin_id.to_owned(), binding.action.id.clone());
             labels.entry(key).or_insert(keys);

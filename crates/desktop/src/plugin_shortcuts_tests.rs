@@ -375,3 +375,38 @@ fn command_center_items_follow_their_context_and_action() {
     assert!(shows(&rt, "everywhere item"));
     assert!(!shows(&rt, "here item") && !shows(&rt, "go item"));
 }
+
+#[test]
+fn a_sidebar_view_of_a_host_that_is_not_displayed_has_its_own_keys() {
+    let keys = vec![
+        key("next", "next", "Cmd+Shift+Y", Some("list")),
+        key("all", "all", "Cmd+Shift+U", None),
+    ];
+    let actions = vec![
+        action("next", "global", false),
+        action("all", "global", true),
+    ];
+    let (mut rt, _rx) = runtime(actions, keys);
+    let far = crate::state::host_plugin_id("far", PLUGIN);
+    let state = &mut rt.state;
+    mount(state, 7, &["list"], &["next"]);
+    let view = state.plugin_surfaces.last_mut().unwrap();
+    view.plugin_id.clone_from(&far);
+    view.location = super::SIDEBAR_VIEW.into();
+    let mut plugin = state.plugin_runtime_snapshots[0].clone();
+    plugin.plugin_id.clone_from(&far);
+    state.plugin_runtime_snapshots.push(plugin);
+    let active = super::active(state);
+    let active: Vec<_> = active
+        .iter()
+        .map(|(depth, binding)| (*depth, binding.plugin_id, &*binding.id))
+        .collect();
+    assert_eq!(
+        active,
+        [
+            (0, PLUGIN, "plugin-tools/all"),
+            (1, &*far, "plugin-tools/next"),
+        ]
+    );
+    assert!(super::key_can_run(state, &far, "next"));
+}

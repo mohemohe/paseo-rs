@@ -27,8 +27,11 @@ pub(crate) enum PluginTimelineCommand {
         options: Value,
         completion: HostCompletion<Result<RpcOutput, HostCallError>>,
     },
-    /// Reports the host's terminals from now on.
-    ObserveTerminals(Sender<PluginPanelCommand>),
+    /// Reports the terminals of the host, and of `others`, from now on.
+    ObserveTerminals {
+        others: BTreeSet<String>,
+        commands: Sender<PluginPanelCommand>,
+    },
     /// Nothing shows them anymore.
     ForgetTerminals,
     /// Files have a connection of their own: a large one would hold up the streams.
@@ -71,7 +74,7 @@ impl PluginTimelineCommand {
                 | PluginSessionCommand::Info { completion },
             ) => completion.complete(failed()),
             Self::Host(_, command) => command.refuse(error),
-            Self::ObserveTerminals(_)
+            Self::ObserveTerminals { .. }
             | Self::ForgetTerminals
             | Self::Cancel { .. }
             | Self::File(PluginFileCommand::Cancel { .. })
@@ -104,6 +107,8 @@ struct Timelines {
     terminals: Option<Sender<PluginPanelCommand>>,
     /// This connection's terminal subscription, with its host-assigned id on an owned one.
     terminals_subscription: Option<Option<String>>,
+    /// The connections to the other hosts whose terminals are reported.
+    terminal_hosts: BTreeMap<String, tokio_mpsc::UnboundedSender<PluginTimelineCommand>>,
     /// Started when a plugin first opens a file.
     files: Option<tokio_mpsc::UnboundedSender<PluginFileCommand>>,
     /// Started when a plugin first uses `client.paseo`.
@@ -124,6 +129,7 @@ pub(super) fn spawn(
             restoring: false,
             terminals: None,
             terminals_subscription: None,
+            terminal_hosts: BTreeMap::new(),
             files: None,
             session: None,
             hosts: BTreeMap::new(),
@@ -179,7 +185,22 @@ impl Timelines {
                     self.subscribe_missing().await;
                 }
             }
-            PluginTimelineCommand::ObserveTerminals(commands) => {
+            PluginTimelineCommand::ObserveTerminals { others, commands } => {
+                self.terminal_hosts.retain(|id, _| others.contains(id));
+                for id in others {
+                    if self.terminal_hosts.contains_key(&id) {
+                        continue;
+                    }
+                    let host = spawn(ComposerConnector {
+                        host: Some(id.clone()),
+                        ..self.connector.clone()
+                    });
+                    let _ = host.send(PluginTimelineCommand::ObserveTerminals {
+                        others: BTreeSet::new(),
+                        commands: commands.clone(),
+                    });
+                    self.terminal_hosts.insert(id, host);
+                }
                 self.terminals = Some(commands);
                 if self.client.is_some() || self.connect().await.is_ok() {
                     self.subscribe_missing().await;
@@ -187,6 +208,7 @@ impl Timelines {
             }
             PluginTimelineCommand::ForgetTerminals => {
                 self.terminals = None;
+                self.terminal_hosts.clear();
                 if let (Some(Some(id)), Some(client)) =
                     (self.terminals_subscription.take(), &mut self.client)
                     && let Err(error) = client.release_subscription(&id).await
@@ -369,16 +391,16 @@ impl Timelines {
         ) else {
             return Ok(());
         };
+        let host = client.server_info().server_id.as_str().to_owned();
         let (subscription, terminals) = match client.observe_terminals(None, None).await {
             Ok(observed) => {
-                let host = client.server_info().server_id.as_str().to_owned();
                 let terminals = terminal_entities(&host, observed.snapshot.terminals);
                 (observed.subscription_id, Ok(terminals))
             }
             Err(ClientError::Rpc { message, .. }) => (None, Err(message)),
             Err(error) => return Err(error),
         };
-        let _ = commands.send(PluginPanelCommand::TerminalsChanged(terminals));
+        let _ = commands.send(PluginPanelCommand::TerminalsChanged(host, terminals));
         self.terminals_subscription = Some(subscription);
         Ok(())
     }
@@ -452,7 +474,7 @@ impl Timelines {
             {
                 let host = client.server_info().server_id.as_str().to_owned();
                 let terminals = Ok(terminal_entities(&host, payload.terminals));
-                let _ = commands.send(PluginPanelCommand::TerminalsChanged(terminals));
+                let _ = commands.send(PluginPanelCommand::TerminalsChanged(host, terminals));
             }
             return;
         }

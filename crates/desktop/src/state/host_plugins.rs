@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use paseo_plugin_ui::CommandTarget;
+use paseo_plugin_ui::{CommandTarget, PluginHostSummary};
+use paseo_protocol::HostStatus;
 
 use crate::timeline_transform::Replacements;
 
@@ -34,6 +35,8 @@ pub struct HostPluginsWanted {
     pub bypass: bool,
     /// What these hosts and the manager are called.
     pub labels: BTreeMap<String, String>,
+    /// The manager and the hosts it connects to, for `useHosts`.
+    pub hosts: Vec<PluginHostSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,10 +68,10 @@ impl HostPlugins {
 
 impl State {
     /// The plugins that run for `server_id`.
-    pub(crate) fn plugins_on(
-        &self,
+    pub(crate) fn plugins_on<'a>(
+        &'a self,
         server_id: &str,
-    ) -> impl Iterator<Item = &PluginRuntimeSnapshot> + Clone {
+    ) -> impl Iterator<Item = &'a PluginRuntimeSnapshot> + Clone + use<'a> {
         let host = (!self.runs_own_plugins(server_id)).then(|| server_id.to_owned());
         let plugins = self.plugin_runtime_snapshots.iter();
         plugins.filter(move |plugin| split_host_plugin(&plugin.plugin_id).1 == host.as_deref())
@@ -188,6 +191,29 @@ impl State {
         server_id.is_empty() || host_id(self) == Some(server_id)
     }
 
+    /// The hosts a plugin may ask for, that of the manager first.
+    fn plugin_hosts(&self) -> Vec<PluginHostSummary> {
+        let manager = host_id(self).map(|id| (id, "online"));
+        let others = self.connected_hosts.iter().filter(|host| host.enabled);
+        let others = others.filter_map(|host| {
+            let status = match host.status {
+                HostStatus::Connecting => "connecting",
+                HostStatus::Online => "online",
+                HostStatus::Offline => "offline",
+                HostStatus::Error => "error",
+                HostStatus::Disabled => return None,
+            };
+            Some((host.server_id.as_option()?.as_str(), status))
+        });
+        let hosts = manager.into_iter().chain(others);
+        let hosts = hosts.map(|(id, status)| PluginHostSummary {
+            server_id: id.to_owned(),
+            label: super::host_label_for(self, id),
+            status,
+        });
+        hosts.collect()
+    }
+
     /// Runs the plugins of the other hosts that are online. They stay, with what they know of
     /// the host, while it is away for a time.
     pub(crate) fn sync_host_plugins(&mut self) {
@@ -198,12 +224,17 @@ impl State {
         let online = self
             .connected_hosts
             .iter()
-            .filter(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online)
+            .filter(|host| host.enabled && host.status == HostStatus::Online)
             .filter_map(|host| host.server_id.as_option().map(String::as_str));
         let shown = views.chain(displayed_host(self)).chain(online);
         let mut hosts: BTreeSet<&str> = shown.filter(|id| !self.runs_own_plugins(id)).collect();
         let running = &self.host_plugins.wanted;
-        if hosts.is_empty() && running.approved.is_empty() {
+        let configured = self.plugin_hosts();
+        if hosts.is_empty()
+            && running.approved.is_empty()
+            && running.hosts.is_empty()
+            && configured.len() < 2
+        {
             return;
         }
         let connected = self.connected_hosts.iter();
@@ -220,6 +251,7 @@ impl State {
             labels: labels.collect(),
             bypass: self.prefs.plugin_approval_bypass(),
             approved,
+            hosts: configured,
         };
         if wanted == *running {
             return;

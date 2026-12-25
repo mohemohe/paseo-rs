@@ -850,10 +850,22 @@ pub struct PluginEntities {
     pub workspaces: Vec<String>,
     pub agents: Vec<String>,
     pub projects: Vec<String>,
-    /// Every terminal of the plugin's host, or why it cannot list them. Read only once a plugin asked, see
-    /// [`PluginUiEvent::TerminalsObserved`].
+    /// Every terminal of the hosts, and why a host cannot list them. Read only once a plugin
+    /// asked, see [`PluginUiEvent::TerminalsObserved`].
     pub terminals: Vec<String>,
-    pub terminals_error: Option<String>,
+    pub terminal_errors: BTreeMap<String, String>,
+    /// The hosts the user configured, that of the app first; none until they are known.
+    pub hosts: Vec<PluginHostSummary>,
+}
+
+/// Upstream `PluginHostSummary`, a host of `useHosts`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHostSummary {
+    pub server_id: String,
+    pub label: String,
+    /// "connecting", "online", "offline" or "error".
+    pub status: &'static str,
 }
 
 /// Owned host-side error for asynchronous client services.
@@ -1194,6 +1206,11 @@ pub trait PluginClientHost: Send + Sync + 'static {
     /// The id of the host the session talks to.
     fn server_id(&self) -> Option<String> {
         None
+    }
+
+    /// The directory when the plugin starts; later ones come with `set_entities`.
+    fn entities(&self) -> std::sync::Arc<PluginEntities> {
+        std::sync::Arc::default()
     }
 
     /// Opens a connection to another host, named by `operation_id` until [`Self::cancel_rpc`].

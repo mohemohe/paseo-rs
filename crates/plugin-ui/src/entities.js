@@ -25,7 +25,7 @@
 
     let seen;
     let ownHost = "";
-    let terminalsError = null;
+    let terminalErrors = new Map();
     const kinds = {};
     /** The entities of `kind`; one the host did not change stays the same object. */
     function list(kind) {
@@ -35,7 +35,7 @@
             // By index: a plugin may have hooked the array iterator.
             const published = read();
             const texts = published[0];
-            terminalsError = published[1];
+            terminalErrors = new Map(JSON.parse(published[1]));
             ownHost = published[2];
             for (const name of Object.keys(texts)) {
                 const old = kinds[name] ?? { byText: new Map(), items: Object.freeze([]) };
@@ -48,7 +48,6 @@
                 };
             }
         }
-        if (kind === "terminals" && terminalsError !== null) throw new Error(terminalsError);
         return kinds[kind]?.items ?? [];
     }
 
@@ -57,6 +56,8 @@
         const entities = list(kind);
         const id = typeof target === "string" ? target : target?.id;
         const host = typeof target === "string" ? ownHost || undefined : target?.hostId;
+        if (kind === "terminals" && terminalErrors.has(host))
+            throw new Error(terminalErrors.get(host));
         return entities.find((entity) =>
             entity.ref.id === id && (host === undefined || entity.hostId === host)) ?? null;
     }
@@ -126,16 +127,25 @@
         };
     }
 
+    /** The entities a query is about, unless one of its hosts cannot list them. */
+    function queried(kind, { hosts }) {
+        const entities = list(kind);
+        if (kind === "terminals")
+            for (const [host, error] of terminalErrors)
+                if (!hosts || hosts.includes(host)) throw new Error(error);
+        return entities;
+    }
+
     const collection = (kind) => (query = {}) => {
         const project = useRef(null);
         project.current ??= createCollectionQuery();
         const select = project.current;
-        const selected = select(list(kind), query);
-        watch(kind, () => select(list(kind), query) !== selected);
+        const selected = select(queried(kind, query), query);
+        watch(kind, () => select(queried(kind, query), query) !== selected);
         return selected;
     };
 
-    let hosts = Object.freeze([]);
+    let own = Object.freeze([]);
     return {
         find,
         watchEntity,
@@ -144,14 +154,17 @@
         useAgents: collection("agents"),
         useProjects: collection("projects"),
         useTerminals: collection("terminals"),
-        /** The one host this plugin runs for, which is connected while its components show. */
+        /** Until the hosts are known, the one of the plugin, which its components show. */
         useHosts() {
+            const hosts = list("hosts");
+            watch("hosts", () => list("hosts") !== hosts);
+            if (hosts.length) return hosts;
             const [serverId, label] = readHost();
-            if (hosts[0]?.serverId !== serverId || hosts[0]?.label !== label) {
-                hosts = Object.freeze(
+            if (own[0]?.serverId !== serverId || own[0]?.label !== label) {
+                own = Object.freeze(
                     serverId ? [Object.freeze({ serverId, label, status: "online" })] : []);
             }
-            return hosts;
+            return own;
         },
     };
 })

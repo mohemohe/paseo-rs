@@ -1670,7 +1670,20 @@ impl ClientWorker {
 
     /// Renders the components that read something else of a new directory.
     fn set_entities(&mut self, entities: Arc<crate::PluginEntities>) {
-        let watches = self.state.0.borrow_mut().set_entities(entities);
+        let (watches, hosts_changed) = {
+            let mut state = self.state.0.borrow_mut();
+            let hosts_changed = state.entities.hosts != entities.hosts;
+            (state.set_entities(entities), hosts_changed)
+        };
+        if hosts_changed {
+            const PHASE: &str = "Paseo host cleanup";
+            let kept = crate::host::keep_paseo_hosts(&mut self.context)
+                .map_err(|error| PluginError::job(PHASE, error.to_string()))
+                .and_then(|()| pump_jobs(&mut self.context, &self.executor, PHASE));
+            if let Err(error) = kept {
+                record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+            }
+        }
         for (instance_id, watches) in watches {
             let context = &mut self.context;
             let changed = watches.iter().any(|changed| {

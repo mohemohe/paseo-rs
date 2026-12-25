@@ -50,6 +50,18 @@ pub(super) fn append(
     subagents(state, pane, t, layer, pills);
 }
 
+/// The tracks of the open agent of another host.
+pub(super) fn append_remote(
+    state: &State,
+    pane: PillPane,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    pills: &mut Vec<El>,
+) {
+    pills.extend(remote_parent_pill(state, pane, t));
+    tasks(state, pane, t, layer, pills);
+}
+
 /// One state of a tracker: its mark and the words that go with it.
 type Segment = (Option<StatusBucket>, String);
 
@@ -639,14 +651,49 @@ fn heartbeat_row(
 
 /// The way back from a subagent to the agent that started it, by name.
 fn parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
-    let lang = state.settings.lang();
     let (_, parent) = state.parent_agent()?;
-    let title = if parent.title_is_placeholder {
-        tr(lang, "親に戻る")
-    } else {
-        &parent.title
-    };
+    let title = (!parent.title_is_placeholder).then_some(&*parent.title);
     let id = parent.id.clone();
+    Some(parent_button(
+        state,
+        pane,
+        title,
+        agent_bucket(parent),
+        move |state| state.open_listed_agent(&id),
+        t,
+    ))
+}
+
+fn remote_parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
+    let view = state.remote_agent.as_ref()?;
+    let id = view.session.parent_agent_id.clone()?;
+    let parent = super::session::lookup_peer(state, &view.server_id, &id);
+    let title = parent.as_ref().map(|parent| parent.title.trim());
+    let title = title.filter(|title| !title.is_empty());
+    let server = view.server_id.clone();
+    let open = move |state: &mut State| {
+        crate::sidebar_actions::open_plugin_agent(state, &server, &id);
+    };
+    Some(parent_button(
+        state,
+        pane,
+        title,
+        StatusBucket::Done,
+        open,
+        t,
+    ))
+}
+
+fn parent_button(
+    state: &State,
+    pane: PillPane,
+    title: Option<&str>,
+    bucket: StatusBucket,
+    open: impl Fn(&mut State) + 'static,
+    t: &Theme,
+) -> El {
+    let lang = state.settings.lang();
+    let title = title.unwrap_or(tr(lang, "親に戻る"));
     let key = pane.key("composer-parent-agent-pill");
     let mut element = pill(&key, t)
         .role("button")
@@ -661,25 +708,22 @@ fn parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
                 .color(t.foreground_muted)
                 .group_color(t.foreground),
         );
-    let bucket = agent_bucket(parent);
     if bucket != StatusBucket::Done {
         element.push_child(mark(&key, bucket, t));
     }
-    Some(
-        element
-            .child(
-                text(title.to_owned())
-                    .max_w(240.0)
-                    .truncate()
-                    .font(type_scale::sm())
-                    .color(t.foreground_muted)
-                    .group_color(t.foreground),
-            )
-            .on_press(move |state: &mut State| {
-                pane.focus(state);
-                state.open_listed_agent(&id);
-            }),
-    )
+    element
+        .child(
+            text(title.to_owned())
+                .max_w(240.0)
+                .truncate()
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .group_color(t.foreground),
+        )
+        .on_press(move |state: &mut State| {
+            pane.focus(state);
+            open(state);
+        })
 }
 
 /// Stands in the composer's place on a subagent shown without one: who the parent is, and the

@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use crate::tests::synthetic_bundle;
 use crate::{
-    HostCallError, HostCompletion, PluginClientHost, PluginSessionRequest, PluginUiEvent,
-    PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    HostCallError, HostCompletion, PluginClientHost, PluginEntities, PluginHostSummary,
+    PluginSessionRequest, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent,
 };
 
 type Completion = HostCompletion<Result<RpcOutput, HostCallError>>;
@@ -107,6 +108,18 @@ impl PluginClientHost for SessionHost {
         completion.complete(Ok(RpcOutput::Json(Some(info))));
     }
 
+    fn entities(&self) -> Arc<PluginEntities> {
+        let host = |id: &str, status| PluginHostSummary {
+            server_id: id.into(),
+            label: id.into(),
+            status,
+        };
+        Arc::new(PluginEntities {
+            hosts: vec![host("other", "online"), host("away", "offline")],
+            ..PluginEntities::default()
+        })
+    }
+
     fn session_connect(&self, id: u64, server_id: &str, events: RpcEventSink) {
         let answer = if server_id == "other" {
             events.send(RpcSubscriptionEvent::Ready);
@@ -174,7 +187,8 @@ impl Plugin {
             connections: Mutex::default(),
         });
         let source = format!(
-            r#"export default ({{ paseo }}) => {{
+            r#"import {{ getPaseoClient }} from "@getpaseo/plugin/client";
+            export default ({{ paseo }}) => {{
                 const log = (value) => console.log(JSON.stringify(value));
                 (async () => {{ {body} }})().then(
                     () => log("done"), (error) => log(["failed", error.message, error.code]),
@@ -436,6 +450,85 @@ fn a_connected_host_has_an_api_of_its_own() {
     assert!(sent[5].get("callerAgentId").is_none());
     assert_eq!(sent[5]["labels"]["paseo.parent-server-id"], "host");
     assert!(plugin.host.streams.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_host_is_lent_until_it_is_disposed_or_removed() {
+    let projects = || {
+        let answer = json!({ "requestId": "r", "projects": [] });
+        ("project.list.request", answer)
+    };
+    let mut plugin = Plugin::run(
+        r#"const refused = ["gone", "away"].map((id) => {
+            try { getPaseoClient(id); } catch (error) { return error.message; }
+        });
+        const other = getPaseoClient("other");
+        await other.projects.list();
+        await getPaseoClient("host").projects.list();
+        const same = getPaseoClient("other") === other;
+        await other.dispose();
+        const again = getPaseoClient("other");
+        await again.projects.list();
+        log([refused, same, again === other, other.agents.ref("a1").address.serverId]);"#,
+        &[projects(), projects(), projects()],
+    );
+    assert_eq!(
+        plugin.until(json!("done"))[0],
+        json!([
+            [
+                "Unknown Paseo host: gone",
+                "Paseo host is disconnected: away"
+            ],
+            true,
+            false,
+            "other",
+        ])
+    );
+    let sent = plugin.host.sent();
+    let over: Vec<_> = sent.iter().map(|message| message.get("over")).collect();
+    assert_eq!(over, [Some(&json!("other")), None, Some(&json!("other"))]);
+    // The second loan ends with its host.
+    assert_eq!(plugin.host.streams.lock().unwrap().len(), 1);
+    plugin.runtime.set_entities(Arc::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !plugin.host.streams.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the connection stays");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_lent_host_answers_only_while_it_is_online() {
+    let answer = || json!({ "requestId": "r", "projects": [] });
+    let mut plugin = Plugin::run(
+        r#"const other = getPaseoClient("other");
+        const seen = [];
+        while (seen.length < 3) {
+            const now = await other.projects.list().then(() => "answered", (error) => error.message);
+            if (now !== seen.at(-1)) log(seen[seen.push(now) - 1]);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        log(getPaseoClient("other") === other);"#,
+        &vec![("project.list.request", answer()); 10_000],
+    );
+    let entities = |status| PluginEntities {
+        hosts: vec![PluginHostSummary {
+            server_id: "other".into(),
+            label: "Other".into(),
+            status,
+        }],
+        ..PluginEntities::default()
+    };
+    plugin.until(json!("answered"));
+    let away = Arc::new(entities("offline"));
+    plugin.runtime.set_entities(away).unwrap();
+    plugin.until(json!("Paseo host is disconnected: other"));
+    let back = Arc::new(entities("online"));
+    plugin.runtime.set_entities(back).unwrap();
+    assert_eq!(
+        plugin.until(json!("done")),
+        ["answered".into(), true.into(), json!("done")]
+    );
 }
 
 #[test]

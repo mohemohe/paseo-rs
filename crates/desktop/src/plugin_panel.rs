@@ -15,9 +15,9 @@ use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
     ClientPluginBundle, ComposerPillContribution, ComposerSurface, HostCallError, HostCompletion,
     NeutralNode, NeutralUiTree, PanelRenderInput, PluginClientHost, PluginComposerRequest,
-    PluginEntities, PluginFileRequest, PluginFileTarget, PluginPanelTab, PluginSessionRequest,
-    PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent,
+    PluginEntities, PluginFileRequest, PluginFileTarget, PluginHostSummary, PluginPanelTab,
+    PluginSessionRequest, PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcEventSink,
+    RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -172,8 +172,9 @@ pub(crate) enum PluginPanelCommand {
         /// What the entity hooks read, unless this change cannot affect it.
         entities: Option<Arc<PluginEntities>>,
     },
-    /// Every terminal of the host as `PluginEntities` holds them, or why it cannot list them.
-    TerminalsChanged(Result<Vec<String>, String>),
+    /// Every terminal of the host of this id as `PluginEntities` holds them, or why it cannot
+    /// list them.
+    TerminalsChanged(String, Result<Vec<String>, String>),
     CompactChanged(bool),
     NavigationChanged {
         current_screen: Option<PluginScreenRoute>,
@@ -644,10 +645,14 @@ struct SupervisorState {
     composer: ComposerMount,
     file_panels: FilePanelMounts,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
-    /// Where the host's terminals are reported while a plugin shows them.
+    /// Where the terminals are reported while a plugin shows them.
     own_commands: Option<Sender<PluginPanelCommand>>,
-    /// The plugins that show the host's terminals.
+    /// The plugins that show terminals.
     terminal_readers: BTreeSet<String>,
+    /// The other hosts whose terminals were asked for.
+    terminal_hosts: BTreeSet<String>,
+    /// The terminals of each host, or why it cannot list them.
+    terminals: BTreeMap<String, Result<Vec<String>, String>>,
 }
 
 impl SupervisorState {
@@ -692,6 +697,8 @@ impl SupervisorState {
             timelines: tokio_mpsc::unbounded_channel().0,
             own_commands: None,
             terminal_readers: BTreeSet::new(),
+            terminal_hosts: BTreeSet::new(),
+            terminals: BTreeMap::new(),
         }
     }
 
@@ -717,6 +724,20 @@ impl SupervisorState {
 
     fn replace_entities(&mut self, mut entities: PluginEntities) {
         entities.host.clone_from(&self.server_id);
+        if !self.terminal_readers.is_empty() {
+            self.observe_terminals(&entities.hosts, false);
+        }
+        entities.terminals.clear();
+        entities.terminal_errors.clear();
+        for (host, terminals) in &self.terminals {
+            match terminals {
+                Ok(terminals) => entities.terminals.extend_from_slice(terminals),
+                Err(error) => {
+                    let errors = &mut entities.terminal_errors;
+                    errors.insert(host.clone(), error.clone());
+                }
+            }
+        }
         if *self.entities == entities {
             return;
         }
@@ -724,6 +745,24 @@ impl SupervisorState {
         // Trees of components that read them arrive through `drain_runtime_events`.
         for runtime in self.entries.values().filter_map(|e| e.runtime.as_ref()) {
             let _ = runtime.set_entities(self.entities.clone());
+        }
+    }
+
+    /// Asks for the terminals of the hosts that are online, once they are others.
+    fn observe_terminals(&mut self, hosts: &[PluginHostSummary], first: bool) {
+        let online = hosts.iter().filter(|host| host.status == "online");
+        let others = online.filter(|host| host.server_id != self.server_id);
+        let others: BTreeSet<_> = others.map(|host| host.server_id.clone()).collect();
+        if !first && self.terminal_hosts == others {
+            return;
+        }
+        let own = &self.server_id;
+        self.terminals
+            .retain(|host, _| host == own || others.contains(host));
+        self.terminal_hosts.clone_from(&others);
+        if let Some(commands) = self.own_commands.clone() {
+            let request = PluginTimelineCommand::ObserveTerminals { others, commands };
+            let _ = self.timelines.send(request);
         }
     }
 
@@ -810,12 +849,7 @@ impl SupervisorState {
                 entities,
             } => {
                 if let Some(entities) = entities {
-                    let mut entities = Arc::unwrap_or_clone(entities);
-                    entities.terminals.clone_from(&self.entities.terminals);
-                    entities
-                        .terminals_error
-                        .clone_from(&self.entities.terminals_error);
-                    self.replace_entities(entities);
+                    self.replace_entities(Arc::unwrap_or_clone(entities));
                 }
                 let changed = {
                     let mut current = lock(&self.workspace_ids);
@@ -828,13 +862,14 @@ impl SupervisorState {
                     self.emit_snapshot();
                 }
             }
-            PluginPanelCommand::TerminalsChanged(terminals) => {
-                let mut entities = (*self.entities).clone();
-                (entities.terminals, entities.terminals_error) = match terminals {
-                    Ok(terminals) => (terminals, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                };
-                self.replace_entities(entities);
+            PluginPanelCommand::TerminalsChanged(host, terminals) => {
+                // It may come after they were given up.
+                if !self.terminal_readers.is_empty()
+                    && (host == self.server_id || self.terminal_hosts.contains(&host))
+                {
+                    self.terminals.insert(host, terminals);
+                    self.replace_entities((*self.entities).clone());
+                }
             }
             PluginPanelCommand::CompactChanged(compact) => {
                 if self.compact != compact {
@@ -1362,6 +1397,7 @@ impl SupervisorState {
         host.ui = Some((self.events.clone(), self.waker.clone()));
         host.timelines = self.timelines.clone();
         host.lang = self.lang.get();
+        host.entities = self.entities.clone();
         let host = Arc::new(host);
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
@@ -1374,7 +1410,6 @@ impl SupervisorState {
                 return;
             }
         };
-        let _ = runtime.set_entities(self.entities.clone());
         let _ = runtime.set_sidebar_view(self.sidebar_view.selection.as_deref());
         entry.host = Some(host);
         entry.runtime = Some(runtime);
@@ -2261,10 +2296,9 @@ impl SupervisorState {
         if self.terminal_readers.remove(plugin_id) && self.terminal_readers.is_empty() {
             let _ = self.timelines.send(PluginTimelineCommand::ForgetTerminals);
             // The next reader must not start from what may be gone by then.
-            let mut entities = (*self.entities).clone();
-            entities.terminals.clear();
-            entities.terminals_error = None;
-            self.replace_entities(entities);
+            self.terminals.clear();
+            self.terminal_hosts.clear();
+            self.replace_entities((*self.entities).clone());
         }
     }
 
@@ -2304,12 +2338,12 @@ impl SupervisorState {
                     }
                     PluginUiEvent::ComposerPillsChanged => render_composer = true,
                     PluginUiEvent::TerminalsObserved(true) => {
-                        // Once per host: every plugin reads the same list.
+                        // Once: every plugin reads the same list.
                         let first = self.terminal_readers.is_empty();
                         self.terminal_readers.insert(plugin_id.clone());
-                        if let Some(commands) = self.own_commands.clone().filter(|_| first) {
-                            let request = PluginTimelineCommand::ObserveTerminals(commands);
-                            let _ = self.timelines.send(request);
+                        if first {
+                            let entities = self.entities.clone();
+                            self.observe_terminals(&entities.hosts, true);
                         }
                     }
                     PluginUiEvent::TerminalsObserved(false) => {
@@ -2893,6 +2927,8 @@ struct DesktopPluginHost {
     /// The UI, which owns the composers.
     ui: Option<(Sender<BridgeEvent>, BridgeWaker)>,
     lang: Lang,
+    /// The directory the plugin starts with.
+    entities: Arc<PluginEntities>,
 }
 
 impl DesktopPluginHost {
@@ -2914,6 +2950,7 @@ impl DesktopPluginHost {
             timelines: tokio_mpsc::unbounded_channel().0,
             ui: None,
             lang: Lang::En,
+            entities: Arc::default(),
         }
     }
 
@@ -3139,6 +3176,10 @@ impl PluginClientHost for DesktopPluginHost {
         Some(self.server_id.clone())
     }
 
+    fn entities(&self) -> Arc<PluginEntities> {
+        self.entities.clone()
+    }
+
     fn session_connect(&self, operation_id: u64, server_id: &str, events: RpcEventSink) {
         let command = PluginTimelineCommand::Connect {
             operation_id,
@@ -3209,6 +3250,58 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminals_are_read_of_every_host_that_is_online() {
+        let (events, _received) = channel();
+        let control = tokio_mpsc::channel(1).0;
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        let (timelines, mut asked) = tokio_mpsc::unbounded_channel();
+        let (commands, _own) = channel();
+        state.timelines = timelines;
+        state.own_commands = Some(commands);
+        state.server_id = "own".into();
+        state.terminal_readers.insert(ID.into());
+        let mut directory = |state: &mut SupervisorState, far| {
+            let host = |id: &str, status| PluginHostSummary {
+                server_id: id.into(),
+                label: id.into(),
+                status,
+            };
+            let entities = PluginEntities {
+                hosts: vec![
+                    host("own", "online"),
+                    host("far", far),
+                    host("off", "error"),
+                ],
+                ..PluginEntities::default()
+            };
+            state.process_command(PluginPanelCommand::DirectoryChanged {
+                panel_workspaces: BTreeMap::new(),
+                workspace_ids: BTreeSet::new(),
+                entities: Some(Arc::new(entities)),
+            });
+            match asked.try_recv() {
+                Ok(PluginTimelineCommand::ObserveTerminals { others, .. }) => others,
+                _ => panic!("no terminals were asked for"),
+            }
+        };
+        assert_eq!(directory(&mut state, "online"), ["far".to_owned()].into());
+        for (host, terminals) in [
+            ("own", Ok(vec!["1".to_owned()])),
+            ("far", Ok(vec!["2".to_owned()])),
+            ("off", Ok(vec!["3".to_owned()])),
+        ] {
+            state.process_command(PluginPanelCommand::TerminalsChanged(host.into(), terminals));
+        }
+        assert_eq!(state.entities.terminals, ["2", "1"]);
+        let refused = Err("Update the host".to_owned());
+        state.process_command(PluginPanelCommand::TerminalsChanged("far".into(), refused));
+        assert_eq!(state.entities.terminals, ["1"]);
+        assert_eq!(state.entities.terminal_errors["far"], "Update the host");
+        assert!(directory(&mut state, "offline").is_empty());
+        assert!(state.entities.terminal_errors.is_empty());
+    }
 
     #[test]
     fn connected_without_plugins_skips_compact_layout() {

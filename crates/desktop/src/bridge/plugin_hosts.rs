@@ -3,7 +3,7 @@
 //! The plugins of each host run on their own panel supervisor and connections. What those of
 //! the other hosts tell the UI passes [`told`], as the same plugin may run for several hosts.
 use super::*;
-use paseo_plugin_ui::PluginEntities;
+use paseo_plugin_ui::{PluginEntities, PluginHostSummary};
 
 use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id, split_host_plugin};
 
@@ -15,6 +15,8 @@ pub(super) struct PluginHosts {
     /// What the UI shows, which a host that joins has not heard of.
     shown: Kept,
     labels: BTreeMap<String, String>,
+    /// The manager and the hosts it connects to.
+    configured: Vec<PluginHostSummary>,
     /// What plugins read of each host. All of them read all hosts (upstream
     /// `createPluginClientStateSource`).
     entities: BTreeMap<String, Arc<PluginEntities>>,
@@ -46,6 +48,7 @@ impl PluginHosts {
             displayed,
             shown: Kept::default(),
             labels: BTreeMap::new(),
+            configured: Vec::new(),
             entities: BTreeMap::new(),
             hosts: BTreeMap::new(),
             connector,
@@ -63,7 +66,8 @@ impl PluginHosts {
         let manager = &self.connector.manager_id;
         self.entities
             .retain(|id, _| id == manager || wanted.approved.contains_key(id));
-        if self.entities.len() != known {
+        if self.entities.len() != known || self.configured != wanted.hosts {
+            self.configured = wanted.hosts;
             self.tell_entities();
         }
         if self.labels != wanted.labels {
@@ -148,6 +152,13 @@ impl PluginHosts {
     /// Tells the plugins what the UI shows: those of the displayed host all of it, and the
     /// others what is not about its workspaces.
     pub(super) fn show(&mut self, mut command: PluginPanelCommand) {
+        if let PluginPanelCommand::ComposerChanged(mount) = &mut command
+            && let Some(server) = mount.server_id.clone()
+        {
+            let host = Some(&*server).filter(|id| *id != self.connector.manager_id);
+            own_pills(mount, host);
+            return self.send(Some(&server), command);
+        }
         if let PluginPanelCommand::DirectoryChanged { entities, .. } = &mut command
             && let Some(own) = entities
         {
@@ -185,17 +196,15 @@ impl PluginHosts {
         let others = self.entities.iter().filter(|(id, _)| *id != manager);
         let others = others.map(|(_, entities)| entities);
         let mut all = self.entities.get(manager).into_iter().chain(others);
-        let Some(first) = all.next() else {
-            return Arc::default();
-        };
-        let mut first = first.clone();
+        let mut every = all.next().cloned().unwrap_or_default();
+        let first = Arc::make_mut(&mut every);
+        first.hosts.clone_from(&self.configured);
         for other in all {
-            let first = Arc::make_mut(&mut first);
             first.workspaces.extend_from_slice(&other.workspaces);
             first.agents.extend_from_slice(&other.agents);
             first.projects.extend_from_slice(&other.projects);
         }
-        first
+        every
     }
 
     /// Until the directory of the displayed host came, there is nothing to tell.
@@ -229,10 +238,7 @@ impl PluginHosts {
     ) -> Option<PluginPanelCommand> {
         use PluginPanelCommand as Command;
         let displayed = host == self.displayed.as_deref();
-        let own = |id: &str| {
-            let (plugin, server) = split_host_plugin(id);
-            (server == host).then(|| plugin.to_owned())
-        };
+        let own = |id: &str| own_id(id, host);
         let mut command = command.clone();
         match &mut command {
             Command::CompactChanged(_) => {}
@@ -280,13 +286,7 @@ impl PluginHosts {
                 workspace_ids.clear();
             }
             _ if !displayed => return None,
-            Command::ComposerChanged(mount) => {
-                for open in [&mut mount.popover, &mut mount.menu] {
-                    *open = open
-                        .take()
-                        .and_then(|(plugin, surface)| Some((own(&plugin)?, surface)));
-                }
-            }
+            Command::ComposerChanged(mount) => own_pills(mount, host),
             Command::FilePanelsChanged(mounts) => {
                 mounts.panels.retain_mut(|panel| {
                     let id = own(&panel.plugin_id);
@@ -314,6 +314,20 @@ impl PluginHosts {
             }
         }
         self.rows = rows;
+    }
+}
+
+/// The id that a plugin of `host` has there.
+fn own_id(id: &str, host: Option<&str>) -> Option<String> {
+    let (plugin, server) = split_host_plugin(id);
+    (server == host).then(|| plugin.to_owned())
+}
+
+fn own_pills(mount: &mut crate::plugin_composer::ComposerMount, host: Option<&str>) {
+    for open in [&mut mount.popover, &mut mount.menu] {
+        *open = open
+            .take()
+            .and_then(|(plugin, surface)| Some((own_id(&plugin, host)?, surface)));
     }
 }
 

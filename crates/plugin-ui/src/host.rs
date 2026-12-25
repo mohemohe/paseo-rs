@@ -536,6 +536,8 @@ pub(crate) struct PluginClientHostState {
     pub next_context_id: u64,
     pub next_instance_id: u64,
     pub client_paseo: Option<JsObject>,
+    /// The APIs of the other hosts, see `hosts.js`.
+    pub paseo_hosts: Option<JsObject>,
     /// The directory the host published last, and how many it has published.
     pub entities: Arc<crate::PluginEntities>,
     pub entities_revision: u64,
@@ -564,6 +566,7 @@ impl PluginClientHostState {
         shared: SharedStateHandle,
         shallow_equal: JsFunction,
     ) -> Self {
+        let entities = host.entities();
         Self {
             locale: host.locale(),
             host,
@@ -624,7 +627,8 @@ impl PluginClientHostState {
             next_context_id: 1,
             next_instance_id: 1,
             client_paseo: None,
-            entities: Arc::default(),
+            paseo_hosts: None,
+            entities,
             entities_revision: 0,
             terminals_observed: false,
             entity_readers: BTreeMap::new(),
@@ -801,8 +805,9 @@ impl PluginClientHostState {
             "agents" => old.agents != self.entities.agents,
             "terminals" => {
                 old.terminals != self.entities.terminals
-                    || old.terminals_error != self.entities.terminals_error
+                    || old.terminal_errors != self.entities.terminal_errors
             }
+            "hosts" => old.hosts != self.entities.hosts,
             _ => old.projects != self.entities.projects,
         };
         let watches = self.entity_watches.iter().map(|(id, watches)| {
@@ -5710,7 +5715,7 @@ fn select_changed_entity(
 
 fn entity_kind(args: &[JsValue]) -> Option<&'static str> {
     let kind = args.first()?.as_string()?.to_std_string_escaped();
-    let mut kinds = ["workspaces", "agents", "projects", "terminals"].into_iter();
+    let mut kinds = ["workspaces", "agents", "projects", "terminals", "hosts"].into_iter();
     kinds.find(|known| kind == *known)
 }
 
@@ -5756,12 +5761,18 @@ fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 
 fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let entities = HostStateHandle::get(context)?.0.borrow().entities.clone();
+    let hosts = entities
+        .hosts
+        .iter()
+        .map(|host| serde_json::json!(host).to_string());
+    let hosts = hosts.collect();
     let object = JsObject::with_object_proto(context.intrinsics());
     for (kind, texts) in [
         ("workspaces", &entities.workspaces),
         ("agents", &entities.agents),
         ("projects", &entities.projects),
         ("terminals", &entities.terminals),
+        ("hosts", &hosts),
     ] {
         let texts = texts
             .iter()
@@ -5769,10 +5780,10 @@ fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
         let texts = JsArray::from_iter(texts, context);
         object.set(JsString::from(kind), texts, true, context)?;
     }
-    let error = entities.terminals_error.as_deref().map(JsString::from);
-    let error = error.map_or_else(JsValue::null, JsValue::from);
+    let errors: Vec<_> = entities.terminal_errors.iter().collect();
+    let errors = JsString::from(serde_json::json!(errors).to_string()).into();
     let host = JsString::from(entities.host.as_str()).into();
-    Ok(JsArray::from_iter([object.into(), error, host], context).into())
+    Ok(JsArray::from_iter([object.into(), errors, host], context).into())
 }
 
 /// The id and label of the host this component shows.
@@ -5797,7 +5808,7 @@ fn client_play_audio(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
     Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
 }
 
-/// Reaches the plugin's own host only, which is also the only one in `useHosts`.
+/// Upstream's `createPluginHosts`: the API of a host of `useHosts` that is online.
 fn client_get_paseo_client(
     _: &JsValue,
     args: &[JsValue],
@@ -5806,12 +5817,57 @@ fn client_get_paseo_client(
     let asked = args.first().and_then(JsValue::as_string);
     let asked = asked.map(|id| id.to_std_string_escaped());
     let state = HostStateHandle::get(context)?;
-    let own = state.0.borrow().entities.host.clone();
-    if let Some(asked) = asked.filter(|asked| !own.is_empty() && *asked != own) {
-        let message = format!("Unknown Paseo host: {asked}");
-        return Err(JsNativeError::error().with_message(message).into());
-    }
-    use_paseo(&JsValue::undefined(), &[], context)
+    let (own, paseo_hosts) = {
+        let state = state.0.borrow();
+        let own = Some(state.entities.host.clone()).filter(|own| !own.is_empty());
+        let own = own.or_else(|| state.host.server_id());
+        (own, state.paseo_hosts.clone())
+    };
+    let Some(asked) = asked.filter(|asked| own.as_ref().is_some_and(|own| own != asked)) else {
+        return use_paseo(&JsValue::undefined(), &[], context);
+    };
+    let asked = [JsString::from(asked).into()];
+    paseo_host_connected(&JsValue::undefined(), &asked, context)?;
+    let hosts = paseo_hosts.ok_or_else(|| type_error("the plugin is starting"))?;
+    let client = extract_function(&hosts, "client", context)?;
+    client.call(&JsValue::undefined(), &asked, context)
+}
+
+/// Throws unless the host with the id in the arguments is online.
+pub(crate) fn paseo_host_connected(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let asked = args.first().and_then(JsValue::as_string);
+    let asked = asked.map(|id| id.to_std_string_escaped());
+    let asked = asked.unwrap_or_default();
+    let entities = HostStateHandle::get(context)?.0.borrow().entities.clone();
+    let host = entities.hosts.iter().find(|host| host.server_id == asked);
+    let refusal = match host.map(|host| host.status) {
+        Some("online") => return Ok(JsValue::undefined()),
+        Some(_) => format!("Paseo host is disconnected: {asked}"),
+        None => format!("Unknown Paseo host: {asked}"),
+    };
+    Err(JsNativeError::error().with_message(refusal).into())
+}
+
+/// Lets go of the APIs of hosts that are no longer in the directory.
+pub(crate) fn keep_paseo_hosts(context: &mut Context) -> JsResult<()> {
+    let state = HostStateHandle::get(context)?;
+    let (entities, hosts) = {
+        let state = state.0.borrow();
+        (state.entities.clone(), state.paseo_hosts.clone())
+    };
+    let Some(hosts) = hosts else {
+        return Ok(());
+    };
+    let known = entities.hosts.iter();
+    let known = known.map(|host| JsString::from(host.server_id.as_str()).into());
+    let known = JsArray::from_iter(known, context).into();
+    let keep = extract_function(&hosts, "keep", context)?;
+    keep.call(&JsValue::undefined(), &[known], context)?;
+    Ok(())
 }
 
 fn client_open_external_url(
@@ -5823,10 +5879,12 @@ fn client_open_external_url(
 }
 
 pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
-    let paseo = crate::client_paseo::create(context)?;
+    let (paseo, paseo_hosts) = crate::client_paseo::create(context)?;
     {
         let state = HostStateHandle::get(context)?;
-        state.0.borrow_mut().client_paseo = Some(paseo.clone());
+        let mut state = state.0.borrow_mut();
+        state.client_paseo = Some(paseo.clone());
+        state.paseo_hosts = Some(paseo_hosts);
     }
     let i18n = client_i18n(context);
     let sidebar_view = crate::sidebar_view::create(context)?;
