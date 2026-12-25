@@ -11,8 +11,12 @@ use unicode_width::UnicodeWidthChar;
 
 mod block;
 mod ex;
+mod format;
+mod insert;
 mod places;
+mod symbols;
 
+use ex::Confirm;
 use places::{Places, Visual, changed};
 
 #[cfg(test)]
@@ -27,6 +31,7 @@ const DOWN: char = '\u{f701}';
 const LEFT: char = '\u{f702}';
 const RIGHT: char = '\u{f703}';
 const DELETE: char = '\u{f728}';
+const INSERT: char = '\u{f727}';
 const HOME: char = '\u{f729}';
 const END: char = '\u{f72b}';
 
@@ -34,16 +39,22 @@ const END: char = '\u{f72b}';
 const fn ctrl(c: char) -> char {
     (c as u8 & 0x1f) as char
 }
+const CTRL_A: char = ctrl('a');
 const CTRL_B: char = ctrl('b');
 const CTRL_D: char = ctrl('d');
 const CTRL_E: char = ctrl('e');
 const CTRL_F: char = ctrl('f');
 const CTRL_I: char = ctrl('i');
+const CTRL_N: char = ctrl('n');
 const CTRL_O: char = ctrl('o');
+const CTRL_P: char = ctrl('p');
 const CTRL_Q: char = ctrl('q');
 const CTRL_R: char = ctrl('r');
+const CTRL_T: char = ctrl('t');
 const CTRL_U: char = ctrl('u');
 const CTRL_V: char = ctrl('v');
+const CTRL_W: char = ctrl('w');
+const CTRL_X: char = ctrl('x');
 const CTRL_Y: char = ctrl('y');
 
 /// What one level of `>` adds, as CodeMirror's default `indentUnit`.
@@ -66,8 +77,8 @@ fn input(event: &KeyEvent) -> Option<char> {
             '[' => Some(ESCAPE),
             // Elsewhere it copies.
             'c' if mac => Some(ESCAPE),
-            // Elsewhere it pastes.
-            'v' if mac => Some(CTRL_V),
+            // Elsewhere these select everything, cut, paste and open or close tabs.
+            'a' | 'n' | 'p' | 't' | 'v' | 'w' | 'x' if mac => Some(ctrl(c)),
             'b' | 'd' | 'e' | 'f' | 'i' | 'o' | 'q' | 'r' | 'u' | 'y' => Some(ctrl(c)),
             _ => None,
         };
@@ -97,6 +108,9 @@ fn input(event: &KeyEvent) -> Option<char> {
         Key::Down => DOWN,
         Key::Home => HOME,
         Key::End => END,
+        Key::PageUp => CTRL_B,
+        Key::PageDown => CTRL_F,
+        Key::Insert => INSERT,
         _ => return None,
     })
 }
@@ -146,6 +160,8 @@ pub(crate) enum Ask {
     Rows(isize),
     /// The place in the row that is so many from the edge of the viewport.
     Row(Place, usize),
+    /// The start of the row, or its end.
+    Edge(bool),
     /// Scrolls so many rows down, or up when negative. The answer is the place that keeps the
     /// cursor in the viewport, if it has to move.
     Scroll(isize),
@@ -163,6 +179,8 @@ pub(crate) enum Answer {
 pub(crate) enum Notice {
     NotFound(String),
     Unknown(String),
+    /// Whether to put this in place of the match the cursor is at.
+    Replace(String),
 }
 
 /// What the files share, as upstream's editors do.
@@ -177,6 +195,8 @@ pub(crate) struct Memory {
     highlight: bool,
     /// The last command after `:`.
     ex: Option<String>,
+    /// What was searched for and the commands after `:`.
+    history: [Vec<String>; 2],
     macros: HashMap<char, Vec<Step>>,
     /// The macro that is being recorded.
     recording: Option<(char, Vec<Step>)>,
@@ -275,13 +295,20 @@ enum Motion {
     Page(isize),
     /// Down, or up when negative, as the lines wrap.
     Rows(isize),
+    /// The start of the row, or its end.
+    Edge(bool),
     /// The top, the middle or the bottom of the viewport.
     Screen(Place),
     /// The mark, or its line.
     Mark(char, bool),
+    /// The next mark, or the one before when not `true`, and whether to its line.
+    NextMark(bool, bool),
+    /// The next of such symbols, or the one before.
+    Symbol(char, bool),
     Search(String, bool),
     SearchAgain(bool),
-    SearchWord(bool),
+    /// The word under the cursor, back when the first is, and as a whole word when the second is.
+    SearchWord(bool, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -302,6 +329,8 @@ enum Target {
     Object(Object, bool),
     /// The visual selection, as lines or as it is.
     Selection(bool),
+    /// The match under the cursor or the next one, or the one before.
+    Match(bool),
     /// The lines of the visual selection, from the block's first column on.
     Rest,
 }
@@ -316,6 +345,9 @@ enum Operator {
     Lower,
     Upper,
     Toggle,
+    Rot13,
+    /// Breaks long lines and joins short ones, and leaves the cursor where it is when `true`.
+    Wrap(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -323,6 +355,8 @@ enum InsertAt {
     Cursor,
     After,
     LineStart,
+    /// Before the indentation.
+    Column,
     LineEnd,
     LineBelow,
     LineAbove,
@@ -331,6 +365,8 @@ enum InsertAt {
     End,
     /// Where typing ended.
     Last,
+    /// At the cursor, over what is there.
+    Over,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,7 +377,10 @@ enum Command {
     Replace(char),
     /// `~`, which moves on.
     Toggle,
-    Paste(bool),
+    /// `p`, or `P`, and whether it is indented as the line of the cursor.
+    Paste(bool, bool),
+    /// Adds to the number at the cursor.
+    Add(i64),
     /// `J`, or `gJ`, which leaves the space between the lines as it is.
     Join(bool),
     Undo,
@@ -354,8 +393,13 @@ enum Command {
     Select(Object, bool),
     /// `o`, or `O`, which stays on the line in a block.
     SwapEnds(bool),
-    Place(Place),
+    /// And whether the cursor goes to the first character of its line.
+    Place(Place, bool),
     Scroll(isize),
+    /// Selects the match under the cursor or the next one, or the one before.
+    SelectMatch(bool),
+    /// Types a register.
+    Type,
     Mark(char),
     /// Through the places jumped from.
     Jump(isize),
@@ -391,6 +435,15 @@ struct Repeat {
     /// before it.
     typed: String,
     deleted: usize,
+}
+
+/// Where typing goes on after the command that follows `Ctrl-o`.
+struct Once {
+    /// It was at the end of a line.
+    last: bool,
+    text: String,
+    at: usize,
+    over: bool,
 }
 
 /// The text an operator works on.
@@ -448,10 +501,21 @@ pub(crate) struct Vim {
     /// What the command that runs asks for besides editing.
     copied: Option<String>,
     save: bool,
+    /// The replace mode, and what each character typed in it replaced.
+    over: bool,
+    replaced: Vec<String>,
+    /// The insert mode waits for one command.
+    once: Option<Once>,
+    /// `:s` asks about each match.
+    confirm: Option<Confirm>,
+    /// What was typed of the line that the arrows complete, and which one shows.
+    recalled: Option<(String, usize)>,
     /// The next change is the key's that was left to the editor.
     passed: bool,
+    /// The next change is one of a paste.
+    pasted: bool,
     /// Which search it was, the text and where the pattern is in it.
-    found: RefCell<(usize, String, Vec<Range<usize>>)>,
+    found: RefCell<(String, String, Vec<Range<usize>>)>,
 }
 
 enum Stop {
@@ -510,8 +574,8 @@ impl Keys<'_> {
         Ok(match c {
             'h' | LEFT | BACKSPACE => Left,
             'l' | RIGHT | ' ' => Right,
-            'j' | DOWN => Lines(1, false),
-            'k' | UP => Lines(-1, false),
+            'j' | DOWN | CTRL_N => Lines(1, false),
+            'k' | UP | CTRL_P => Lines(-1, false),
             '+' | '\n' => Lines(1, true),
             '-' => Lines(-1, true),
             '_' => FirstNonBlank,
@@ -530,6 +594,9 @@ impl Keys<'_> {
                 'E' => Word(WordTo::BackEnd, true),
                 'j' | DOWN => Rows(1),
                 'k' | UP => Rows(-1),
+                '0' | '^' | HOME => Edge(false),
+                '$' | END => Edge(true),
+                c @ ('*' | '#') => SearchWord(c == '#', false),
                 _ => return Err(Stop::Invalid),
             },
             'f' => find(self.literal()?, false, false),
@@ -553,8 +620,12 @@ impl Keys<'_> {
             CTRL_B => Page(-2),
             'n' => SearchAgain(false),
             'N' => SearchAgain(true),
-            '*' => SearchWord(false),
-            '#' => SearchWord(true),
+            '*' | '#' => SearchWord(c == '#', true),
+            ']' | '[' => match self.next()? {
+                to @ ('\'' | '`') => NextMark(c == ']', to == '\''),
+                to if symbols::is_symbol(to) => Symbol(to, c == ']'),
+                _ => return Err(Stop::Invalid),
+            },
             '/' | '?' => Search(self.line()?, c == '?'),
             _ => return Err(Stop::Invalid),
         })
@@ -583,14 +654,17 @@ impl Keys<'_> {
             'i' | 'a' => Target::Object(self.object()?, c == 'a'),
             _ if c == key => Target::Lines,
             // `gUgU`, as well as `gUU`.
-            'g' if cased(op) && self.0.peek() == Some(&key) => Target::Lines,
+            'g' if of_two_keys(op) && self.0.peek() == Some(&key) => Target::Lines,
+            'g' if matches!(self.0.peek(), Some('n' | 'N')) => Target::Match(self.next()? == 'N'),
             _ => Target::Motion(self.motion(c)?),
         })
     }
 }
 
-fn cased(op: Operator) -> bool {
-    matches!(op, Operator::Lower | Operator::Upper | Operator::Toggle)
+/// Whether the operator begins with `g`.
+fn of_two_keys(op: Operator) -> bool {
+    use Operator::*;
+    matches!(op, Lower | Upper | Toggle | Rot13 | Wrap(_))
 }
 
 fn named(c: char) -> bool {
@@ -631,6 +705,9 @@ impl Keys<'_> {
                 Some('u') => Some(Operator::Lower),
                 Some('U') => Some(Operator::Upper),
                 Some('~') => Some(Operator::Toggle),
+                Some('?') => Some(Operator::Rot13),
+                Some('q') => Some(Operator::Wrap(false)),
+                Some('w') => Some(Operator::Wrap(true)),
                 _ => None,
             },
             _ => None,
@@ -647,12 +724,12 @@ impl Keys<'_> {
         let operate = |op, motion| Operate(op, Target::Motion(motion));
         let selection = |op, lines| Operate(op, Target::Selection(lines));
         let command = match c {
-            'z' => Place(match keys.next()? {
-                'z' | '.' => self::Place::Center,
-                't' | '\n' => self::Place::Top,
-                'b' | '-' => self::Place::Bottom,
+            'z' => match keys.next()? {
+                c @ ('z' | '.') => Place(self::Place::Center, c == '.'),
+                c @ ('t' | '\n') => Place(self::Place::Top, c == '\n'),
+                c @ ('b' | '-') => Place(self::Place::Bottom, c == '-'),
                 _ => return Err(Stop::Invalid),
-            }),
+            },
             'r' => match keys.0.peek() {
                 Some('\n') => Replace('\n'),
                 _ => Replace(keys.literal()?),
@@ -661,7 +738,8 @@ impl Keys<'_> {
             'V' => Visual(Mode::VisualLine),
             CTRL_V | CTRL_Q => Visual(Mode::VisualBlock),
             'J' => Join(true),
-            'p' | 'P' => Paste(c == 'P'),
+            'p' | 'P' => Paste(c == 'P', false),
+            '[' | ']' if keys.0.next_if_eq(&'p').is_some() => Paste(c == '[', true),
             'm' => Mark(keys.literal()?),
             'q' => Record(keys.literal()?),
             '@' => Play(keys.literal()?),
@@ -670,6 +748,7 @@ impl Keys<'_> {
             CTRL_Y => Scroll(-1),
             'g' if keys.0.next_if_eq(&'J').is_some() => Join(false),
             'g' if keys.0.next_if_eq(&'v').is_some() => Reselect,
+            'g' if matches!(keys.0.peek(), Some('n' | 'N')) => SelectMatch(keys.next()? == 'N'),
             _ if visual => match c {
                 'x' | DELETE => selection(Operator::Delete, false),
                 'X' => selection(Operator::Delete, true),
@@ -695,9 +774,13 @@ impl Keys<'_> {
             'S' => Operate(Operator::Change, Target::Lines),
             'Y' => Operate(Operator::Yank, Target::Lines),
             'g' if keys.0.next_if_eq(&'i').is_some() => Insert(InsertAt::Last),
+            'g' if keys.0.next_if_eq(&'I').is_some() => Insert(InsertAt::Column),
+            'R' => Insert(InsertAt::Over),
+            CTRL_A => Add(1),
+            CTRL_X => Add(-1),
             CTRL_O => Jump(-1),
             CTRL_I => Jump(1),
-            'i' => Insert(InsertAt::Cursor),
+            'i' | INSERT => Insert(InsertAt::Cursor),
             'a' => Insert(InsertAt::After),
             'I' => Insert(InsertAt::LineStart),
             'A' => Insert(InsertAt::LineEnd),
@@ -1092,6 +1175,11 @@ fn compile(pattern: &str, ignore_case: bool) -> Option<Regex> {
         .ok()
 }
 
+/// `pattern` as it is searched for: any capital in it tells the cases apart.
+fn smart(pattern: &str) -> Option<Regex> {
+    compile(pattern, !pattern.chars().any(char::is_uppercase))
+}
+
 fn search(text: &str, from: usize, regex: &Regex, back: bool, count: usize) -> Option<usize> {
     let starts: Vec<usize> = regex
         .find_iter(text)
@@ -1229,6 +1317,7 @@ impl Vim {
     pub(crate) fn mode(&self, edit: &TextEdit) -> &'static str {
         match self.current(edit) {
             Mode::Normal => "NORMAL",
+            Mode::Insert if self.over => "REPLACE",
             Mode::Insert => "INSERT",
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => "VISUAL",
         }
@@ -1247,14 +1336,23 @@ impl Vim {
     pub(crate) fn matches(&self, memory: &Memory, text: &str) -> Vec<Range<usize>> {
         // Many more would not help to find one.
         const MOST: usize = 2000;
-        let Some(search) = memory.search.as_ref().filter(|_| memory.highlight) else {
+        // What is being typed shows before what was searched for.
+        let typed = self.prompt().and_then(|line| line.strip_prefix(['/', '?']));
+        let typed = typed.filter(|pattern| !pattern.is_empty());
+        if typed.is_none() && !memory.highlight {
             return Vec::new();
-        };
+        }
+        let which = typed.map_or_else(|| memory.searches.to_string(), |typed| format!("/{typed}"));
         let mut found = self.found.borrow_mut();
-        if found.0 != memory.searches || found.1 != text {
-            let matches = search.regex.find_iter(text).map(|found| found.range());
+        if found.0 != which || found.1 != text {
+            let regex = match typed {
+                Some(pattern) => smart(pattern),
+                None => memory.search.as_ref().map(|search| search.regex.clone()),
+            };
+            let matches = regex.iter().flat_map(|regex| regex.find_iter(text));
+            let matches = matches.map(|found| found.range());
             let matches = matches.filter(|found| !found.is_empty()).take(MOST);
-            *found = (memory.searches, text.to_owned(), matches.collect());
+            *found = (which, text.to_owned(), matches.collect());
         }
         found.2.clone()
     }
@@ -1354,6 +1452,8 @@ impl Vim {
 
     fn insert_mode(&mut self, edit: &TextEdit, count: usize, indented: bool) {
         self.mode = Mode::Insert;
+        (self.over, self.once) = (false, None);
+        self.replaced.clear();
         // What is selected is about to be replaced.
         let (start, end) = edit.range();
         self.insert = Some(Insert {
@@ -1367,20 +1467,46 @@ impl Vim {
         });
     }
 
+    /// The command that types at the cursor as now.
+    fn typing(&self) -> InsertAt {
+        if self.over {
+            InsertAt::Over
+        } else {
+            InsertAt::Cursor
+        }
+    }
+
     /// Typing starts over where the caret went, as an insertion of its own.
     fn follow_caret(&mut self, edit: &TextEdit) {
-        let (start, end) = edit.range();
-        if let Some(insert) = &mut self.insert
-            && edit.text.len().checked_sub(insert.tail) != Some(end)
+        self.follow_typing(edit, 0);
+    }
+
+    /// As `follow_caret`, when so much before the caret has just been typed there.
+    fn follow_typing(&mut self, edit: &TextEdit, typed: usize) {
+        let end = edit.range().1;
+        let at = |insert: &Insert| edit.text.len().checked_sub(insert.tail);
+        if self
+            .insert
+            .as_ref()
+            .is_some_and(|insert| at(insert) != Some(end))
         {
+            self.start_over(edit, typed);
+        }
+    }
+
+    fn start_over(&mut self, edit: &TextEdit, typed: usize) {
+        let (start, end) = edit.range();
+        let start = start - typed;
+        if let Some(insert) = &mut self.insert {
             insert.at = start;
             insert.tail = edit.text.len() - end;
             insert.head = edit.text[line_start(&edit.text, start)..start].to_owned();
             insert.count = 1;
             insert.indented = false;
             insert.rows.clear();
+            self.replaced.clear();
             self.repeat = Some(Repeat {
-                command: Command::Insert(InsertAt::Cursor),
+                command: Command::Insert(self.typing()),
                 count: None,
                 register: None,
                 span: None,
@@ -1392,6 +1518,7 @@ impl Vim {
 
     fn leave_insert(&mut self, edit: &mut TextEdit) -> bool {
         self.mode = Mode::Normal;
+        self.over = false;
         let mut edited = false;
         if edit.anchor != edit.focus {
             edit.set_caret(edit.focus);
@@ -1457,6 +1584,7 @@ impl Vim {
         if recording {
             memory.record(Step::Key(event.clone()));
         }
+        self.pasted = false;
         self.passed = !outcome.consumed
             && matches!(
                 event.key,
@@ -1481,13 +1609,19 @@ impl Vim {
         page: usize,
     ) -> Outcome {
         let mut outcome = Outcome::default();
-        let Some(typed) = self.waiting.take().filter(|_| self.mode != Mode::Insert) else {
+        let Some(typed) = self.waiting.take() else {
             return outcome;
         };
+        if self.mode == Mode::Insert && typed.command != Command::Type {
+            return outcome;
+        }
         self.places.follow(&edit.text);
         self.sync(edit);
         if let Answer::Text(text) = &answer {
             if text.is_empty() {
+                self.show(edit);
+                self.resume_insert(edit);
+                self.keep(edit, read_only);
                 return outcome;
             }
             // What was copied here is still lines or a block.
@@ -1505,6 +1639,7 @@ impl Vim {
         self.perform(memory, edit, typed, read_only, page, &mut outcome);
         self.answer = None;
         self.show(edit);
+        self.resume_insert(edit);
         self.keep(edit, read_only);
         outcome
     }
@@ -1546,6 +1681,9 @@ impl Vim {
             return outcome;
         };
         if self.mode == Mode::Insert {
+            if let Some(outcome) = self.insert_key(memory, edit, key) {
+                return outcome;
+            }
             if key == ESCAPE {
                 outcome.consumed = true;
                 outcome.edited = self.leave_insert(edit);
@@ -1560,7 +1698,9 @@ impl Vim {
     pub(crate) fn paste(&mut self, memory: &mut Memory, edit: &mut TextEdit, text: &str) -> bool {
         memory.record(Step::Text(text.to_owned()));
         self.passed = true;
-        self.take_paste(edit, text)
+        let taken = self.take_paste(edit, text);
+        self.pasted = !taken && !text.is_empty();
+        taken
     }
 
     fn take_paste(&mut self, edit: &mut TextEdit, text: &str) -> bool {
@@ -1604,14 +1744,28 @@ impl Vim {
         page: usize,
     ) -> Option<Outcome> {
         if self.mode == Mode::Insert {
-            self.follow_caret(edit);
             let typed = self.places.typed(&edit.text, edit.focus);
+            self.follow_typing(edit, typed.map_or(0, str::len));
+            // Otherwise it took the place of what was selected.
+            let added = typed.is_some();
             let changed = self.places.follow(&edit.text);
             let typed = typed.or(changed);
-            if let Some(text) = typed.filter(|text| !self.passed && !text.is_empty()) {
-                memory.record(Step::Text(text.to_owned()));
+            let pasted = std::mem::take(&mut self.pasted);
+            let passed = std::mem::take(&mut self.passed);
+            if !added && (pasted || !passed) {
+                self.replaced.clear();
             }
-            self.passed = false;
+            if let Some(text) = typed.filter(|text| !text.is_empty()) {
+                let text = text.to_owned();
+                // A key made room for itself.
+                if added && (pasted || !passed) {
+                    self.type_over(edit, &text);
+                    self.places.follow(&edit.text);
+                }
+                if !passed {
+                    memory.record(Step::Text(text));
+                }
+            }
             return None;
         }
         let (undo, redo) = edit.history_len();
@@ -1649,6 +1803,30 @@ impl Vim {
         Some(Outcome::default())
     }
 
+    /// Puts the line of the history before or after the one `recalled` in the prompt.
+    fn recall(
+        &mut self,
+        memory: &Memory,
+        at: usize,
+        back: bool,
+        recalled: Option<(String, usize)>,
+    ) {
+        let history = &memory.history[usize::from(self.keys[at..].starts_with(':'))];
+        let typed = self.keys[at + 1..].to_owned();
+        let (typed, shown) = recalled.unwrap_or((typed, history.len()));
+        let mut lines = history.iter().enumerate();
+        let fits = |(_, line): &(usize, &String)| line.starts_with(&typed);
+        let found = if back {
+            lines.by_ref().take(shown).filter(fits).last()
+        } else {
+            lines.by_ref().skip(shown + 1).find(fits)
+        };
+        let index = found.map_or(if back { shown } else { history.len() }, |found| found.0);
+        self.keys.truncate(at + 1);
+        self.keys.push_str(history.get(index).unwrap_or(&typed));
+        self.recalled = Some((typed, index));
+    }
+
     /// Adds the first line of `text` to the search pattern.
     fn extend_search(&mut self, text: &str) {
         let line = text.lines().next().unwrap_or_default();
@@ -1664,11 +1842,29 @@ impl Vim {
         read_only: bool,
         page: usize,
     ) -> Outcome {
+        let outcome = self.command_key(memory, edit, key, read_only, page);
+        self.resume_insert(edit);
+        outcome
+    }
+
+    fn command_key(
+        &mut self,
+        memory: &mut Memory,
+        edit: &mut TextEdit,
+        key: char,
+        read_only: bool,
+        page: usize,
+    ) -> Outcome {
         let mut outcome = Outcome {
             consumed: true,
             ..Default::default()
         };
         self.notice = None;
+        if self.confirms(edit, read_only) {
+            outcome.edited = self.confirm_key(edit, key);
+            self.show(edit);
+            return outcome;
+        }
         if self.mode.visual() {
             self.places.visual = Some(Visual {
                 mode: self.mode,
@@ -1690,7 +1886,9 @@ impl Vim {
                 return outcome;
             }
         }
+        let recalled = self.recalled.take();
         if key == ESCAPE {
+            self.once = None;
             if self.keys.is_empty() && self.mode.visual() {
                 self.mode = Mode::Normal;
                 self.cursor = clamp(&edit.text, self.cursor);
@@ -1709,6 +1907,14 @@ impl Vim {
                 }
                 return outcome;
             }
+            if key == CTRL_U {
+                self.keys.truncate(at + 1);
+                return outcome;
+            }
+            if matches!(key, UP | DOWN) {
+                self.recall(memory, at, key == UP, recalled);
+                return outcome;
+            }
             if key != '\n' && (key.is_control() || named(key)) {
                 return outcome;
             }
@@ -1722,6 +1928,14 @@ impl Vim {
                 return outcome;
             }
             Err(Stop::Invalid) | Ok(_) => {}
+        }
+        if let Some(line) = self.prompt()
+            && let Some(first) = line.chars().next()
+        {
+            let line = line[1..].trim_end_matches('\n');
+            let history = &mut memory.history[usize::from(first == ':')];
+            history.retain(|before| before != line);
+            history.push(line.to_owned());
         }
         self.keys.clear();
         self.prompt = None;
@@ -1754,10 +1968,11 @@ impl Vim {
             Command::Move(motion) | Command::Operate(_, Target::Motion(motion)) => match motion {
                 Motion::Rows(by) => Some(Ask::Rows(by * times as isize)),
                 Motion::Screen(place) => Some(Ask::Row(*place, times - 1)),
+                Motion::Edge(end) => Some(Ask::Edge(*end)),
                 _ => None,
             },
             Command::Scroll(by) => Some(Ask::Scroll(by * times as isize)),
-            Command::Paste(_) if is_clipboard(typed.register) => Some(Ask::Clipboard),
+            Command::Paste(..) if is_clipboard(typed.register) => Some(Ask::Clipboard),
             _ => None,
         }
     }
@@ -1777,8 +1992,18 @@ impl Vim {
             command,
         } = typed;
         self.register = register;
+        if matches!(command, Command::Move(_))
+            && let Some(once) = &mut self.once
+        {
+            once.last = false;
+        }
         match command {
-            Command::Place(place) => outcome.place = Some(place),
+            Command::Place(place, first) => {
+                outcome.place = Some(place);
+                if first {
+                    self.cursor = clamp(&edit.text, first_non_blank(&edit.text, self.cursor));
+                }
+            }
             Command::Ex(line) => {
                 outcome.edited = self.ex(memory, edit, &line, read_only, page);
             }
@@ -1799,6 +2024,7 @@ impl Vim {
                         | Command::Mark(_)
                         | Command::Jump(_)
                         | Command::Record(_)
+                        | Command::SelectMatch(_)
                 );
                 if reads || !read_only {
                     outcome.edited = self.run(memory, edit, count, command, page);
@@ -1835,6 +2061,7 @@ impl Vim {
         if line.is_none() && steps.is_none() {
             return false;
         }
+        let once = self.once.take();
         memory.played = Some(name);
         memory.playing.push(name);
         let newline = edit.return_inserts_newline();
@@ -1858,6 +2085,7 @@ impl Vim {
                 break;
             }
         }
+        self.once = once;
         edit.set_return_inserts_newline(newline);
         memory.playing.pop();
         edited
@@ -1890,7 +2118,7 @@ impl Vim {
                     return self.press(memory, edit, key, read_only, page).edited;
                 }
                 if !self.take_paste(edit, text) && !read_only {
-                    edit.insert(text);
+                    self.insert_over(edit, text);
                 }
             }
         }
@@ -1917,7 +2145,8 @@ impl Vim {
             Command::Insert(_)
                 | Command::Replace(_)
                 | Command::Toggle
-                | Command::Paste(_)
+                | Command::Paste(..)
+                | Command::Add(_)
                 | Command::Join(_)
         ) || matches!(command, Command::Operate(op, _) if op != Operator::Yank);
         if remembered {
@@ -2008,6 +2237,7 @@ impl Vim {
                 let start = (0..repeat.deleted).fold(edit.focus, |at, _| prev(&edit.text, at));
                 edit.set_selection(start.max(line), edit.focus);
                 edit.insert(&repeat.typed);
+                self.type_over(edit, &repeat.typed);
                 edited = true;
             }
             edited |= self.leave_insert(edit);
@@ -2135,6 +2365,29 @@ impl Vim {
                 Some(at) => (at, Reach::Exclusive),
                 None => (vertical(self, by * times as isize)?.0, Reach::Exclusive),
             },
+            Motion::Edge(end) => {
+                let edge = if *end { lines.end } else { lines.start };
+                let reach = if *end && answered.is_some() {
+                    Reach::Inclusive
+                } else {
+                    Reach::Exclusive
+                };
+                (answered.unwrap_or(edge), reach)
+            }
+            Motion::NextMark(forward, line) => {
+                let next = |at| self.places.next_mark(text, at, *forward, *line);
+                let at = (0..times).try_fold(from, |at, _| next(at))?;
+                if *line {
+                    (first_non_blank(text, at), Reach::Lines)
+                } else {
+                    (at, Reach::Exclusive)
+                }
+            }
+            Motion::Symbol(symbol, forward) => {
+                let next = |at| symbols::symbol(text, at, *symbol, *forward);
+                let at = (0..times).try_fold(from, |at, _| next(at))?;
+                (at, Reach::Exclusive)
+            }
             Motion::Screen(_) => (first_non_blank(text, answered?), Reach::Lines),
             Motion::Mark(name, lines) => {
                 let at = text.floor_char_boundary(self.places.place(*name)?);
@@ -2155,8 +2408,7 @@ impl Vim {
                 if pattern.is_empty() {
                     memory.search.as_mut()?.back = *back;
                 } else {
-                    let ignore_case = !pattern.chars().any(char::is_uppercase);
-                    let regex = compile(pattern, ignore_case)?;
+                    let regex = smart(pattern)?;
                     memory.look_for(regex, *back);
                 }
                 memory.highlight = true;
@@ -2174,7 +2426,7 @@ impl Vim {
                     Reach::Exclusive,
                 )
             }
-            Motion::SearchWord(back) => {
+            Motion::SearchWord(back, whole) => {
                 let mut start = from;
                 while start < lines.end && class(text, start, false) != Class::Word {
                     start = next(text, start);
@@ -2184,13 +2436,48 @@ impl Vim {
                 }
                 let start = run_start(text, start, false);
                 let word = &text[start..run_end(text, start, false)];
-                let regex = compile(&format!(r"\b{}\b", regex::escape(word)), true)?;
+                let word = regex::escape(word);
+                let word = if *whole { format!(r"\b{word}\b") } else { word };
+                let regex = compile(&word, true)?;
                 let at = search(text, start, &regex, *back, times)?;
                 memory.look_for(regex, *back);
                 (at, Reach::Exclusive)
             }
         };
         Some(hit)
+    }
+
+    /// The match at the cursor or after it, or before it when `back`.
+    fn next_match(
+        &mut self,
+        memory: &Memory,
+        text: &str,
+        back: bool,
+        count: usize,
+    ) -> Option<Range<usize>> {
+        let query = memory.search.as_ref()?;
+        let matches = query.regex.find_iter(text).map(|found| found.range());
+        let matches: Vec<_> = matches.filter(|found| !found.is_empty()).collect();
+        if matches.is_empty() {
+            self.notice = Some(Notice::NotFound(query.regex.as_str().to_owned()));
+            return None;
+        }
+        let len = matches.len();
+        // What is selected goes on to the match after the one it ends with.
+        let visual = self.mode.visual();
+        let index = if back ^ query.back {
+            let to = if visual { self.cursor } else { self.cursor + 1 };
+            let before = matches.partition_point(|found| found.start < to);
+            before + len * count - count
+        } else {
+            let from = if visual {
+                next(text, self.cursor)
+            } else {
+                self.cursor
+            };
+            matches.partition_point(|found| found.end <= from) + count - 1
+        };
+        Some(matches[index % len].clone())
     }
 
     /// Searches, and says so when there is nothing to find.
@@ -2229,6 +2516,11 @@ impl Vim {
                 let (range, lines) = self.selection(text, *lines);
                 let start = range.start;
                 Some(area(range, lines, start))
+            }
+            Target::Match(back) => {
+                let range = self.next_match(memory, text, *back, count.unwrap_or(1))?;
+                let start = range.start;
+                Some(area(range, false, start))
             }
             Target::Rest => {
                 let (range, lines) = self.selection(text, true);
@@ -2325,7 +2617,7 @@ impl Vim {
             Command::Operate(op, target)
                 if self.mode == Mode::VisualBlock
                     && !matches!(target, Target::Selection(true))
-                    && !matches!(op, Operator::Indent | Operator::Outdent) =>
+                    && !matches!(op, Operator::Indent | Operator::Outdent | Operator::Wrap(_)) =>
             {
                 self.operate_block(memory, edit, op, target == Target::Rest)
             }
@@ -2360,7 +2652,8 @@ impl Vim {
                 let line = line_start(text, cursor)..line_end(text, cursor);
                 let indent = text[line.start..first_non_blank(text, cursor)].to_owned();
                 let (to, typed, back) = match at {
-                    InsertAt::Cursor => (cursor, String::new(), 0),
+                    InsertAt::Cursor | InsertAt::Over => (cursor, String::new(), 0),
+                    InsertAt::Column => (line.start, String::new(), 0),
                     InsertAt::After => (next(text, cursor).min(line.end), String::new(), 0),
                     InsertAt::LineStart => (first_non_blank(text, cursor), String::new(), 0),
                     InsertAt::LineEnd => (line.end, String::new(), 0),
@@ -2377,7 +2670,9 @@ impl Vim {
                     edit.set_caret(edit.focus - back);
                 }
                 let opens = matches!(at, InsertAt::LineBelow | InsertAt::LineAbove);
-                self.insert_mode(edit, if opens { 1 } else { times }, opens);
+                let over = at == InsertAt::Over;
+                self.insert_mode(edit, if opens || over { 1 } else { times }, opens);
+                self.over = over;
                 opens
             }
             Command::Replace(to) if self.mode == Mode::VisualBlock => self.replace_block(edit, to),
@@ -2422,7 +2717,32 @@ impl Vim {
                 self.cursor = clamp(&edit.text, cursor);
                 edited
             }
-            Command::Paste(before) => self.put(memory, edit, before, times),
+            Command::Paste(before, indented) => self.put(memory, edit, before, indented, times),
+            Command::Add(by) => {
+                let line = line_start(&edit.text, self.cursor);
+                let row = &edit.text[line..line_end(&edit.text, line)];
+                let by = by * times as i64;
+                let Some((range, number)) = format::add(row, self.cursor - line, by) else {
+                    return false;
+                };
+                let start = line + range.start;
+                self.cursor = start + number.len() - 1;
+                replace(edit, start..line + range.end, &number)
+            }
+            Command::Type => self.type_register(memory, edit),
+            Command::SelectMatch(back) => {
+                let reversed = memory.search.as_ref().is_some_and(|search| search.back);
+                if let Some(found) = self.next_match(memory, &edit.text, back, times) {
+                    let last = prev(&edit.text, found.end).max(found.start);
+                    let back = back != reversed;
+                    if !self.mode.visual() {
+                        self.anchor = if back { last } else { found.start };
+                    }
+                    self.mode = Mode::Visual;
+                    self.cursor = if back { found.start } else { last };
+                }
+                false
+            }
             Command::Join(spaced) => {
                 let text = &edit.text;
                 let (start, joins) = if self.mode.visual() {
@@ -2541,7 +2861,7 @@ impl Vim {
             Command::Undo
             | Command::Redo
             | Command::Repeat
-            | Command::Place(_)
+            | Command::Place(..)
             | Command::Play(_)
             | Command::Ex(_) => false,
         }
@@ -2561,6 +2881,7 @@ impl Vim {
             start,
         } = area;
         self.mode = Mode::Normal;
+        self.places.edited = Some(range.start);
         let text = &edit.text;
         if matches!(op, Operator::Delete | Operator::Change | Operator::Yank)
             && (lines || !range.is_empty())
@@ -2620,7 +2941,15 @@ impl Vim {
                 self.cursor = clamp(&edit.text, first_non_blank(&edit.text, range.start));
                 edited
             }
-            Operator::Lower | Operator::Upper | Operator::Toggle => {
+            Operator::Wrap(stays) => {
+                let range = line_start(text, range.start)..line_end(text, range.end);
+                let wrapped = format::wrap(&text[range.clone()]);
+                let last = range.start + wrapped.rfind('\n').map_or(0, |newline| newline + 1);
+                let edited = replace(edit, range, &wrapped);
+                self.cursor = clamp(&edit.text, if stays { self.cursor } else { last });
+                edited
+            }
+            Operator::Lower | Operator::Upper | Operator::Toggle | Operator::Rot13 => {
                 let changed = recase(op, &text[range.clone()]);
                 let edited = replace(edit, range, &changed);
                 self.cursor = clamp(&edit.text, start);
@@ -2680,20 +3009,31 @@ impl Vim {
         registers.insert('"', taken);
     }
 
+    /// The register that was chosen, or the last text taken.
+    fn chosen(&self, memory: &Memory) -> Option<Register> {
+        let name = match self.register.unwrap_or('"') {
+            '*' => '+',
+            name => name.to_ascii_lowercase(),
+        };
+        memory.registers.get(&name).cloned()
+    }
+
     fn put(
         &mut self,
         memory: &mut Memory,
         edit: &mut TextEdit,
         before: bool,
+        indented: bool,
         times: usize,
     ) -> bool {
-        let name = match self.register.unwrap_or('"') {
-            '*' => '+',
-            name => name.to_ascii_lowercase(),
-        };
-        let Some(register) = memory.registers.get(&name).cloned() else {
+        let Some(mut register) = self.chosen(memory) else {
             return false;
         };
+        if indented {
+            let line = line_start(&edit.text, self.cursor);
+            let end = line_end(&edit.text, line);
+            register.text = format::indent_like(&register.text, &edit.text[line..end]);
+        }
         if self.mode == Mode::VisualBlock {
             let steps = self.before(edit);
             let taken = self.cut_block(edit);
@@ -2798,12 +3138,12 @@ fn jumps(motion: &Motion) -> bool {
         Motion::Line(_)
             | Motion::Pair
             | Motion::Paragraph(_)
-            | Motion::Sentence(_)
             | Motion::Screen(_)
+            | Motion::Symbol(..)
             | Motion::Mark(..)
             | Motion::Search(..)
             | Motion::SearchAgain(_)
-            | Motion::SearchWord(_)
+            | Motion::SearchWord(..)
     )
 }
 
@@ -2894,6 +3234,7 @@ fn recase(op: Operator, text: &str) -> String {
     map_chars(text, |c| match op {
         Operator::Lower => c.to_lowercase().collect(),
         Operator::Upper => c.to_uppercase().collect(),
+        Operator::Rot13 => format::rot13(c).to_string(),
         _ if c.is_uppercase() => c.to_lowercase().collect(),
         _ => c.to_uppercase().collect(),
     })

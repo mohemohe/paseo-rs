@@ -280,11 +280,20 @@ fn toolbar(
             if let Some(prompt) = file.vim.prompt() {
                 toolbar.push_child(muted(prompt).key(pane_key(id, "file-vim-search")));
             } else if let Some(notice) = file.vim.notice() {
+                let asks = matches!(notice, Notice::Replace(_));
                 let notice = match notice {
+                    Notice::Replace(with) => {
+                        trf(lang, "「{0}」に置き換えますか? (y/n/a/q/l)", &[with])
+                    }
                     Notice::NotFound(pattern) => trf(lang, "見つかりません: {0}", &[pattern]),
                     Notice::Unknown(line) => trf(lang, "実行できないコマンド: {0}", &[line]),
                 };
-                let notice = muted(&notice).color(t.status_danger);
+                let color = if asks {
+                    t.foreground_muted
+                } else {
+                    t.status_danger
+                };
+                let notice = muted(&notice).color(color);
                 let notice = notice.shrink().min_w(0.).truncate();
                 toolbar.push_child(notice.key(pane_key(id, "file-vim-notice")));
             }

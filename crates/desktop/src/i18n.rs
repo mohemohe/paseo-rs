@@ -407,6 +407,7 @@ static EN: &[(&str, &str)] = &[
     ("「{0}」には未保存の変更があります。閉じると下書きが破棄されます。", "\"{0}\" has unsaved changes. Closing it will discard the draft."),
     ("「{0}」に一致するプロファイルはありません", "No profiles match \"{0}\""),
     ("「{0}」に一致するモデルがありません", "No models match \"{0}\""),
+    ("「{0}」に置き換えますか? (y/n/a/q/l)", "Replace with {0} (y/n/a/q/l)?"),
     ("「{0}」の未保存の変更が破棄されます。", "Unsaved changes to \"{0}\" will be discarded."),
     ("「{0}」は完全に削除されます。", "\"{0}\" will be permanently deleted."),
     ("「{0}」への変更は完全に破棄されます。", "Changes to \"{0}\" will be permanently discarded."),

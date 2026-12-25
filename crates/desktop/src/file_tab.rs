@@ -1009,6 +1009,16 @@ impl State {
                 let text = editor_text(content.text().to_owned());
                 s.answer_vim(&key, Answer::Text(text), tx);
             }),
+            Ask::Edge(end) => tx.text_line(editor, caret, move |s: &mut State, line, tx| {
+                let (Some(line), Some(file)) = (line, s.files.get(&key)) else {
+                    return;
+                };
+                let text = &file.edit.text;
+                let row = &text[line.start..line.next.unwrap_or(text.len())];
+                let last = row.trim_end_matches('\n').char_indices().next_back();
+                let last = last.filter(|_| end).map_or(0, |(offset, _)| offset);
+                s.answer_vim(&key, Answer::Place(line.start + last), tx);
+            }),
             Ask::Rows(by) => move_by_rows(key, editor, caret, None, by, tx),
             Ask::Row(place, from) => {
                 let inside = height * (from as f32 + 0.5);
@@ -1973,7 +1983,13 @@ mod tests {
         assert!(caret(&rt) > 10 && caret(&rt) % 5 == 1, "{}", caret(&rt));
         keys(&mut rt, "gk");
         assert_eq!(caret(&rt), 1);
-        keys(&mut rt, "zt");
+        // The edges of that row.
+        keys(&mut rt, "gjg0");
+        let start = caret(&rt);
+        assert!(start > 10 && start % 5 == 0, "{start}");
+        keys(&mut rt, "gkg$");
+        assert_eq!(caret(&rt), start - 1);
+        keys(&mut rt, "0lzt");
         rt.key(control("e"));
         for at in 0..4 {
             rt.frame(40. + at as f64 / 10.);
@@ -1987,7 +2003,12 @@ mod tests {
         assert_eq!(rt.copy_request.take().as_deref(), Some("word "));
         keys(&mut rt, "/nowhere\n");
         assert!(rt.find("file-vim-notice").is_some());
-        keys(&mut rt, "qa");
+        keys(&mut rt, ":s/word/x/c\n");
+        let asks = crate::vim::Notice::Replace("x".into());
+        let file_tab = rt.state.file_tab(PATH).unwrap();
+        assert_eq!(file_tab.vim.notice(), Some(&asks));
+        assert!(rt.find("file-vim-notice").is_some());
+        keys(&mut rt, "nqa");
         assert!(rt.find("file-vim-notice").is_none());
         assert!(rt.find("file-vim-recording").is_some());
         keys(&mut rt, "q");
