@@ -14,6 +14,7 @@ fn editor(text: &str) -> Editor {
     let mut edit = TextEdit::new(text.replacen('|', "", 1));
     edit.set_caret(at);
     edit.focused = true;
+    edit.set_return_inserts_newline(true);
     Editor {
         vim: Vim::default(),
         memory: Memory::default(),
@@ -29,7 +30,12 @@ impl Editor {
             .vim
             .key(&mut self.memory, &mut self.edit, &event, self.read_only, 10);
         if !outcome.consumed {
+            let before = self.edit.text.clone();
             self.edit.key(&event, None);
+            if self.edit.text != before {
+                self.vim
+                    .typed(&mut self.memory, &mut self.edit, self.read_only, 10);
+            }
         }
         outcome
     }
@@ -55,6 +61,17 @@ impl Editor {
             self.press(key, mods);
         }
         self
+    }
+
+    /// Types `text` with an input method.
+    fn commit(&mut self, text: &str) -> Option<Outcome> {
+        self.edit.ime(&rune::Ime::Commit(text.into()));
+        self.vim.typed(&mut self.memory, &mut self.edit, false, 10)
+    }
+
+    fn answer(&mut self, answer: Answer) -> Outcome {
+        let (memory, edit) = (&mut self.memory, &mut self.edit);
+        self.vim.answer(memory, edit, answer, false, 10)
     }
 
     /// The text with the cursor, or the selection between brackets.
@@ -337,12 +354,7 @@ fn undoing_a_change_does_not_depend_on_how_long_the_history_is() {
 
 #[test]
 fn an_input_method_types_only_where_text_is_expected() {
-    let commit = |editor: &mut Editor, text: &str| {
-        editor.edit.ime(&rune::Ime::Commit(text.into()));
-        editor
-            .vim
-            .typed(&mut editor.memory, &mut editor.edit, false, 10)
-    };
+    let commit = |editor: &mut Editor, text: &str| editor.commit(text);
     let mut editor = editor("|a 検索 b");
     assert_eq!(commit(&mut editor, "あ"), Some(Outcome::default()));
     assert_eq!(editor.shown(), "|a 検索 b");
@@ -396,7 +408,11 @@ fn shortcuts_paste_as_typing_and_undo_whole_commands() {
     };
     let mut pasting = editor("|ab");
     assert!(!pasting.press(Key::Command('v'), primary).consumed);
-    assert!(!pasting.vim.paste(&mut pasting.edit, "xy"));
+    assert!(
+        !pasting
+            .vim
+            .paste(&mut pasting.memory, &mut pasting.edit, "xy")
+    );
     assert_eq!(pasting.vim.mode(&pasting.edit), "INSERT");
     pasting.edit.paste("xy");
     pasting.keys("\u{1b}");
@@ -406,7 +422,11 @@ fn shortcuts_paste_as_typing_and_undo_whole_commands() {
 
     let mut searching = editor("|a foo");
     searching.keys("/f");
-    assert!(searching.vim.paste(&mut searching.edit, "oo\nbar"));
+    assert!(
+        searching
+            .vim
+            .paste(&mut searching.memory, &mut searching.edit, "oo\nbar")
+    );
     assert_eq!(searching.vim.prompt(), Some("/foo"));
     searching.keys("\n");
     assert_eq!(searching.shown(), "a |foo");
@@ -427,7 +447,256 @@ fn a_file_that_is_only_read_is_moved_in_and_copied_from() {
     assert_eq!(editor.vim.mode(&editor.edit), "NORMAL");
     editor.keys("\u{1b}0wyw");
     assert_eq!(editor.shown(), "foo |bar");
-    assert_eq!(editor.memory.register.as_ref().unwrap().text, "bar");
+    assert_eq!(editor.memory.registers[&'"'].text, "bar");
+}
+
+#[test]
+fn commands_after_a_colon() {
+    check(&[
+        ("|a\nb\n  c", ":3\n", "a\nb\n  |c"),
+        ("|a\nb\nc", ":$\n", "a\nb\n|c"),
+        ("a\nb\n|c", ":-1\n", "a\n|b\nc"),
+        ("|a a\na", ":s/a/b/\n", "|b a\na"),
+        ("|a a\na", ":s/a/b/g\n", "|b b\na"),
+        ("|a a\na", ":%s/a/b/g\n", "b b\n|b"),
+        ("|a a\na", ":%s/a/b/g\nu", "|a a\na"),
+        ("|a a a", ":s/a/b/\n@:@@", "|b b b"),
+        ("|aaa\naaa\naaa", ":%s/a//\n2@:", "\n\n|"),
+        ("|a\na\na", ":2,3s/a/b/\n", "a\nb\n|b"),
+        ("|a\na\na", ":.,+1s/a/b/\n", "b\n|b\na"),
+        ("|a\na\na", "Vj:s/a/b/\n", "b\n|b\na"),
+        ("|ab cd", ":s/(b) (c)/$2-\\1&\\&/\n", "|ac-bb c&d"),
+        ("|a/b", ":s/\\//\\n/\n", "|a\nb"),
+        ("|a/b", ":s#/#.#\n", "|a.b"),
+        ("|Aa", ":s/a/b/gI\n", "|Ab"),
+        ("|a,b", ":s/,/, \n", "|a, b"),
+        ("|a a", ":s/a/b/g \n", "|b b"),
+        ("|a A", "/a\n:s//b/gI\n", "|b A"),
+        ("|a b", "/b\n:s//c/\n", "|a c"),
+        ("|a\nb\nc", ":2d\n", "a\n|c"),
+        ("|a\nb\nc", ":2,3y\nP", "|b\nc\na\nb\nc"),
+        ("|a\nb\nc", ":d x\n\"xp", "b\n|a\nc"),
+        ("|a\nb\nc", ":1,2j\n", "a| b\nc"),
+        ("|a\nb", ":%>\n", "  |a\n  b"),
+        ("|abc", "x:u\n:red\n", "|bc"),
+        ("|abc", ":x\u{8}\u{8}x", "|bc"),
+        ("|abc", ":2\u{1b}x", "|bc"),
+    ]);
+    let mut editor = editor("|a b");
+    let typed = editor.press(Key::Text(":".into()), Mods::default());
+    assert!(typed.consumed);
+    editor.keys("w");
+    assert_eq!(editor.vim.prompt(), Some(":w"));
+    assert!(editor.press(Key::Enter, Mods::default()).save);
+    editor.keys(":zz\n");
+    let unknown = Notice::Unknown("zz".into());
+    assert_eq!(editor.vim.notice(), Some(&unknown));
+    editor.keys("l");
+    assert_eq!(editor.vim.notice(), None);
+    editor.keys(":s/x/y/\n");
+    let missing = Notice::NotFound("x".into());
+    assert_eq!(editor.vim.notice(), Some(&missing));
+    editor.keys("/x\n");
+    assert_eq!(editor.vim.notice(), Some(&missing));
+    editor.keys("/b\n");
+    let matches = |editor: &Editor| editor.vim.matches(&editor.memory, &editor.edit.text);
+    assert_eq!(matches(&editor), vec![2..3]);
+    editor.keys(":noh\n");
+    assert!(matches(&editor).is_empty());
+    let mut cases = self::editor("|foo FOO");
+    cases.keys("/foo\n");
+    assert_eq!(matches(&cases), vec![0..3, 4..7]);
+    cases.keys(":s//foo/I\n");
+    assert_eq!(matches(&cases), vec![0..3]);
+}
+
+#[test]
+fn registers() {
+    check(&[
+        ("|ab cd", "\"ayww\"ap", "ab cab| d"),
+        ("|ab cd", "\"ayww\"byw\"aP", "ab ab| cd"),
+        ("|ab cd", "\"ayww\"Ayw0\"ap", "aab c|db cd"),
+        ("|ab", "yl\"_xp", "b|a"),
+        ("|a\nb\nc", "dddd\"2p", "c\n|a"),
+        ("|a\nb\nc", "yyjdd\"0P", "a\n|a\nc"),
+    ]);
+    let mut editor = editor("|ab\ncd");
+    editor.keys("\"+");
+    let copied = editor.press(Key::Text("x".into()), Mods::default());
+    assert_eq!(copied.copy.as_deref(), Some("a"));
+    editor.keys("\"+");
+    let asked = editor.press(Key::Text("p".into()), Mods::default());
+    assert_eq!((asked.ask, asked.edited), (Some(Ask::Clipboard), false));
+    let pasted = editor.answer(Answer::Text("e\n".into()));
+    assert!(pasted.edited);
+    assert_eq!(editor.shown(), "b\n|e\ncd");
+    let mut block = self::editor("|ab\ncd");
+    block.keys("\u{11}j\"+y$\"+p");
+    block.answer(Answer::Text("a\nc".into()));
+    assert_eq!(block.shown(), "ab|a\ncdc");
+    editor.keys("v\"+p");
+    assert!(!editor.answer(Answer::Text(String::new())).edited);
+    assert_eq!(editor.edit.text, "b\ne\ncd");
+}
+
+#[test]
+fn marks_and_jumps() {
+    check(&[
+        ("|a\nb\nc", "majj'ax", "|\nb\nc"),
+        ("a b|c", "ma0`ax", "a |b"),
+        ("|abc", "lmahd`a", "|bc"),
+        ("a\n|b", "maggOx\u{1b}'aD", "x\na\n|"),
+        ("|a\nb\nc", "jmak:d\n'ax", "|\nc"),
+        ("|a\nb\nc", "'zx", "|\nb\nc"),
+        ("|a\nb\nc", "G\u{f}", "|a\nb\nc"),
+        ("|a\nb\nc", "G\u{f}\t", "a\nb\n|c"),
+        ("|a\nb\nc", "Ggg''", "a\nb\n|c"),
+        ("|a\nb\nc", "2GG2\u{f}", "|a\nb\nc"),
+        ("|ab cd", "vll\u{1b}0gvd", "|cd"),
+        ("|a\nb\nc", "Vj>gv>", "    |a\n    b\nc"),
+        ("|abc\nd", "Ax\u{1b}jgiy\u{1b}", "abcx|y\nd"),
+        ("|a\n  b", "gJ", "a|  b"),
+        ("|abc", "$v0dix\u{1b}", "|x"),
+        ("|foo bar", "veAx\u{1b}", "foo|x bar"),
+        ("|foo bar", "wveIx\u{1b}", "foo |xbar"),
+    ]);
+}
+
+#[test]
+fn sentences_and_tags() {
+    check(&[
+        ("|One two. Three! four", ")", "One two. |Three! four"),
+        ("|One two. Three! four", "2)", "One two. Three! |four"),
+        ("One two. Three! fo|ur", "(", "One two. Three! |four"),
+        ("One two. Three! fo|ur", "2(", "One two. |Three! four"),
+        ("|a.\n\nb", ")", "a.\n|\nb"),
+        ("|a.b (c.) d", ")", "a.b (c.) |d"),
+        ("|One. Two", "d)", "|Two"),
+        ("<a><b>x|y</b></a>", "dit", "<a><b>|</b></a>"),
+        ("<a><b>x|y</b></a>", "dat", "<a>|</a>"),
+        ("<a>|t<b>x</b><br/></a>", "dit", "<a>|</a>"),
+        ("<p a=\"x>\">|x</p>", "citz\u{1b}", "<p a=\"x>\">|z</p>"),
+        ("|x<a></a>", "dit", "|x<a></a>"),
+        (
+            "<i><b style={{color:'red'}}>f|oo</b></i>",
+            "dit",
+            "<i><b style={{color:'red'}}>|</b></i>",
+        ),
+    ]);
+}
+
+#[test]
+fn macros() {
+    check(&[
+        ("|a\nb\nc", "qaIx\u{1b}jq@a", "xa\nxb\n|c"),
+        ("|a\nb\nc", "qaIx\u{1b}jq2@a", "xa\nxb\n|xc"),
+        ("|a\nb\nc", "qaIx\u{1b}jq@a@@", "xa\nxb\n|xc"),
+        ("|abcdef", "qaxqqAxq@a", "|ef"),
+        ("|abcdef", "qax@aqx", "|cdef"),
+        ("|a\nb", "qaA\nx\u{1b}jq@a", "a\nx\nb\n|x"),
+    ]);
+    let mut saving = self::editor("|a\nb");
+    saving.keys("qa\"+yyIx\u{1b}:w\njq@");
+    let played = saving.press(Key::Text("a".into()), Mods::default());
+    assert_eq!((played.copy.as_deref(), played.save), (Some("b\n"), true));
+    assert_eq!(saving.edit.text, "xa\nxb");
+
+    let mut nested = self::editor("|abcdef");
+    nested.keys("qaxqqb@aq2@");
+    let played = nested.press(Key::Text("b".into()), Mods::default());
+    assert!(played.edited);
+    assert_eq!(nested.shown(), "|ef");
+
+    let mut dates = self::editor("|日付\n時刻");
+    dates.keys("qaI");
+    dates.commit("日本");
+    dates.keys("\u{1b}jq@a");
+    assert_eq!(dates.edit.text, "日本日付\n日本時刻");
+
+    let mut editor = editor("|a\nb");
+    editor.keys("qaA");
+    editor.commit("あ");
+    editor.keys("c\u{1b}j");
+    assert_eq!(editor.memory.recording(), Some('a'));
+    editor.keys("q@a");
+    assert_eq!(editor.memory.recording(), None);
+    assert_eq!(editor.edit.text, "aあc\nbあc");
+}
+
+#[test]
+fn blocks() {
+    check(&[
+        ("a|bc\ndef", "\u{11}jd", "a|c\ndf"),
+        ("a|bc\ndef", "\u{11}jdu", "a|bc\ndef"),
+        ("a|bcd\nefgh", "\u{11}jlOx", "a|d\neh"),
+        ("a|bc\ndef", "\u{11}jD", "|a\nd"),
+        ("a|bc\ndef", "\u{11}jIx\u{1b}", "a|xbc\ndxef"),
+        ("a|bc\ndef", "\u{11}jIx\u{1b}u", "a|bc\ndef"),
+        ("a|bc\nd\nefg", "\u{11}jjIx\u{1b}", "a|xbc\nd\nexfg"),
+        ("a|bc\nd\nefg", "\u{11}jjAx\u{1b}", "ab|xc\nd x\nefxg"),
+        ("|ab\nc\ndef", "\u{11}jj$Ax\u{1b}", "ab|x\ncx\ndefx"),
+        ("a|bc\ndef", "\u{11}jcxy\u{1b}", "ax|yc\ndxyf"),
+        ("a|bc\ndef", "\u{11}jrx", "a|xc\ndxf"),
+        ("ab|cd\nefgh\nijkl\nm", "\u{11}jdjj.", "abd\nefh\nij|l\nm"),
+        ("|abc\ndef\nxy\n123456", "\u{11}jdjj$.", "bc\nef\n|x\n13456"),
+        ("a|bc\ndef\n12", "\u{11}j$dj.", "a\n|\n"),
+        ("|abc\ndef", "\u{11}j\u{1b}$gvd", "|bc\nef"),
+        ("|abc\ndef", "\u{11}j$\u{1b}0gvd", "|\n"),
+        ("a|bc\ndef", "\u{11}jr\n", "|a\nc\nd\nf"),
+        ("a|bc\ndef", "\u{11}jU", "a|Bc\ndEf"),
+        ("|ab\ncd", "\u{11}jy$p", "ab|a\ncdc"),
+        ("|ab\nc", "\u{11}jy$p", "ab|a\nc c"),
+        ("|bc\nd", "\u{11}jyjp", "bc\nd|b\n d"),
+        ("|abc\ndef\nghi\njkl", "\u{11}jxjj.", "bc\nef\n|hi\nkl"),
+        ("|ab\ncd", "yl\u{11}jp", "|ab\nd"),
+        ("|a\nb\nc", "\u{11}j>", "  |a\n  b\nc"),
+        ("|a\nb\nc", "\u{11}jJ", "a| b\nc"),
+    ]);
+    let mut editor = editor("a|bc\nd\nefg");
+    editor.keys("\u{11}jj");
+    assert_eq!(editor.vim.mode(&editor.edit), "VISUAL");
+    assert_eq!(editor.edit.selected_all(), "b\nf");
+    editor.keys("\u{1b}");
+    assert_eq!(editor.shown(), "abc\nd\ne|fg");
+    assert!(!editor.edit.has_extra_carets());
+}
+
+#[test]
+fn commands_ask_where_things_are_on_the_screen() {
+    let mut editor = editor("|abcdef\nxyz");
+    editor.keys("g");
+    let press = |editor: &mut Editor, key: &str| {
+        let mods = Mods::default();
+        editor.press(Key::Text(key.into()), mods).ask
+    };
+    assert_eq!(press(&mut editor, "j"), Some(Ask::Rows(1)));
+    editor.answer(Answer::Place(3));
+    assert_eq!(editor.shown(), "abc|def\nxyz");
+    editor.keys("dg");
+    assert_eq!(press(&mut editor, "k"), Some(Ask::Rows(-1)));
+    assert!(editor.answer(Answer::Place(1)).edited);
+    assert_eq!(editor.shown(), "a|def\nxyz");
+    assert_eq!(press(&mut editor, "."), Some(Ask::Rows(-1)));
+    assert!(editor.answer(Answer::Place(0)).edited);
+    assert_eq!(editor.shown(), "|def\nxyz");
+    editor.keys("u");
+    assert_eq!(editor.edit.text, "adef\nxyz");
+    editor.keys("0l2");
+    let bottom = Some(Ask::Row(Place::Bottom, 1));
+    assert_eq!(press(&mut editor, "L"), bottom);
+    editor.answer(Answer::Place(6));
+    assert_eq!(editor.shown(), "adef\n|xyz");
+    editor.keys("\u{f}");
+    assert_eq!(editor.shown(), "a|def\nxyz");
+    let control = Mods {
+        ctrl: true,
+        cmd: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    let scrolls = editor.press(Key::Text("e".into()), control);
+    assert_eq!(scrolls.ask, Some(Ask::Scroll(1)));
+    editor.answer(Answer::Place(6));
+    assert_eq!(editor.shown(), "adef\nx|yz");
 }
 
 #[test]

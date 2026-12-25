@@ -6,7 +6,7 @@ use crate::bridge::{
 use crate::file_panels::{FileKind, unread_kind};
 use crate::i18n::{LangHandle, tr};
 use crate::preferences::OpenSource;
-use crate::vim::{Place, Vim};
+use crate::vim::{Answer, Ask, Outcome, Place, Vim};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
 use rune::{Image, ImageCache, ImageLimits, TextEdit, Tx};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
@@ -303,6 +303,11 @@ impl Model {
     // Use the disk size so a draft that grows too large can still be trimmed.
     pub(crate) fn read_only(&self) -> bool {
         self.image.is_some() || (self.base.is_some() && self.size > MAX_EDITABLE_BYTES)
+    }
+
+    /// Whether the text cannot be edited now.
+    pub(crate) fn locked(&self) -> bool {
+        self.reloading || self.read_only()
     }
 
     /// The size of the file on disk, and the lines of the text shown.
@@ -951,6 +956,118 @@ impl State {
         true
     }
 
+    /// Does what a Vim command left to do in the file `key`. Returns whether it took the key.
+    pub(crate) fn finish_vim(
+        &mut self,
+        key: &(String, String),
+        outcome: Outcome,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(file) = self.files.get_mut(key) else {
+            return outcome.consumed;
+        };
+        if let Some(place) = outcome.place {
+            file.place_cursor(place);
+        }
+        if outcome.edited {
+            file.edited = true;
+            self.publish_unsaved();
+        }
+        if let Some(text) = outcome.copy {
+            tx.copy(text);
+        }
+        if outcome.save {
+            self.save_file(false);
+        }
+        if let Some(ask) = outcome.ask {
+            self.ask_for_vim(key.clone(), ask, tx);
+        }
+        outcome.consumed
+    }
+
+    fn answer_vim(&mut self, key: &(String, String), answer: Answer, tx: &mut Tx) {
+        let Some(file) = self.files.get_mut(key) else {
+            return;
+        };
+        let (locked, lines) = (file.locked(), file.visible_lines());
+        let outcome = file
+            .vim
+            .answer(&mut self.vim, &mut file.edit, answer, locked, lines);
+        self.finish_vim(key, outcome, tx);
+    }
+
+    fn ask_for_vim(&mut self, key: (String, String), ask: Ask, tx: &mut Tx) {
+        let Some(file) = self.files.get(&key) else {
+            return;
+        };
+        let editor = self.file_editor_key();
+        let caret = file.vim.caret(&file.edit);
+        let viewport = file.viewport.get().unwrap_or_default();
+        let height = crate::theme::type_scale::code().line_px();
+        match ask {
+            Ask::Clipboard => tx.read_clipboard(move |s: &mut State, content, tx| {
+                let text = editor_text(content.text().to_owned());
+                s.answer_vim(&key, Answer::Text(text), tx);
+            }),
+            Ask::Rows(by) => move_by_rows(key, editor, caret, None, by, tx),
+            Ask::Row(place, from) => {
+                let inside = height * (from as f32 + 0.5);
+                let bottom = viewport.top + viewport.height - inside;
+                let y = match place {
+                    Place::Bottom => bottom,
+                    Place::Top | Place::Center => viewport.top + inside,
+                };
+                let first = Rc::new(Cell::new(None));
+                let found = first.clone();
+                let asked = key.clone();
+                tx.text_offset_at(editor.clone(), 0., y, move |s: &mut State, at, tx| {
+                    if place == Place::Center {
+                        found.set(at);
+                    } else if let Some(at) = at {
+                        s.answer_vim(&asked, Answer::Place(at), tx);
+                    }
+                });
+                if place == Place::Center {
+                    tx.text_offset_at(editor, 0., bottom, move |s: &mut State, last, tx| {
+                        let middle = s.files.get(&key).and_then(|file| {
+                            let line = |at| file.edit.line_of_byte(at);
+                            let middle = (line(first.get()?) + line(last?)) / 2;
+                            Some(file.edit.line_range(middle).start)
+                        });
+                        if let Some(middle) = middle {
+                            s.answer_vim(&key, Answer::Place(middle), tx);
+                        }
+                    });
+                }
+            }
+            Ask::Scroll(by) => {
+                let end = Rc::new(Cell::new(0.));
+                let bottom = end.clone();
+                let len = file.edit.text.len();
+                tx.text_line(editor.clone(), len, move |_: &mut State, line, _| {
+                    let line = line.map_or([0.; 4], |line| line.rect);
+                    bottom.set(line[1] + line[3] - viewport.top + viewport.offset);
+                });
+                let scrolled = source_viewport_key(&key.0, &key.1);
+                let scrolled_editor = editor.clone();
+                tx.text_line(editor, caret, move |_: &mut State, line, tx| {
+                    let Some(line) = line else {
+                        return;
+                    };
+                    let most = (end.get() + EDITOR_PADDING - viewport.height).max(0.);
+                    let offset = (viewport.offset + by as f32 * height).clamp(0., most);
+                    let from = line.rect[1] - viewport.top + viewport.offset;
+                    tx.scroll_to_y(scrolled, offset);
+                    let rows = rows_into_view(offset, viewport.height, from, height);
+                    if rows != 0 {
+                        move_by_rows(key, scrolled_editor, caret, None, rows, tx);
+                        tx.request_poll();
+                    }
+                });
+            }
+        }
+    }
+
     /// The editor key of the workspace's focused pane, matching the view's keying.
     fn file_editor_key(&self) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
@@ -1200,6 +1317,63 @@ fn scroll_offset_for_line(viewport: FileViewport, line_rect: [f32; 4]) -> Option
     };
     let content_y = line_rect[1] - viewport.top + viewport.offset;
     Some((content_y - SCROLL_MARGIN_LINES * line_height).max(0.0))
+}
+
+/// How many rows down from the one at `from` is the first in the viewport scrolled to `offset`.
+fn rows_into_view(offset: f32, viewport: f32, from: f32, height: f32) -> isize {
+    // Less than what shows of a line.
+    const SLACK: f32 = 0.5;
+    let above = offset - from;
+    let below = from + height - offset - viewport;
+    if above > SLACK {
+        ((above - SLACK) / height).ceil() as isize
+    } else if below > SLACK {
+        -(((below - SLACK) / height).ceil() as isize)
+    } else {
+        0
+    }
+}
+
+/// Finds the place `by` rows below `at`, as the lines wrap, for the Vim command that asked.
+/// `cells` is how wide the text before the cursor in its row is.
+fn move_by_rows(
+    key: (String, String),
+    editor: String,
+    at: usize,
+    cells: Option<usize>,
+    by: isize,
+    tx: &mut Tx,
+) {
+    use unicode_width::UnicodeWidthChar;
+
+    tx.text_line(editor.clone(), at, move |s: &mut State, line, tx| {
+        let (Some(line), Some(file)) = (line, s.files.get(&key)) else {
+            return;
+        };
+        let text = &file.edit.text;
+        let cell = |c: char| c.width().unwrap_or(1);
+        let before = text.get(line.start..at).unwrap_or_default();
+        let cells = cells.unwrap_or_else(|| before.chars().map(cell).sum());
+        let next = if by > 0 { line.next } else { line.prev };
+        if let Some(next) = next.filter(|_| by != 0) {
+            move_by_rows(key, editor, next, Some(cells), by - by.signum(), tx);
+            tx.request_poll();
+            tx.live_only();
+            return;
+        }
+        // The row itself, or the last there is.
+        let row = &text[line.start..line.next.unwrap_or(text.len())];
+        let mut passed = 0;
+        let mut place = line.start;
+        for (offset, c) in row.char_indices().take_while(|(_, c)| *c != '\n') {
+            place = line.start + offset;
+            passed += cell(c);
+            if passed > cells {
+                break;
+            }
+        }
+        s.answer_vim(&key, Answer::Place(place), tx);
+    });
 }
 
 /// Scroll offset that puts a laid-out line rect at `place`.
@@ -1758,6 +1932,65 @@ mod tests {
         assert!((offset(&rt).0 - top(150.)).abs() < 1.5, "{:?}", offset(&rt));
         keys(&mut rt, "u");
         assert_eq!(file(&rt).0, "1");
+        // The lines at the edges of the viewport, and scrolling with the cursor kept in it.
+        keys(&mut rt, "150Gzt");
+        let shown_lines = (offset(&rt).1 / line) as usize;
+        keys(&mut rt, "L");
+        assert!(
+            file(&rt).1.abs_diff(150 + shown_lines) <= 1,
+            "{:?}",
+            file(&rt)
+        );
+        keys(&mut rt, "M");
+        assert!(file(&rt).1.abs_diff(150 + shown_lines / 2) <= 1);
+        keys(&mut rt, "3H");
+        assert_eq!(file(&rt).1, 152);
+        keys(&mut rt, "H");
+        let control = |key: &str| KeyEvent {
+            key: Key::Text(key.into()),
+            mods: rune::Mods {
+                ctrl: true,
+                cmd: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        };
+        let scrolled = offset(&rt).0;
+        rt.key(control("e"));
+        rt.frame(20.);
+        rt.frame(20.1);
+        assert_eq!(file(&rt).1, 151);
+        assert!((offset(&rt).0 - scrolled - line).abs() < 1.5);
+        // A row of a line that wraps.
+        let long = "word ".repeat(200);
+        keys(&mut rt, "ggO");
+        rt.paste(&long);
+        keys(&mut rt, "\u{1b}0lgj");
+        let caret = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PATH).unwrap();
+            file.vim.caret(&file.edit)
+        };
+        assert_eq!(file(&rt).1, 1);
+        assert!(caret(&rt) > 10 && caret(&rt) % 5 == 1, "{}", caret(&rt));
+        keys(&mut rt, "gk");
+        assert_eq!(caret(&rt), 1);
+        keys(&mut rt, "zt");
+        rt.key(control("e"));
+        for at in 0..4 {
+            rt.frame(40. + at as f64 / 10.);
+        }
+        assert_eq!(file(&rt).1, 1);
+        assert!(caret(&rt) > 10, "{}", caret(&rt));
+        keys(&mut rt, "0");
+        keys(&mut rt, "5gj");
+        assert!(caret(&rt) > 100 || file(&rt).1 > 1);
+        keys(&mut rt, "gg0\"+yw");
+        assert_eq!(rt.copy_request.take().as_deref(), Some("word "));
+        keys(&mut rt, "/nowhere\n");
+        assert!(rt.find("file-vim-notice").is_some());
+        keys(&mut rt, "qa");
+        assert!(rt.find("file-vim-notice").is_none());
+        assert!(rt.find("file-vim-recording").is_some());
+        keys(&mut rt, "q");
         crate::state::update_settings(&mut rt.state, |s| s.vim_keybindings = false);
         rt.update(|_, _| {});
         rt.frame(9.);

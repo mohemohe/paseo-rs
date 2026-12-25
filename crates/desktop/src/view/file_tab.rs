@@ -8,10 +8,13 @@ use crate::{
     state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
     theme::{Theme, metrics, type_scale},
     view::{ScrollBarExt, action_button, pane_key},
+    vim::Notice,
 };
-use rune::{Color, El, KeyEvent, ScrollSpec, SelectionStyle, SurfaceFit, col, el, icon, row, text};
+use rune::{
+    Color, El, KeyEvent, ScrollSpec, SelectionStyle, Span, SurfaceFit, col, el, icon, row, text,
+};
 use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics};
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
@@ -115,7 +118,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
     let edited = key.clone();
-    let read_only = file.reloading || file.read_only();
+    let read_only = file.locked();
     let mut edit = Cow::Borrowed(&file.edit);
     let vim = state.settings.vim_keybindings;
     let block = vim.then(|| file.vim.block(&file.edit)).flatten();
@@ -131,12 +134,13 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .return_inserts_newline(true)
         .read_only(read_only)
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
-        .on_change(move |s: &mut State, _| {
+        .on_change(move |s: &mut State, tx| {
             if let Some(file) = s.files.get_mut(&edited) {
                 if vim {
                     let lines = file.visible_lines();
                     let taken = file.vim.typed(&mut s.vim, &mut file.edit, read_only, lines);
-                    if taken.is_some_and(|outcome| !outcome.edited) {
+                    if let Some(outcome) = taken {
+                        s.finish_vim(&edited, outcome, tx);
                         return;
                     }
                 }
@@ -146,7 +150,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         });
     if vim {
         let key = (state.selected_workspace.clone(), path.to_owned());
-        input = input.on_key(move |s: &mut State, event: &KeyEvent, _| {
+        input = input.on_key(move |s: &mut State, event: &KeyEvent, tx| {
             let Some(file) = s.files.get_mut(&key) else {
                 return false;
             };
@@ -154,20 +158,18 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             let outcome = file
                 .vim
                 .key(&mut s.vim, &mut file.edit, event, read_only, lines);
-            if let Some(place) = outcome.place {
-                file.place_cursor(place);
-            }
-            if outcome.edited {
-                file.edited = true;
-                s.publish_unsaved();
-            }
-            outcome.consumed
+            s.finish_vim(&key, outcome, tx)
         });
         let key = (state.selected_workspace.clone(), path.to_owned());
         input = input.on_input_paste(move |s: &mut State, content, _| {
             let file = s.files.get_mut(&key);
-            file.is_some_and(|file| file.vim.paste(&mut file.edit, content.text()))
+            file.is_some_and(|file| file.vim.paste(&mut s.vim, &mut file.edit, content.text()))
         });
+        let mark = |found: Range<usize>| {
+            Span::new(found.start, found.end).bg(t.status_warning.alpha(0.35), 0.)
+        };
+        let found = file.vim.matches(&state.vim, &file.edit.text);
+        input = input.spans(found.into_iter().map(mark).collect::<Vec<_>>());
     }
     if block.is_some() {
         let cursor = SelectionStyle::new(t.foreground)
@@ -249,12 +251,13 @@ fn toolbar(
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
+                .clip_rounded(0.)
                 .center_y()
                 .gap(8.)
                 .child(faint(size, about))
                 .child(faint(lines.clone(), lines)),
         );
-    let muted = |value| text(value).font(type_scale::sm()).color(t.foreground_muted);
+    let muted = |value: &str| text(value).font(type_scale::sm()).color(t.foreground_muted);
     if file.read_only() {
         toolbar.push_child(muted(tr(lang, "読み取り専用")));
     } else if file.saving() {
@@ -276,6 +279,18 @@ fn toolbar(
             caret = file.vim.caret(&file.edit);
             if let Some(prompt) = file.vim.prompt() {
                 toolbar.push_child(muted(prompt).key(pane_key(id, "file-vim-search")));
+            } else if let Some(notice) = file.vim.notice() {
+                let notice = match notice {
+                    Notice::NotFound(pattern) => trf(lang, "見つかりません: {0}", &[pattern]),
+                    Notice::Unknown(line) => trf(lang, "実行できないコマンド: {0}", &[line]),
+                };
+                let notice = muted(&notice).color(t.status_danger);
+                let notice = notice.shrink().min_w(0.).truncate();
+                toolbar.push_child(notice.key(pane_key(id, "file-vim-notice")));
+            }
+            if let Some(name) = state.vim.recording() {
+                let recording = trf(lang, "記録中 @{0}", &[&name.to_string()]);
+                toolbar.push_child(muted(&recording).key(pane_key(id, "file-vim-recording")));
             }
             let mode = file.vim.mode(&file.edit);
             let label = trf(lang, "Vim モード {0}", &[mode]);
