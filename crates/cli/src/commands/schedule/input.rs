@@ -8,10 +8,10 @@ use paseo_protocol::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn value<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
+pub(super) fn value<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
     m.get_one::<String>(key).map(String::as_str)
 }
-fn trimmed<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
+pub(super) fn trimmed<'a>(m: &'a ArgMatches, key: &str) -> Option<&'a str> {
     value(m, key).map(str::trim)
 }
 fn nullable(s: Option<&str>) -> Field<String> {
@@ -98,7 +98,7 @@ fn positive(raw: &str) -> Result<u64, CliError> {
         .ok_or_else(|| CliError::new("INVALID_INTEGER", "--max-runs must be a positive integer"))
 }
 
-fn expiration(raw: &str) -> Result<String, CliError> {
+pub(super) fn expiration(raw: &str) -> Result<String, CliError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| CliError::unknown(e.to_string()))?;

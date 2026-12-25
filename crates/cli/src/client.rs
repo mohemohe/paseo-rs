@@ -293,6 +293,11 @@ impl DaemonClient {
             .map_err(ClientError::from)
     }
 
+    /// The shared client, for its typed requests.
+    pub fn into_inner(self) -> paseo_client::DaemonClient {
+        self.inner
+    }
+
     pub async fn close(self) {
         self.inner.close().await;
     }

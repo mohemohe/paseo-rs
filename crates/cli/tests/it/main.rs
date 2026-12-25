@@ -42,4 +42,5 @@ mod set_password;
 mod terminal_restart;
 mod usage_cli;
 mod workspace_agent;
+mod workspace_tools;
 mod worktree_cli;

@@ -7,11 +7,9 @@ use paseo_protocol::{
     WorkspacePageRequest, WorktreeAction,
 };
 
-use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
+use crate::client::{DaemonClient, new_request_id};
 use crate::commands::daemon_request;
-use crate::home::{
-    DaemonTarget, GlobalOptions, expand_user_path, resolve_connection_target, select_daemon_target,
-};
+use crate::home::{DaemonTarget, GlobalOptions, expand_user_path, select_daemon_target};
 use crate::output::{CliError, QuietId, print_output, print_table};
 
 pub fn command() -> Command {
@@ -214,7 +212,9 @@ async fn setup(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(),
     )
 }
 
-fn archive_blocked_message(warnings: &[paseo_protocol::WorkspaceArchiveWarning]) -> String {
+pub(super) fn archive_blocked_message(
+    warnings: &[paseo_protocol::WorkspaceArchiveWarning],
+) -> String {
     let mut message = "Archive blocked:".to_owned();
     for warning in warnings {
         message.push_str("\n  - ");
@@ -613,19 +613,12 @@ async fn create(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<()
     })
 }
 
-async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
-    let include_background = matches.get_flag("background");
-    let target = select_daemon_target(global, false)?;
-    let connection = resolve_connection_target(&target)?;
-    let mut client = DaemonClient::connect(
-        &connection.listen,
-        &connection.client_home,
-        DEFAULT_REQUEST_TIMEOUT,
-    )
-    .await
-    .map_err(crate::client::ClientError::into_cli_error)?;
-
-    let mut rows = Vec::new();
+/// Every active workspace.
+pub(super) async fn fetch_workspaces(
+    client: &mut DaemonClient,
+    include_background: bool,
+) -> Result<Vec<WorkspaceDescriptor>, CliError> {
+    let mut workspaces = Vec::new();
     let mut cursor: Option<NonEmptyString> = None;
     loop {
         let request_id = new_request_id();
@@ -645,32 +638,32 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
         let response = client
             .request(message, &request_id)
             .await
-            .map_err(crate::client::ClientError::into_cli_error);
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                client.close().await;
-                return Err(error);
-            }
-        };
+            .map_err(crate::client::ClientError::into_cli_error)?;
         let SessionOutboundMessage::FetchWorkspacesResponse { payload } = response else {
-            client.close().await;
             return Err(unexpected_response("fetch_workspaces_response"));
         };
-        for entry in &payload.entries {
-            rows.push(WorkspaceRow::from_descriptor(entry));
-        }
-        match payload.page_info.next_cursor.as_option() {
-            Some(next) => {
-                cursor = NonEmptyString::new(next.clone()).ok();
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            None => break,
+        let payload = *payload;
+        workspaces.extend(payload.entries);
+        cursor = payload
+            .page_info
+            .next_cursor
+            .0
+            .and_then(|next| NonEmptyString::new(next).ok());
+        if cursor.is_none() {
+            return Ok(workspaces);
         }
     }
+}
+
+async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let include_background = matches.get_flag("background");
+    let mut client = crate::commands::connect(global).await?;
+    let workspaces = fetch_workspaces(&mut client, include_background).await;
     client.close().await;
+    let rows = workspaces?
+        .iter()
+        .map(WorkspaceRow::from_descriptor)
+        .collect::<Vec<_>>();
 
     let value = serde_json::Value::Array(rows.iter().map(WorkspaceRow::to_json).collect());
     print_output(&value, QuietId::Field("workspaceId"), || {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Arg, ArgAction, Command};
@@ -735,6 +735,18 @@ async fn fetch_all_agents(
     Ok(agents)
 }
 
+/// A short agent ID for every directory that agents ran in.
+pub(super) async fn agents_by_directory(
+    client: &mut DaemonClient,
+) -> Result<HashMap<String, String>, CliError> {
+    let mut agents = fetch_all_agents(client, None, Some(directory_filter(true))).await?;
+    agents.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    Ok(agents
+        .into_iter()
+        .map(|agent| (agent.cwd, agent.id.chars().take(7).collect()))
+        .collect())
+}
+
 fn matches_thinking(requested: Option<&str>, effective: &OptionalNullable<String>) -> bool {
     requested.is_none_or(|id| effective.as_value().is_some_and(|value| value == id))
 }
@@ -991,7 +1003,7 @@ fn is_same_or_descendant_path_lexical(base_path: &str, candidate_path: &str) -> 
     candidate == base || candidate.starts_with(&format!("{base}/"))
 }
 
-fn shorten_home_path(path: &str) -> String {
+pub(super) fn shorten_home_path(path: &str) -> String {
     let Some(home) = std::env::var_os("HOME") else {
         return path.to_owned();
     };

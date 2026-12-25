@@ -40,6 +40,15 @@ impl CliError {
     pub fn unknown(message: impl Into<String>) -> Self {
         Self::new("UNKNOWN_ERROR", message)
     }
+
+    /// Names the action that failed, unless the error has a code of its own.
+    pub fn in_action(self, code: &str, action: &str) -> Self {
+        if matches!(self.code.as_str(), "UNKNOWN_ERROR" | "RPC_ERROR") {
+            Self::new(code, format!("Failed to {action}: {}", self.message))
+        } else {
+            self
+        }
+    }
 }
 
 impl fmt::Display for CliError {

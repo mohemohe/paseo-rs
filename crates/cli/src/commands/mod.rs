@@ -16,6 +16,7 @@ mod daemon_lifecycle;
 mod daemon_pair;
 mod daemon_password;
 pub mod hooks;
+pub mod host;
 pub mod hub;
 pub mod permit;
 pub mod plugin;
@@ -24,10 +25,13 @@ mod plugin_update;
 pub mod project;
 pub mod provider;
 pub mod schedule;
+pub mod script;
+pub mod terminal;
 #[cfg(unix)]
 pub mod terminal_host;
 pub mod usage;
 pub mod workspace;
+pub mod worktree;
 
 pub fn root_command() -> Command {
     let command = Command::new("paseo-rs")
@@ -98,15 +102,20 @@ pub fn root_command() -> Command {
         .subcommand(daemon::command())
         .subcommands(daemon::shortcut_commands())
         .subcommand(hooks::command())
+        .subcommand(host::command())
         .subcommand(hub::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
         .subcommand(schedule::command())
+        .subcommand(schedule::heartbeat::command())
+        .subcommand(script::command())
+        .subcommand(terminal::command())
         .subcommand(usage::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
         .subcommand(project::clone_command())
-        .subcommand(workspace::command());
+        .subcommand(workspace::command())
+        .subcommand(worktree::command());
     #[cfg(unix)]
     let command = command.subcommand(terminal_host::command());
     command

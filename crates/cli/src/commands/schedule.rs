@@ -1,3 +1,4 @@
+pub mod heartbeat;
 mod input;
 mod rows;
 
