@@ -715,7 +715,8 @@ impl SupervisorState {
         self.shutdown_all_runtimes();
     }
 
-    fn replace_entities(&mut self, entities: PluginEntities) {
+    fn replace_entities(&mut self, mut entities: PluginEntities) {
+        entities.host.clone_from(&self.server_id);
         if *self.entities == entities {
             return;
         }
@@ -1886,7 +1887,9 @@ impl SupervisorState {
             }),
             SIDEBAR_VIEW => {
                 let shown = plugin_sidebar_view::selection_of(plugin_id, &target.panel_id);
-                self.sidebar_visible && self.sidebar_view.selection == Some(shown)
+                self.sidebar_visible
+                    && self.sidebar_view.drawn_by.is_none()
+                    && self.sidebar_view.selection == Some(shown)
             }
             location if is_sidebar(location) => {
                 let key = format!("plugin:{plugin_id}:{}", target.panel_id);
@@ -4508,6 +4511,7 @@ mod tests {
                 sidebar_visible,
                 hidden_items: Default::default(),
                 sidebar_view: SidebarViewMount {
+                    drawn_by: None,
                     selection: selection.map(str::to_owned),
                     server_id: "shown".into(),
                     workspace_id: workspace_id.into(),

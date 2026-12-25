@@ -565,7 +565,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
             &["search files", "find open quick path"],
         );
     }
-    for snapshot in state.window_plugins() {
+    for snapshot in state.workspace_plugins() {
         let plugin_id = &snapshot.plugin_id;
         let location = state.plugin_location(plugin_id);
         let name = plugin_name(state, plugin_id);

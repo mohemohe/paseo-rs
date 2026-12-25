@@ -844,8 +844,7 @@ fn worker_main(
             }
             WorkerCommand::HtmlFrame(frame, event) => worker.html_frame_event(&frame, event),
             WorkerCommand::Entities(entities) => {
-                worker.state.0.borrow_mut().set_entities(entities);
-                worker.render_dirty_instances(false);
+                worker.set_entities(entities);
             }
             WorkerCommand::SidebarView(selection) => {
                 worker.set_sidebar_view(selection.as_deref());
@@ -1360,7 +1359,7 @@ impl ClientWorker {
                 .filter(|((id, _), _)| *id == instance_id)
                 .map(|((_, scope), slots)| (scope.clone(), slots.clone()))
                 .collect();
-            state.entity_readers.remove(&instance_id);
+            state.forget_entity_reads(instance_id);
             state.rendering = Some(RenderingState {
                 instance_id,
                 scope: String::new(),
@@ -1667,6 +1666,24 @@ impl ClientWorker {
         };
         instance.last_tree = Some(tree.clone());
         emit_event(&state.shared, PluginUiEvent::PanelRendered { tree });
+    }
+
+    /// Renders the components that read something else of a new directory.
+    fn set_entities(&mut self, entities: Arc<crate::PluginEntities>) {
+        let watches = self.state.0.borrow_mut().set_entities(entities);
+        for (instance_id, watches) in watches {
+            let context = &mut self.context;
+            let changed = watches.iter().any(|changed| {
+                let changed = changed.call(&JsValue::undefined(), &[], context);
+                // The render shows what is wrong.
+                !changed.is_ok_and(|changed| !changed.to_boolean())
+            });
+            if changed {
+                let mut state = self.state.0.borrow_mut();
+                state.dirty_instances.insert(instance_id);
+            }
+        }
+        self.render_dirty_instances(false);
     }
 
     fn render_dirty_instances(

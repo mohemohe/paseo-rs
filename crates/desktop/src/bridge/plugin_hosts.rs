@@ -3,6 +3,8 @@
 //! The plugins of each host run on their own panel supervisor and connections. What those of
 //! the other hosts tell the UI passes [`told`], as the same plugin may run for several hosts.
 use super::*;
+use paseo_plugin_ui::PluginEntities;
+
 use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id, split_host_plugin};
 
 pub(super) struct PluginHosts {
@@ -13,6 +15,9 @@ pub(super) struct PluginHosts {
     /// What the UI shows, which a host that joins has not heard of.
     shown: Kept,
     labels: BTreeMap<String, String>,
+    /// What plugins read of each host. All of them read all hosts (upstream
+    /// `createPluginClientStateSource`).
+    entities: BTreeMap<String, Arc<PluginEntities>>,
     hosts: BTreeMap<String, Host>,
     connector: ComposerConnector,
     role: crate::live::WindowRole,
@@ -41,6 +46,7 @@ impl PluginHosts {
             displayed,
             shown: Kept::default(),
             labels: BTreeMap::new(),
+            entities: BTreeMap::new(),
             hosts: BTreeMap::new(),
             connector,
             role,
@@ -53,6 +59,13 @@ impl PluginHosts {
     /// Runs the plugins of the hosts in `wanted`, and stops those of the others.
     pub(super) fn sync(&mut self, wanted: HostPluginsWanted) {
         self.hosts.retain(|id, _| wanted.approved.contains_key(id));
+        let known = self.entities.len();
+        let manager = &self.connector.manager_id;
+        self.entities
+            .retain(|id, _| id == manager || wanted.approved.contains_key(id));
+        if self.entities.len() != known {
+            self.tell_entities();
+        }
         if self.labels != wanted.labels {
             self.labels = wanted.labels;
             if let Some(input) = self.shown.of(&WORKSPACE_INPUT) {
@@ -87,15 +100,6 @@ impl PluginHosts {
                 commands,
                 approvals,
             };
-            if self.displayed.as_ref() != Some(&server_id) {
-                // Their sidebar items are not shown, so they need not be drawn.
-                let _ = host.commands.send(PluginPanelCommand::NavigationChanged {
-                    current_screen: None,
-                    sidebar_visible: false,
-                    hidden_items: Default::default(),
-                    sidebar_view: Default::default(),
-                });
-            }
             host.approve();
             let rows = PluginPanelCommand::TimelineRows(self.rows.clone());
             let _ = host.commands.send(rows);
@@ -143,18 +147,67 @@ impl PluginHosts {
 
     /// Tells the plugins what the UI shows: those of the displayed host all of it, and the
     /// others what is not about its workspaces.
-    pub(super) fn show(&mut self, command: PluginPanelCommand) {
+    pub(super) fn show(&mut self, mut command: PluginPanelCommand) {
+        if let PluginPanelCommand::DirectoryChanged { entities, .. } = &mut command
+            && let Some(own) = entities
+        {
+            let displayed = self.displayed.as_ref();
+            let displayed = displayed.unwrap_or(&self.connector.manager_id).clone();
+            self.entities.insert(displayed, own.clone());
+            *own = self.all_entities();
+        }
         let of_workspaces = matches!(
             command,
-            PluginPanelCommand::DirectoryChanged { .. }
-                | PluginPanelCommand::ComposerChanged(_)
-                | PluginPanelCommand::FilePanelsChanged(_)
+            PluginPanelCommand::ComposerChanged(_) | PluginPanelCommand::FilePanelsChanged(_)
         );
         if of_workspaces && self.displayed.is_none() {
             return self.send_own(command);
         }
         self.tell_all(&command);
         self.shown.note(command);
+    }
+
+    /// Takes what plugins read of a host that is not displayed.
+    pub(super) fn host_entities(&mut self, server_id: String, entities: Arc<PluginEntities>) {
+        let manager = &self.connector.manager_id;
+        if self.displayed.as_ref().unwrap_or(manager) == &server_id
+            || self.entities.get(&server_id) == Some(&entities)
+        {
+            return;
+        }
+        self.entities.insert(server_id, entities);
+        self.tell_entities();
+    }
+
+    /// The entities of all hosts, those of the manager first.
+    fn all_entities(&self) -> Arc<PluginEntities> {
+        let manager = &self.connector.manager_id;
+        let others = self.entities.iter().filter(|(id, _)| *id != manager);
+        let others = others.map(|(_, entities)| entities);
+        let mut all = self.entities.get(manager).into_iter().chain(others);
+        let Some(first) = all.next() else {
+            return Arc::default();
+        };
+        let mut first = first.clone();
+        for other in all {
+            let first = Arc::make_mut(&mut first);
+            first.workspaces.extend_from_slice(&other.workspaces);
+            first.agents.extend_from_slice(&other.agents);
+            first.projects.extend_from_slice(&other.projects);
+        }
+        first
+    }
+
+    /// Until the directory of the displayed host came, there is nothing to tell.
+    fn tell_entities(&mut self) {
+        let Some(mut directory) = self.shown.of(&DIRECTORY) else {
+            return;
+        };
+        if let PluginPanelCommand::DirectoryChanged { entities, .. } = &mut directory {
+            *entities = Some(self.all_entities());
+        }
+        self.tell_all(&directory);
+        self.shown.note(directory);
     }
 
     fn tell_all(&self, command: &PluginPanelCommand) {
@@ -185,7 +238,6 @@ impl PluginHosts {
             Command::CompactChanged(_) => {}
             Command::NavigationChanged {
                 current_screen,
-                sidebar_visible,
                 sidebar_view,
                 ..
             } => {
@@ -193,11 +245,11 @@ impl PluginHosts {
                     screen.plugin_id = own(&screen.plugin_id)?;
                     Some(screen)
                 });
-                if host.is_some() {
-                    // Only the manager's plugins stand in for the workspace list.
-                    *sidebar_view = Default::default();
-                    *sidebar_visible &= displayed;
-                }
+                sidebar_view.drawn_by = match (sidebar_view.drawn_by.take(), host) {
+                    (Some(owner), Some(host)) if owner == host => None,
+                    (None, Some(_)) => Some(self.connector.manager_id.clone()),
+                    (owner, _) => owner,
+                };
             }
             Command::WorkspaceChanged {
                 host_label,
@@ -217,6 +269,15 @@ impl PluginHosts {
                     workspace_id.clear();
                     workspace_name.clear();
                 }
+            }
+            Command::DirectoryChanged {
+                panel_workspaces,
+                workspace_ids,
+                entities,
+            } if !displayed => {
+                entities.as_ref()?;
+                panel_workspaces.clear();
+                workspace_ids.clear();
             }
             _ if !displayed => return None,
             Command::ComposerChanged(mount) => {
@@ -329,6 +390,13 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             update.plugin_id = host_plugin_id(server_id, &update.plugin_id);
             BridgeEvent::PluginFileTab(update)
         }
+        BridgeEvent::OpenPluginSettings {
+            plugin_id,
+            screen_id,
+        } => BridgeEvent::OpenPluginSettings {
+            plugin_id: host_plugin_id(server_id, &plugin_id),
+            screen_id,
+        },
         BridgeEvent::OpenPluginScreen(mut route) => {
             route.plugin_id = host_plugin_id(server_id, &route.plugin_id);
             BridgeEvent::OpenPluginScreen(route)
@@ -370,6 +438,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
         },
         event @ (BridgeEvent::TimelineTransformed(_)
         | BridgeEvent::PluginActionDeclined(_)
+        | BridgeEvent::PluginSidebarView(_)
         | BridgeEvent::OpenPluginUrl(_)
         | BridgeEvent::OpenPluginAgent { .. }
         | BridgeEvent::OpenPluginWorkspace { .. }) => event,
@@ -377,6 +446,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
     })
 }
 
+const DIRECTORY: u8 = 3;
 const WORKSPACE_INPUT: u8 = 4;
 
 /// The last command of each kind that tells a state, which a supervisor has to hear again when
@@ -395,7 +465,7 @@ impl Kept {
             Command::NavigationChanged { .. } => 0,
             Command::CompactChanged(_) => 1,
             Command::SetPluginApprovals { .. } => 2,
-            Command::DirectoryChanged { .. } => 3,
+            Command::DirectoryChanged { .. } => DIRECTORY,
             Command::WorkspaceChanged { .. } => WORKSPACE_INPUT,
             Command::ComposerChanged(_) => 5,
             Command::FilePanelsChanged(_) => 6,

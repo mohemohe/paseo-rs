@@ -36,21 +36,36 @@ impl PluginThemeSnapshot {
     }
 }
 
-/// The themes of the plugins that run now.
+/// The themes of the plugins that run now, on any host. One that several hosts have is that of
+/// the host whose theme paints the app, or of the first (upstream `collectPluginThemes`).
 pub(crate) fn options(state: &State) -> Vec<PluginThemeSnapshot> {
-    let Some(server_id) = host_id(state) else {
+    let Some(manager) = host_id(state) else {
         return Vec::new();
     };
-    let plugins = state.plugins_on(server_id);
-    let themes = plugins.flat_map(|plugin| {
-        let own = plugin.themes.iter().flatten();
-        own.map(|theme| PluginThemeSnapshot {
-            id: format!("{}/theme/{}", plugin.plugin_id, theme.id),
-            server_id: server_id.to_owned(),
-            contribution: theme.clone(),
-        })
-    });
-    themes.collect()
+    let painted = state.settings.plugin_theme_snapshot.as_ref();
+    let mut themes: Vec<PluginThemeSnapshot> = Vec::new();
+    for plugin in &state.plugin_runtime_snapshots {
+        let (plugin_id, server_id) = split_host_plugin(&plugin.plugin_id);
+        for theme in plugin.themes.iter().flatten() {
+            let theme = PluginThemeSnapshot {
+                id: format!("{plugin_id}/theme/{}", theme.id),
+                server_id: server_id.unwrap_or(manager).to_owned(),
+                contribution: theme.clone(),
+            };
+            match themes.iter_mut().find(|other| other.id == theme.id) {
+                None => themes.push(theme),
+                Some(other) => {
+                    let paints = |painted: &PluginThemeSnapshot| {
+                        painted.id == theme.id && painted.server_id == theme.server_id
+                    };
+                    if painted.is_some_and(paints) {
+                        *other = theme;
+                    }
+                }
+            }
+        }
+    }
+    themes
 }
 
 /// The theme that paints the app, if it is a plugin's.
@@ -104,19 +119,28 @@ pub(crate) fn reconcile(state: &mut State, listed: bool) {
         return;
     };
     let stored = state.settings.plugin_theme_snapshot.as_ref();
-    // Another host's theme of the same id can have other colors.
-    if stored.is_some_and(|stored| Some(stored.server_id.as_str()) != host_id(state)) {
-        return;
-    }
     let next = options(state).into_iter().find(|theme| theme.id == *id);
-    let next = next.or_else(|| {
-        let stored = stored?;
-        let plugin_id = stored.plugin_id();
-        let mut running = state.plugin_runtime_snapshots.iter();
-        let gone = running.any(|plugin| plugin.plugin_id == plugin_id && plugin.themes.is_some())
-            || (listed && !is_on(&state.plugins, plugin_id));
-        (!gone).then(|| stored.clone())
-    });
+    let next = match (next, stored) {
+        // Another host's theme of the same id can have other colors.
+        (next, Some(stored))
+            if next
+                .as_ref()
+                .is_none_or(|next| next.server_id != stored.server_id) =>
+        {
+            let plugin_id = state.plugin_id_on(&stored.server_id, stored.plugin_id());
+            let mut running = state.plugin_runtime_snapshots.iter();
+            let own = host_id(state) == Some(stored.server_id.as_str());
+            let gone = running
+                .any(|plugin| plugin.plugin_id == plugin_id && plugin.themes.is_some())
+                || if own {
+                    listed && !is_on(&state.plugins, &plugin_id)
+                } else {
+                    state.lacks_host_plugin(&stored.server_id, stored.plugin_id())
+                };
+            if gone { next } else { Some(stored.clone()) }
+        }
+        (next, _) => next,
+    };
     if next.as_ref() != stored {
         update_settings(state, |settings| settings.plugin_theme_snapshot = next);
     }

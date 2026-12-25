@@ -1044,6 +1044,11 @@ pub enum BridgeCommand {
     },
     /// Runs the client plugins of these hosts, and stops those of all others but the manager.
     RunHostPlugins(crate::state::HostPluginsWanted),
+    /// What plugins read of a host that is not displayed.
+    HostEntities {
+        server_id: String,
+        entities: Arc<paseo_plugin_ui::PluginEntities>,
+    },
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
         plugin_id: String,
@@ -1441,6 +1446,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .finish(),
             Self::SetPluginApprovals { .. } => formatter.write_str("SetPluginApprovals"),
             Self::RunHostPlugins(_) => formatter.write_str("RunHostPlugins"),
+            Self::HostEntities { .. } => formatter.write_str("HostEntities"),
             Self::EnablePlugin { plugin_id } => formatter
                 .debug_struct("EnablePlugin")
                 .field("plugin_id", plugin_id)
@@ -7026,7 +7032,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::WatchRemoteAgent { .. })
             | Ok(BridgeCommand::UnwatchRemoteAgent { .. })
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
-            | Ok(BridgeCommand::RunHostPlugins(_))
+            | Ok(BridgeCommand::RunHostPlugins(_) | BridgeCommand::HostEntities { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
             | Ok(BridgeCommand::PromoteQueued { .. })
@@ -9811,6 +9817,9 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::RunHostPlugins(wanted)) => plugin_hosts.sync(wanted),
+                                Ok(BridgeCommand::HostEntities { server_id, entities }) => {
+                                    plugin_hosts.host_entities(server_id, entities);
+                                }
                                 Ok(BridgeCommand::RefreshPlugins) => {
                                     plugin_list_pending = true;
                                     queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::LoadPluginSettings, "プラグイン設定が利用できません", events, waker);

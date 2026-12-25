@@ -6,7 +6,7 @@ use crate::i18n::tr;
 use crate::plugin_panel::SIDEBAR_VIEW;
 use crate::state::{
     ActiveTab, ConnectionStatus, Page, PluginInstallation, PluginRuntimeSnapshot, PluginStatus,
-    PluginWorkspacePanelSnapshot, State, displayed_host_id, select_host, update_settings,
+    PluginWorkspacePanelSnapshot, State, displayed_host_id, split_host_plugin, update_settings,
 };
 use crate::theme::{Theme, type_scale};
 
@@ -15,6 +15,8 @@ use crate::theme::{Theme, type_scale};
 pub struct SidebarViewMount {
     /// `<plugin>/<view>`; none for the workspace list.
     pub selection: Option<String>,
+    /// The host whose plugin draws it, when it is not the plugin that is told.
+    pub drawn_by: Option<String>,
     /// The host the window shows, whose workspace and agent these are.
     pub server_id: String,
     pub workspace_id: String,
@@ -72,15 +74,18 @@ pub(crate) fn apply(state: &mut State, event: SidebarViewEvent) {
             server_id,
             project_id,
         } => {
-            select_host(state, &server_id);
-            let mut projects = state.projects.iter();
-            let project = projects.find(|project| project.id == project_id).cloned();
-            match project {
-                Some(project) if displayed_host_id(state) == server_id => {
-                    crate::state::close_settings(state);
-                    crate::sidebar_actions::new_workspace_in(state, project);
+            let projects = if displayed_host_id(state) == server_id {
+                Some(&state.projects)
+            } else {
+                let other = state.host_directories.get(&server_id);
+                other.map(|directory| &directory.projects)
+            };
+            let mut projects = projects.into_iter().flatten();
+            match projects.find(|project| project.id == project_id).cloned() {
+                Some(project) => {
+                    crate::sidebar_actions::new_workspace_on(state, &server_id, project);
                 }
-                _ => unavailable(state, "project"),
+                None => unavailable(state, "project"),
             }
         }
         SidebarViewEvent::Unavailable(kind) => unavailable(state, &kind),
@@ -99,11 +104,20 @@ fn unavailable(state: &mut State, kind: &str) {
 
 /// The views of the running plugins, as `<plugin>/<view>` and title.
 pub(crate) fn options(state: &State) -> impl Iterator<Item = (String, &str)> {
-    let views = views(state);
-    views.map(|view| {
-        let selection = selection_of(&view.plugin_id, &view.panel_id);
-        (selection, view.title.as_str())
-    })
+    let mut listed = std::collections::BTreeSet::new();
+    let views = views(state).map(|view| (view_selection(view), view.title.as_str()));
+    // The first host that has a view draws it.
+    views.filter(move |(selection, _)| listed.insert(selection.clone()))
+}
+
+fn view_selection(view: &PluginWorkspacePanelSnapshot) -> String {
+    selection_of(split_host_plugin(&view.plugin_id).0, &view.panel_id)
+}
+
+/// The view that the settings select, of the first host that has it.
+fn selected(state: &State) -> Option<&PluginWorkspacePanelSnapshot> {
+    let selection = state.settings.sidebar_view.as_ref()?;
+    views(state).find(|view| view_selection(view) == *selection)
 }
 
 fn views(state: &State) -> impl Iterator<Item = &PluginWorkspacePanelSnapshot> {
@@ -122,9 +136,7 @@ fn shown(state: &State) -> Shown<'_> {
     let Some(selection) = &state.settings.sidebar_view else {
         return Shown::WorkspaceList;
     };
-    let mut own = views(state);
-    if let Some(view) = own.find(|view| selection_of(&view.plugin_id, &view.panel_id) == *selection)
-    {
+    if let Some(view) = selected(state) {
         return Shown::View(view);
     }
     let plugin_id = selection.split('/').next().unwrap_or_default();
@@ -213,8 +225,10 @@ pub(crate) fn replacement(state: &State, t: &Theme) -> Option<El> {
 
 impl State {
     pub(crate) fn sidebar_view_mount(&self) -> SidebarViewMount {
+        let drawn_by = selected(self).and_then(|view| split_host_plugin(&view.plugin_id).1);
         let mut mount = SidebarViewMount {
             selection: self.settings.sidebar_view.clone(),
+            drawn_by: drawn_by.map(str::to_owned),
             ..Default::default()
         };
         if mount.selection.is_some()

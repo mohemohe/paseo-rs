@@ -645,6 +645,7 @@ mod tests {
                     BridgeCommand::Heartbeat(_)
                         | BridgeCommand::Terminal(_)
                         | BridgeCommand::WatchMcpServers(_)
+                        | BridgeCommand::RunHostPlugins(_)
                 )
             })
         };

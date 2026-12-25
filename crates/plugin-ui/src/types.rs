@@ -845,10 +845,12 @@ pub enum ConsoleStream {
 /// each as JSON text. Refs are written `[kind, hostId, id]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginEntities {
+    /// The plugin's own host, whose entities the string ids of older plugins name.
+    pub host: String,
     pub workspaces: Vec<String>,
     pub agents: Vec<String>,
     pub projects: Vec<String>,
-    /// Every terminal of the host, or why it cannot list them. Read only once a plugin asked, see
+    /// Every terminal of the plugin's host, or why it cannot list them. Read only once a plugin asked, see
     /// [`PluginUiEvent::TerminalsObserved`].
     pub terminals: Vec<String>,
     pub terminals_error: Option<String>,

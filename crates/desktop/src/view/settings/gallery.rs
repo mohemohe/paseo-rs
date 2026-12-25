@@ -380,6 +380,25 @@ fn remote_actions(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             t,
         ));
     }
+    let host = state.managed_host.as_deref().unwrap_or_default();
+    let own = state.plugin_id_on(host, &id);
+    let mut runtimes = state.plugin_runtime_snapshots.iter();
+    let runtime = runtimes.find(|runtime| runtime.plugin_id == own);
+    if !confirming
+        && runtime
+            .is_some_and(|runtime| runtime.panels.iter().any(|own| own.location == "settings"))
+    {
+        let selected = id.clone();
+        actions.push_child(action_button(
+            format!("plugin-open-settings-{id}"),
+            tr(lang, "設定"),
+            format!("{} · {}", plugin.title, tr(lang, "設定")),
+            true,
+            t.surface3,
+            t.foreground,
+            move |s, _| crate::state::select_remote_plugin(s, &selected),
+        ));
+    }
     let label = tr(lang, "アンインストール");
     let key = if confirming {
         "plugin-confirm-remove"
@@ -1109,6 +1128,7 @@ mod tests {
                     BridgeCommand::Heartbeat(_)
                         | BridgeCommand::Terminal(_)
                         | BridgeCommand::WatchMcpServers(_)
+                        | BridgeCommand::RunHostPlugins(_)
                 )
             })
         };

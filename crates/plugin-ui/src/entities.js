@@ -1,6 +1,6 @@
 // The directory a plugin reads with `useWorkspaces`, `useAgent` and so on, after upstream's
 // `client-state.tsx`, `query.ts` and `refs.ts`.
-((useRef, revision, read, readHost) => {
+((useRef, revision, read, readHost, watch, shallowEqual) => {
     const references = new Map();
     const reference = ([kind, hostId, id]) => {
         const key = JSON.stringify([hostId, id]);
@@ -24,6 +24,7 @@
         left.length === right.length && left.every((item, index) => item === right[index]);
 
     let seen;
+    let ownHost = "";
     let terminalsError = null;
     const kinds = {};
     /** The entities of `kind`; one the host did not change stays the same object. */
@@ -35,6 +36,7 @@
             const published = read();
             const texts = published[0];
             terminalsError = published[1];
+            ownHost = published[2];
             for (const name of Object.keys(texts)) {
                 const old = kinds[name] ?? { byText: new Map(), items: Object.freeze([]) };
                 const byText = new Map(
@@ -52,10 +54,21 @@
 
     /** `target` is a ref, or the id of an entity of this host. */
     function find(kind, target) {
+        const entities = list(kind);
         const id = typeof target === "string" ? target : target?.id;
-        const host = typeof target === "string" ? undefined : target?.hostId;
-        return list(kind).find((entity) =>
+        const host = typeof target === "string" ? ownHost || undefined : target?.hostId;
+        return entities.find((entity) =>
             entity.ref.id === id && (host === undefined || entity.hostId === host)) ?? null;
+    }
+
+    /** The component that renders draws again once `selected`, of the `seen` entity, is old. */
+    function watchEntity(kind, target, seen, selected, selector, equals) {
+        watch(kind, () => {
+            const entity = find(kind, target);
+            if (entity === seen) return false;
+            const next = entity && typeof selector === "function" ? selector(entity) : entity;
+            return !(typeof equals === "function" ? equals : shallowEqual)(selected, next);
+        });
     }
 
     const groupKeys = (value) => typeof value === "string" || "key" in value ? [value] : value;
@@ -116,12 +129,16 @@
     const collection = (kind) => (query = {}) => {
         const project = useRef(null);
         project.current ??= createCollectionQuery();
-        return project.current(list(kind), query);
+        const select = project.current;
+        const selected = select(list(kind), query);
+        watch(kind, () => select(list(kind), query) !== selected);
+        return selected;
     };
 
     let hosts = Object.freeze([]);
     return {
         find,
+        watchEntity,
         reference,
         useWorkspaces: collection("workspaces"),
         useAgents: collection("agents"),

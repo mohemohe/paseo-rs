@@ -82,6 +82,7 @@ pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_
             workspace_id: workspace_id.to_owned(),
             file: None,
             terminal: None,
+            project: None,
         });
     }
 }
@@ -108,6 +109,7 @@ pub(crate) fn open_loaded_workspace(
         workspace_id: workspace_id.to_owned(),
         file: None,
         terminal,
+        project: None,
     });
     state.resolve_pending_host_workspace();
 }
@@ -137,6 +139,7 @@ fn open_host_workspace_file(
             workspace_id: workspace_id.to_owned(),
             file: Some(file),
             terminal: None,
+            project: None,
         });
     }
 }
@@ -320,6 +323,25 @@ pub(crate) fn new_workspace_in(state: &mut State, project: ProjectInfo) {
     if state.creating_workspace.is_none() {
         crate::composer::open_workspace_form(state, project);
     }
+}
+
+/// Opens the form for a workspace in a project of any connected host, once that host is shown.
+pub(crate) fn new_workspace_on(state: &mut State, server_id: &str, project: ProjectInfo) {
+    crate::state::close_settings(state);
+    if crate::state::displayed_host_id(state) == server_id {
+        return new_workspace_in(state, project);
+    }
+    crate::state::select_host(state, server_id);
+    if crate::state::displayed_host_id(state) != server_id {
+        return;
+    }
+    state.pending_host_workspace = Some(PendingHostWorkspace {
+        server_id: server_id.to_owned(),
+        workspace_id: String::new(),
+        file: None,
+        terminal: None,
+        project: Some(project),
+    });
 }
 
 /// Open the host's Add project flow without creating a workspace.

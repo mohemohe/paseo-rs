@@ -28,6 +28,23 @@ pub(super) fn load(home: &Path, lang: &LangHandle) -> Option<BridgeEvent> {
     if saved.version != VERSION || saved.workspaces.is_empty() && saved.projects.is_empty() {
         return None;
     }
+    let mut directory = listed(saved.server_id, lang, saved.workspaces, saved.agents);
+    directory.prs.observe(&directory.workspaces);
+    Some(BridgeEvent::SavedDirectory {
+        timelines: timeline_cache::directory(home, &directory.server_id),
+        workspaces: directory_snapshot(&directory),
+        projects: listed_projects(&directory, saved.projects.iter()),
+        server_id: directory.server_id,
+    })
+}
+
+/// The directory of a host as it was listed once, without a connection that keeps it.
+pub(super) fn listed(
+    server_id: String,
+    lang: &LangHandle,
+    workspaces: Vec<WorkspaceDescriptor>,
+    agents: Vec<(AgentSnapshot, Option<ProjectPlacement>)>,
+) -> DirectoryState {
     let none = || DirectorySubscription {
         request_id: String::new(),
         requested_id: None,
@@ -37,23 +54,17 @@ pub(super) fn load(home: &Path, lang: &LangHandle) -> Option<BridgeEvent> {
     };
     let mut directory = DirectoryState::new(none(), none());
     directory.lang = lang.clone();
-    directory.server_id = saved.server_id;
-    let workspaces = saved.workspaces.into_iter();
+    directory.server_id = server_id;
+    let workspaces = workspaces.into_iter();
     directory.workspaces = workspaces.map(|own| (own.id.clone(), own)).collect();
-    let agents = saved.agents.into_iter();
+    let agents = agents.into_iter();
     directory.agents = agents
         .map(|(snapshot, project)| {
             let record = BridgeAgentRecord { snapshot, project };
             (record.snapshot.id.clone(), record)
         })
         .collect();
-    directory.prs.observe(&directory.workspaces);
-    Some(BridgeEvent::SavedDirectory {
-        timelines: timeline_cache::directory(home, &directory.server_id),
-        workspaces: directory_snapshot(&directory),
-        projects: listed_projects(&directory, saved.projects.iter()),
-        server_id: directory.server_id,
-    })
+    directory
 }
 
 /// When and where the lists of a connection are saved.

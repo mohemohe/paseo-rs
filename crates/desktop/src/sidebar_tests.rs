@@ -492,6 +492,7 @@ fn host_label_follows_the_host_row_item_switch() {
         state.host_directories.insert(
             "remote".into(),
             HostWorkspaceDirectory {
+                entities: Default::default(),
                 machine_kind: None,
                 workspaces: vec![Workspace {
                     id: "ws-remote".into(),
@@ -5657,6 +5658,7 @@ fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
     state.host_directories.insert(
         "remote".into(),
         HostWorkspaceDirectory {
+            entities: Default::default(),
             machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),

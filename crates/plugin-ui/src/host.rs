@@ -541,6 +541,8 @@ pub(crate) struct PluginClientHostState {
     pub entities_revision: u64,
     /// The mounted components that read it, and the kinds they read.
     pub entity_readers: BTreeMap<u64, BTreeSet<&'static str>>,
+    /// What tells whether a component that read a kind would read something else now.
+    entity_watches: BTreeMap<u64, Vec<(&'static str, JsFunction)>>,
     pub entity_exports: Option<JsObject>,
     /// What `sidebar_view.js` returned.
     pub sidebar_view_exports: Option<JsObject>,
@@ -626,6 +628,7 @@ impl PluginClientHostState {
             entities_revision: 0,
             terminals_observed: false,
             entity_readers: BTreeMap::new(),
+            entity_watches: BTreeMap::new(),
             entity_exports: None,
             sidebar_view_exports: None,
             plugin_id: String::new(),
@@ -786,7 +789,11 @@ impl PluginClientHostState {
         self.mark_settings_dirty(id);
     }
 
-    pub fn set_entities(&mut self, entities: Arc<crate::PluginEntities>) {
+    /// Takes a new directory. Returns, by component, what tells whether it has to render again.
+    pub fn set_entities(
+        &mut self,
+        entities: Arc<crate::PluginEntities>,
+    ) -> Vec<(u64, Vec<JsFunction>)> {
         let old = std::mem::replace(&mut self.entities, entities);
         self.entities_revision += 1;
         let changed = |kind: &&str| match *kind {
@@ -798,9 +805,17 @@ impl PluginClientHostState {
             }
             _ => old.projects != self.entities.projects,
         };
-        let readers = self.entity_readers.iter();
-        let readers = readers.filter(|(_, kinds)| kinds.iter().any(changed));
-        self.dirty_instances.extend(readers.map(|(id, _)| *id));
+        let watches = self.entity_watches.iter().map(|(id, watches)| {
+            let watches = watches.iter().filter(|(kind, _)| changed(kind));
+            (*id, watches.map(|(_, watch)| watch.clone()).collect())
+        });
+        watches.collect()
+    }
+
+    /// The component that is about to render reads the directory anew.
+    pub fn forget_entity_reads(&mut self, id: u64) {
+        self.entity_readers.remove(&id);
+        self.entity_watches.remove(&id);
     }
 
     pub fn set_composers(&mut self, composers: Arc<crate::PluginComposers>) {
@@ -830,7 +845,7 @@ impl PluginClientHostState {
     }
 
     pub fn unmount_instance(&mut self, id: u64) {
-        self.entity_readers.remove(&id);
+        self.forget_entity_reads(id);
         self.composer_readers.remove(&id);
         self.dirty_instances.remove(&id);
         let _ = self.instances.remove(&id);
@@ -878,6 +893,7 @@ impl PluginClientHostState {
         self.item_popovers.clear();
         self.instances.clear();
         self.entity_readers.clear();
+        self.entity_watches.clear();
         self.composer_readers.clear();
         self.hooks.clear();
         self.dirty_instances.clear();
@@ -5508,6 +5524,7 @@ fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let id = entity_id(args.first(), context)?
         .ok_or_else(|| type_error("useAgent requires an agent id"))?;
     let mut agent = find_entity("agents", args.first(), context)?;
+    let found = agent.clone();
     let input = render_input(context).unwrap_or_else(|| PanelRenderInput::new("", ""));
     // The panel can be drawn before the host published its directory.
     if agent.is_null() && input.agent_id.as_deref() == Some(id.as_str()) {
@@ -5535,19 +5552,24 @@ fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         }
         agent = known.build().into();
     }
-    select_entity(hook, agent, args, context)
+    let target = args.first().cloned().unwrap_or_default();
+    select_entity(hook, ("agents", &target, found), agent, args, context)
 }
 
 fn use_project(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let hook = next_hook(context)?;
     let project = find_entity("projects", args.first(), context)?;
-    select_entity(hook, project, args, context)
+    let target = args.first().cloned().unwrap_or_default();
+    let found = ("projects", &target, project.clone());
+    select_entity(hook, found, project, args, context)
 }
 
 fn use_terminal(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let hook = next_hook(context)?;
     let terminal = find_entity("terminals", args.first(), context)?;
-    select_entity(hook, terminal, args, context)
+    let target = args.first().cloned().unwrap_or_default();
+    let found = ("terminals", &target, terminal.clone());
+    select_entity(hook, found, terminal, args, context)
 }
 
 /// The id in a ref, or the string id older plugins pass.
@@ -5563,7 +5585,6 @@ fn entity_id(target: Option<&JsValue>, context: &mut Context) -> JsResult<Option
     Ok(id.as_string().map(|id| id.to_std_string_escaped()))
 }
 
-/// The entity `target` names in the directory the host published, or null.
 /// The exports of `entities.js`, one set per runtime.
 pub(crate) fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
     let state = HostStateHandle::get(context)?;
@@ -5575,6 +5596,8 @@ pub(crate) fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
         entities_revision,
         read_entities,
         read_host,
+        watch_entities,
+        shallow_equal_values_of,
     ]
     .map(|native| {
         NativeFunction::from_copy_closure(native)
@@ -5592,6 +5615,7 @@ pub(crate) fn entity_exports(context: &mut Context) -> JsResult<JsObject> {
     Ok(exports)
 }
 
+/// The entity `target` names in the directory the host published, or null.
 pub(crate) fn find_entity(
     kind: &str,
     target: Option<&JsValue>,
@@ -5608,6 +5632,28 @@ pub(crate) fn find_entity(
 /// `useWorkspace(ref, selector, equals)` over `entity`: the hook keeps what it returned while
 /// the new selection equals it.
 fn select_entity(
+    hook: (u64, String, usize),
+    (kind, target, found): (&str, &JsValue, JsValue),
+    entity: JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let selected = select_changed_entity(hook, entity, args, context)?;
+    let watch = extract_function(&entity_exports(context)?, "watchEntity", context)?;
+    let argument = |index: usize| args.get(index).cloned().unwrap_or_default();
+    let watched = [
+        JsString::from(kind).into(),
+        target.clone(),
+        found,
+        selected.clone(),
+        argument(1),
+        argument(2),
+    ];
+    watch.call(&JsValue::undefined(), &watched, context)?;
+    Ok(selected)
+}
+
+fn select_changed_entity(
     (instance_id, scope, index): (u64, String, usize),
     entity: JsValue,
     args: &[JsValue],
@@ -5662,18 +5708,43 @@ fn select_entity(
     Ok(selected)
 }
 
-/// Which directory a hook reads the entities of a kind from. The component renders again when
-/// the host changes one of that kind.
-fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let kind = args.first().and_then(JsValue::as_string);
-    let kind = kind.map(|kind| kind.to_std_string_escaped());
-    let kinds = ["workspaces", "agents", "projects", "terminals"];
+fn entity_kind(args: &[JsValue]) -> Option<&'static str> {
+    let kind = args.first()?.as_string()?.to_std_string_escaped();
+    let mut kinds = ["workspaces", "agents", "projects", "terminals"].into_iter();
+    kinds.find(|known| kind == *known)
+}
+
+/// `watch(kind, changed)`: the component that renders draws again once the host changes an entity
+/// of the kind and `changed()` is true.
+fn watch_entities(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let watch = args.get(1).and_then(JsValue::as_object);
+    let watch = watch.and_then(JsFunction::from_object);
     let state = HostStateHandle::get(context)?;
     let mut state = state.0.borrow_mut();
     if let Some(id) = state.rendering.as_ref().map(|r| r.instance_id)
-        && let Some(kind) = kinds
-            .into_iter()
-            .find(|known| kind.as_deref() == Some(known))
+        && let (Some(kind), Some(watch)) = (entity_kind(args), watch)
+    {
+        let watches = state.entity_watches.entry(id).or_default();
+        watches.push((kind, watch));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn shallow_equal_values_of(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let argument = |index: usize| args.get(index).cloned().unwrap_or_default();
+    Ok(shallow_equal(&argument(0), &argument(1), context)?.into())
+}
+
+/// Which directory a hook reads the entities of a kind from.
+fn entities_revision(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let mut state = state.0.borrow_mut();
+    if let Some(id) = state.rendering.as_ref().map(|r| r.instance_id)
+        && let Some(kind) = entity_kind(args)
     {
         state.entity_readers.entry(id).or_default().insert(kind);
         if kind == "terminals" && !std::mem::replace(&mut state.terminals_observed, true) {
@@ -5700,7 +5771,8 @@ fn read_entities(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
     }
     let error = entities.terminals_error.as_deref().map(JsString::from);
     let error = error.map_or_else(JsValue::null, JsValue::from);
-    Ok(JsArray::from_iter([object.into(), error], context).into())
+    let host = JsString::from(entities.host.as_str()).into();
+    Ok(JsArray::from_iter([object.into(), error, host], context).into())
 }
 
 /// The id and label of the host this component shows.
@@ -5725,7 +5797,20 @@ fn client_play_audio(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
     Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
 }
 
-fn client_get_paseo_client(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+/// Reaches the plugin's own host only, which is also the only one in `useHosts`.
+fn client_get_paseo_client(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let asked = args.first().and_then(JsValue::as_string);
+    let asked = asked.map(|id| id.to_std_string_escaped());
+    let state = HostStateHandle::get(context)?;
+    let own = state.0.borrow().entities.host.clone();
+    if let Some(asked) = asked.filter(|asked| !own.is_empty() && *asked != own) {
+        let message = format!("Unknown Paseo host: {asked}");
+        return Err(JsNativeError::error().with_message(message).into());
+    }
     use_paseo(&JsValue::undefined(), &[], context)
 }
 
@@ -8198,7 +8283,9 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         return Err(type_error("useWorkspace requires a workspace ref or id"));
     }
     let shown = JsValue::from(JsString::from(input.workspace_id.as_str()));
-    let mut workspace = find_entity("workspaces", given.or(Some(&shown)), context)?;
+    let target = given.unwrap_or(&shown);
+    let mut workspace = find_entity("workspaces", Some(target), context)?;
+    let found = workspace.clone();
     // The panel can be drawn before the host published its directory.
     if workspace.is_null()
         && !input.workspace_id.is_empty()
@@ -8211,7 +8298,8 @@ fn use_workspace(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         }
         workspace = known.build().into();
     }
-    select_entity(hook, workspace, args, context)
+    let found = ("workspaces", target, found);
+    select_entity(hook, found, workspace, args, context)
 }
 
 fn create_context(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

@@ -5,6 +5,8 @@ use super::*;
 pub struct HostWorkspaceDirectory {
     pub workspaces: Vec<Workspace>,
     pub projects: Vec<ProjectInfo>,
+    /// What plugins read of it.
+    pub entities: std::sync::Arc<paseo_plugin_ui::PluginEntities>,
     pub loaded: bool,
     pub machine_kind: Option<String>,
 }
@@ -50,6 +52,13 @@ impl State {
             return;
         }
         if let Ok(directory) = result {
+            let command = BridgeCommand::HostEntities {
+                server_id: server_id.clone(),
+                entities: directory.entities.clone(),
+            };
+            if let Some(commands) = self.bridge_commands.as_ref().filter(|_| self.live_mode) {
+                let _ = commands.send(command);
+            }
             self.host_directories.insert(server_id, directory);
         }
     }
@@ -93,6 +102,10 @@ impl State {
             return;
         }
         self.pending_host_workspace = None;
+        if let Some(project) = pending.project {
+            crate::sidebar_actions::new_workspace_in(self, project);
+            return;
+        }
         if self.workspaces.iter().any(|w| w.id == pending.workspace_id) {
             self.page = Page::Workspace;
             select_workspace(self, &pending.workspace_id);

@@ -7012,6 +7012,31 @@ fn plugin_page_mounts_its_settings_screen_whatever_the_installed_search() {
 }
 
 #[test]
+fn the_settings_page_of_another_hosts_plugin_outlives_the_managers_list() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let mut own = state.plugin_runtime_snapshots.clone();
+    let id = crate::state::host_plugin_id("far", "remote");
+    own[0].plugin_id.clone_from(&id);
+    let screen = &mut own[0].panels[0];
+    screen.plugin_id.clone_from(&id);
+    screen.location = "settings".into();
+    state.plugin_runtime_snapshots.extend(own);
+    state.page = Page::Settings;
+    state.settings_section = SettingsSection::Plugins;
+    state.managed_host = Some("far".into());
+    crate::state::select_remote_plugin(&mut state, "remote");
+    let shown = |state: &State| {
+        let screen = state.shown_settings_screen();
+        screen.map(|screen| screen.plugin_id.clone())
+    };
+    assert_eq!(shown(&state), Some(id.clone()));
+    let plugins = state.plugins.clone();
+    state.replace_live_plugins(plugins);
+    assert_eq!(shown(&state), Some(id));
+}
+
+#[test]
 fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
@@ -8152,6 +8177,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
         workspace_id: "ws-peer".into(),
         file: None,
         terminal: None,
+        project: None,
     });
 
     // A late handshake from another routed host must not be mistaken for the manager.
@@ -8175,6 +8201,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
             workspace_id: "ws-peer".into(),
             file: None,
             terminal: None,
+            project: None,
         })
     );
     assert_eq!(
@@ -8215,6 +8242,7 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
             workspace_id: "ws-peer".into(),
             file: None,
             terminal: None,
+            project: None,
         })
     );
 }
@@ -8292,6 +8320,7 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
     state.host_directories.insert(
         "remote".into(),
         crate::state::HostWorkspaceDirectory {
+            entities: Default::default(),
             machine_kind: None,
             workspaces: vec![Workspace {
                 id: "ws-remote".into(),
@@ -8324,6 +8353,7 @@ fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory
             workspace_id: "ws-remote".into(),
             file: None,
             terminal: None,
+            project: None,
         })
     );
     assert_eq!(rt.state.selected_workspace, "");

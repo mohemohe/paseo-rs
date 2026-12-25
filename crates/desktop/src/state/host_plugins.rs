@@ -1,5 +1,6 @@
 //! The client plugins of the hosts other than the manager. They draw rows in the conversations
-//! with the agents of their host, and all that plugins add to the window while it is displayed.
+//! with the agents of their host, all that plugins add around the workspaces of the displayed
+//! host, and what is not about a workspace: sidebar items, screens, settings and themes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -87,14 +88,29 @@ impl State {
         }
     }
 
-    /// Whether the plugin adds to what the window shows of any host. One that the displayed host
-    /// and the manager both have runs for the displayed host (upstream
+    /// The host that the page is about (upstream `useRouteHostId`).
+    fn page_host(&self) -> &str {
+        let of_page = match &self.page {
+            super::Page::Settings => self.managed_host.as_deref().or_else(|| host_id(self)),
+            super::Page::PluginScreen(route) => {
+                let server = split_host_plugin(&route.plugin_id).1;
+                server.or_else(|| host_id(self))
+            }
+            _ => displayed_host(self),
+        };
+        of_page.unwrap_or_default()
+    }
+
+    /// Whether the plugin adds to what the window shows of any host. One that several hosts have
+    /// runs for the host of the page, or for the first of them (upstream
     /// `selectPluginSidebarTarget`).
     pub(crate) fn plugin_in_window(&self, id: &str) -> bool {
-        self.plugin_on_display(id)
-            || matches!(split_host_plugin(id), (plugin, None) if !self
-                .workspace_plugins()
-                .any(|other| split_host_plugin(&other.plugin_id).0 == plugin))
+        let (plugin, _) = split_host_plugin(id);
+        let same = |other: &&PluginRuntimeSnapshot| split_host_plugin(&other.plugin_id).0 == plugin;
+        let mut of_page = self.plugins_on(self.page_host()).filter(same);
+        let mut all = self.plugin_runtime_snapshots.iter().filter(same);
+        let target = of_page.next().or_else(|| all.next());
+        target.is_none_or(|target| target.plugin_id == id)
     }
 
     /// The plugins whose global contributions the window shows.
@@ -111,16 +127,18 @@ impl State {
         CommandTarget::default()
     }
 
-    /// The place of the plugin that has `id` in the window among those of its host.
-    pub(crate) fn plugin_place(&self, id: &str) -> Option<usize> {
-        let (plugin, server) = split_host_plugin(id);
-        match server {
-            Some(server) => {
-                let mut installed = self.host_plugins.installed.get(server)?.iter();
-                installed.position(|(id, _)| id == plugin)
-            }
-            None => self.plugins.iter().position(|own| own.id == plugin),
+    /// The place of the plugin that has `id` in the window: the first host that has it, and its
+    /// place among the plugins of that host. The host it runs for does not move it.
+    pub(crate) fn plugin_place(&self, id: &str) -> Option<(usize, usize)> {
+        let (plugin, _) = split_host_plugin(id);
+        if let Some(place) = self.plugins.iter().position(|own| own.id == plugin) {
+            return Some((0, place));
         }
+        let mut hosts = self.host_plugins.installed.values().enumerate();
+        hosts.find_map(|(host, installed)| {
+            let place = installed.iter().position(|(id, _)| id == plugin)?;
+            Some((host + 1, place))
+        })
     }
 
     /// The name of the plugin that has `id` in the window.
@@ -160,26 +178,29 @@ impl State {
         self.host_plugins.wanted.approved.contains_key(server_id)
     }
 
+    /// Whether this host other than the manager listed its plugins without this one.
+    pub(crate) fn lacks_host_plugin(&self, server_id: &str, plugin_id: &str) -> bool {
+        let installed = self.host_plugins.installed.get(server_id);
+        installed.is_some_and(|installed| installed.iter().all(|(id, _)| id != plugin_id))
+    }
+
     fn runs_own_plugins(&self, server_id: &str) -> bool {
         server_id.is_empty() || host_id(self) == Some(server_id)
     }
 
-    /// Runs the plugins of the other hosts whose agents are on the screen. They keep running
-    /// while the host stays connected.
+    /// Runs the plugins of the other hosts that are online. They stay, with what they know of
+    /// the host, while it is away for a time.
     pub(crate) fn sync_host_plugins(&mut self) {
         if !self.live_mode || !self.is_connected() {
             return;
         }
         let views = self.remote_views().map(|view| view.server_id.as_str());
-        let opened = self.opened_plugin_notification.as_ref();
-        let opened = opened.map(|opened| opened.target.server_id.as_str());
-        let online = |id: &&str| {
-            let mut hosts = self.connected_hosts.iter();
-            hosts.any(|host| host.server_id.as_option().is_some_and(|known| known == *id))
-        };
-        let shown = views
-            .chain(displayed_host(self))
-            .chain(opened.filter(online));
+        let online = self
+            .connected_hosts
+            .iter()
+            .filter(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online)
+            .filter_map(|host| host.server_id.as_option().map(String::as_str));
+        let shown = views.chain(displayed_host(self)).chain(online);
         let mut hosts: BTreeSet<&str> = shown.filter(|id| !self.runs_own_plugins(id)).collect();
         let running = &self.host_plugins.wanted;
         if hosts.is_empty() && running.approved.is_empty() {
@@ -224,9 +245,6 @@ impl State {
             HostPluginUpdate::Drawn(mut plugins) => {
                 for plugin in &mut plugins {
                     plugin.plugin_id = host_plugin_id(server_id, &plugin.plugin_id);
-                    // Only the manager's plugins stand in for the workspace list.
-                    let view = crate::plugin_panel::SIDEBAR_VIEW;
-                    plugin.panels.retain(|panel| panel.location != view);
                     for panel in &mut plugin.panels {
                         panel.plugin_id.clone_from(&plugin.plugin_id);
                     }
@@ -241,6 +259,7 @@ impl State {
                 }
                 let installed = &mut self.host_plugins.installed;
                 installed.insert(server_id.to_owned(), plugins);
+                crate::plugin_themes::reconcile(self, false);
             }
             HostPluginUpdate::Clients(clients) => {
                 self.ask_plugin_approvals(server_id, clients.into_iter().collect());
@@ -289,7 +308,8 @@ mod tests {
         assert_eq!(state.plugin_name_on("", "cards"), Some(&*own));
         let far = host_plugin_id("far", "cards");
         assert_eq!(state.plugin_name(&far), Some("Far cards"));
-        assert_eq!(state.plugin_place(&far), Some(0));
+        // The manager has it too, and comes first.
+        assert_eq!(state.plugin_place(&far), Some((0, 0)));
         let clients = || HostPluginUpdate::Clients(BTreeSet::from(["cards".to_owned()]));
         state.update_host_plugins("far", clients());
         let request = state.plugin_approval_queue[0].clone();
@@ -341,6 +361,12 @@ mod tests {
             ids(state.plugins_on("seen")),
             [host_plugin_id("seen", "cards")]
         );
+        // The settings of a host run the shortcuts of its plugins.
+        state.page = crate::state::Page::Settings;
+        state.managed_host = Some("seen".into());
+        let seen = host_plugin_id("seen", "cards");
+        assert_eq!(ids(state.window_plugins()), ["own", &seen]);
+        state.page = crate::state::Page::Workspace;
         // Associations of files name the plugin of whichever host.
         let panel = paseo_plugin_ui::PluginFilePanel {
             id: "md".into(),

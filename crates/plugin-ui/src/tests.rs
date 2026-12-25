@@ -6163,6 +6163,72 @@ fn icons_modals_and_pressables_accept_every_upstream_form() {
 }
 
 #[test]
+fn a_component_renders_only_for_the_entities_it_selected() {
+    let runtime = start_synthetic(
+        r#"import { getPaseoClient, useAgents, useWorkspace } from "@getpaseo/plugin/client";
+        import { createElement, useRef } from "react";
+        export default function contribute(client) {
+            function Panel() {
+                const renders = useRef(0);
+                renders.current += 1;
+                getPaseoClient("own");
+                let refused;
+                try { getPaseoClient("other"); } catch (error) { refused = error.message; }
+                if (refused !== "Unknown Paseo host: other") throw new Error(refused);
+                const name = useWorkspace("w", (item) => item.name);
+                const running = useAgents({ where: (agent) => agent.status === "running" });
+                return createElement("View", null, `${renders.current} ${name} ${running.length}`);
+            }
+            client.addWorkspacePanel({
+                id: "entities", title: "Entities", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+    let workspace = |host: &str, name: &str, status: &str| {
+        json!({"ref":["workspace",host,"w"],"hostId":host,"id":"w","name":name,"status":status})
+            .to_string()
+    };
+    let agent = |status: &str, title: &str| {
+        json!({"ref":["agent","own","a"],"hostId":"own","id":"a","status":status,"title":title})
+            .to_string()
+    };
+    let publish = |own: String, agent: String| {
+        let entities = crate::PluginEntities {
+            host: "own".into(),
+            // A plain id names the workspace of the plugin's own host.
+            workspaces: vec![workspace("other", "Other", "done"), own],
+            agents: vec![agent],
+            ..Default::default()
+        };
+        runtime.set_entities(Arc::new(entities)).unwrap();
+    };
+    publish(workspace("own", "Alpha", "done"), agent("running", "A"));
+    let tree = runtime.render_workspace_panel("entities", input()).unwrap();
+    assert_eq!(texts(&tree).join(""), "1 Alpha 1");
+    runtime.drain_events();
+    // Neither changes what the panel selected.
+    publish(workspace("own", "Alpha", "running"), agent("running", "A"));
+    publish(workspace("own", "Alpha", "running"), agent("running", "B"));
+    publish(workspace("own", "Beta", "running"), agent("running", "B"));
+    publish(workspace("own", "Beta", "running"), agent("idle", "B"));
+    let mut shown = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while shown.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "no render: {shown:?}");
+        let events = runtime.drain_events().into_iter();
+        shown.extend(events.filter_map(|event| match event {
+            PluginUiEvent::PanelRendered { tree, .. } => Some(texts(&tree).join("")),
+            _ => None,
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(shown, ["2 Beta 1", "3 Beta 0"]);
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
 fn entity_hooks_read_the_published_directory() {
     let runtime = start_synthetic(
         r#"import { useAgent, useAgents, useHosts, useProject, useWorkspace, useWorkspaces } from "@getpaseo/plugin/client";

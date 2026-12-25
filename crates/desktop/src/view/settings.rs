@@ -988,7 +988,11 @@ fn remote_placeholder(message: &str, t: &Theme) -> El {
 
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    if state.managed_host.is_some() {
+    if let Some(host) = &state.managed_host {
+        let name = state.plugin_name_on(host, &state.selected_plugin);
+        if let Some(name) = name.filter(|_| state.plugin_page) {
+            return remote_plugin_page(state, name, t);
+        }
         let mut page = page(
             "plugin-panel",
             tr(lang, "プラグイン"),
@@ -1833,6 +1837,36 @@ fn listing_installation(entry: &PluginRegistryEntry, lang: Lang) -> PluginInstal
     }
 }
 
+/// The settings screens of a plugin of the managed host.
+fn remote_plugin_page(state: &State, name: &str, t: &Theme) -> El {
+    let screens = plugin_settings_content(state, t);
+    page("plugin-panel", name, None, t)
+        .label(name.to_owned())
+        .child(plugin_page_back(state, t))
+        .child(screens.unwrap_or_else(|| {
+            remote_placeholder(tr(state.settings.lang(), "設定画面はありません"), t)
+        }))
+}
+
+fn plugin_page_back(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    row()
+        .key("plugin-page-back")
+        .role("button")
+        .label(tr(lang, "プラグインに戻る"))
+        .focusable(true)
+        .center_y()
+        .gap(6.0)
+        .mb(16.0)
+        .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
+        .child(
+            text(tr(lang, "プラグインに戻る"))
+                .font(type_scale::base())
+                .color(t.foreground_muted),
+        )
+        .on_press(|state: &mut State| close_plugin_page(state))
+}
+
 fn plugin_detail_page(
     state: &State,
     plugin: &PluginInstallation,
@@ -1848,21 +1882,6 @@ fn plugin_detail_page(
     } else {
         PAGE_MAX_WIDTH
     };
-    let back = row()
-        .key("plugin-page-back")
-        .role("button")
-        .label(tr(lang, "プラグインに戻る"))
-        .focusable(true)
-        .center_y()
-        .gap(6.0)
-        .mb(16.0)
-        .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
-        .child(
-            text(tr(lang, "プラグインに戻る"))
-                .font(type_scale::base())
-                .color(t.foreground_muted),
-        )
-        .on_press(|state: &mut State| close_plugin_page(state));
     let mut page = col()
         .key("plugin-panel")
         .role("region")
@@ -1872,7 +1891,7 @@ fn plugin_detail_page(
         .px(16.0)
         .pt(24.0)
         .pb(16.0)
-        .child(back);
+        .child(plugin_page_back(state, t));
     if state.live_mode && !state.is_connected() {
         page.push_child(plugin_host_offline_alert(state, t));
     }
@@ -3710,8 +3729,10 @@ fn plugin_settings_tab_content(state: &State, plugin: &PluginInstallation, t: &T
     // Plugin settings screens carry live form controls, including secure text fields. Rune's
     // memo reuse skips secure inputs, so wrapping this subtree in `rune::memo` would drop click
     // focus for API-key fields.
-    let inner = plugin_settings_content(state, plugin, t).unwrap_or_else(|| {
-        if plugin.enabled && state.plugins_enabled != Some(false) {
+    let on = plugin.enabled && state.plugins_enabled != Some(false);
+    let inner = on.then(|| plugin_settings_content(state, t)).flatten();
+    let inner = inner.unwrap_or_else(|| {
+        if on {
             return col();
         }
         card(
@@ -3731,17 +3752,14 @@ fn plugin_settings_tab_content(state: &State, plugin: &PluginInstallation, t: &T
         .child(inner)
 }
 
-/// The selected plugin: its identity, plugin-supplied settings screens, installation details,
-/// client runtime and log tail.
-fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
+/// The settings screens of the selected plugin, with tabs when it has several.
+fn plugin_settings_content(state: &State, t: &Theme) -> Option<El> {
     use crate::plugin_view::{PluginPalette, render_panel_tree};
-    if !plugin.enabled || state.plugins_enabled == Some(false) {
-        return None;
-    }
     let active = state.active_settings_screen()?;
+    let plugin_id = &active.plugin_id;
     let screens = state.plugin_settings_screens();
     let lang = state.settings.lang();
-    let mut content = col().key(format!("plugin-settings-{}", plugin.id)).w_full();
+    let mut content = col().key(format!("plugin-settings-{plugin_id}")).w_full();
     if screens.len() > 1 {
         let mut tabs = row()
             .key("plugin-settings-tabs")
@@ -3818,9 +3836,9 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
         content.push_child(render_panel_tree(
             state,
             tree,
-            &plugin.id,
+            plugin_id,
             &PluginPalette::new(t),
-            &format!("settings-{}-{}", plugin.id, active.panel_id),
+            &format!("settings-{plugin_id}-{}", active.panel_id),
         ));
     }
     Some(content)

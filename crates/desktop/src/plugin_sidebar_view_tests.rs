@@ -140,11 +140,36 @@ fn a_view_opens_what_is_there_and_says_what_is_gone() {
     apply(&mut state, open(&project));
     assert_eq!(notice(&mut state), None);
     assert_ne!(state.page, Page::Settings);
-    let mut drafts = state.compose.drafts.values();
-    assert!(drafts.any(|draft| {
-        let form = draft.fork.as_ref().and_then(|f| f.new_workspace.as_ref());
-        form.is_some_and(|form| form.project.id == project)
-    }));
+    let form_of = |state: &State, project: &str| {
+        let mut drafts = state.compose.drafts.values();
+        drafts.any(|draft| {
+            let form = draft.fork.as_ref().and_then(|f| f.new_workspace.as_ref());
+            form.is_some_and(|form| form.project.id == project)
+        })
+    };
+    assert!(form_of(&state, &project));
+
+    // A project of another host waits for that host to be on display.
+    let far = crate::sidebar_model::ProjectInfo {
+        id: "far-project".into(),
+        ..state.projects[0].clone()
+    };
+    let directory = crate::state::HostWorkspaceDirectory {
+        projects: vec![far],
+        ..Default::default()
+    };
+    state.host_directories.insert("far".into(), directory);
+    let event = SidebarViewEvent::OpenProject {
+        server_id: "far".into(),
+        project_id: "far-project".into(),
+    };
+    apply(&mut state, event);
+    assert_eq!(notice(&mut state), None);
+    assert_eq!(displayed_host_id(&state), "far");
+    assert!(!form_of(&state, "far-project"));
+    state.directory_loaded = true;
+    state.resolve_pending_host_workspace();
+    assert!(form_of(&state, "far-project"));
 }
 
 #[test]

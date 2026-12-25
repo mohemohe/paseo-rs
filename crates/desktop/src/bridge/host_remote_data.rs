@@ -310,6 +310,24 @@ fn subscription_routes(expected: &str, received: Option<&String>) -> bool {
     }
 }
 
+/// What the plugins read of a host that is not displayed.
+fn host_entities(
+    lang: &LangHandle,
+    server_id: &str,
+    page: &FetchWorkspacesResponsePayload,
+    agents: Vec<AgentSnapshot>,
+    projects: &[WorkspaceProjectDescriptor],
+) -> paseo_plugin_ui::PluginEntities {
+    let agents = agents.into_iter().map(|agent| (agent, None)).collect();
+    let workspaces = page.entries.clone();
+    let mut directory =
+        super::saved_directory::listed(server_id.to_owned(), lang, workspaces, agents);
+    let projects = projects.iter().cloned();
+    let projects = projects.map(|project| (project.project_id.clone(), project));
+    directory.projects.rows.extend(projects);
+    super::plugin_entities::plugin_entities(&directory)
+}
+
 async fn read_directory(
     lang: &LangHandle,
     client: &mut DaemonClient,
@@ -348,6 +366,7 @@ async fn read_directory(
             non_git: project.non_git,
         })
         .collect();
+    let entities = host_entities(lang, server_id, &page, agents.clone(), &listed);
     let lang = lang.get();
     let mut by_workspace: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
     for snapshot in &agents {
@@ -380,6 +399,7 @@ async fn read_directory(
         HostWorkspaceDirectory {
             workspaces,
             projects,
+            entities: entities.into(),
             loaded: true,
             machine_kind: client.server_info().machine_kind.as_value().cloned(),
         },

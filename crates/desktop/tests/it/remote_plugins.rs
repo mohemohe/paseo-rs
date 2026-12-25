@@ -1,5 +1,5 @@
-//! The plugins of a connected host draw rows in the conversations with its agents, and what
-//! plugins add to the window while it is displayed.
+//! The plugins of a connected host draw rows in the conversations with its agents, what plugins
+//! add around its workspaces while it is displayed, and what is not about a workspace.
 
 use crate::remote_agent_live::{
     WAIT, create_workspace_and_agent, pump_until, start_host, test_tokio,
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_desktop::bridge::{self, BridgeOptions};
-use paseo_desktop::state::State;
+use paseo_desktop::state::{SettingsSection, State};
 use paseo_desktop::test_support as support;
 use paseo_desktop::view;
 use paseo_protocol::{SessionInboundMessage, SessionOutboundMessage};
@@ -34,10 +34,10 @@ export const greeting = defineRpc({
 });"#;
 
 /// Draws every prompt as a card that greets through the plugin's server when it is pressed.
-const CLIENT: &str = r#"import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
+const CLIENT: &str = r##"import { useRpc, useWorkspace, useWorkspaces } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { Pressable, Text } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { greeting } from "./shared/greeting";
 
@@ -60,7 +60,34 @@ function Board({ workspaceId, host }) {
   );
 }
 
+const Entry = ({ of }) => <Text>{"Seen " + useWorkspace(of, (workspace) => workspace.name)}</Text>;
+const Seen = () => <View>{useWorkspaces().map((ref) => <Entry key={ref.key} of={ref} />)}</View>;
+
 export default function contribute(client) {
+  client.addTheme({
+    id: "dusk",
+    name: "Dusk",
+    appearance: "dark",
+    colors: {
+      background: "#1e1e2e",
+      foreground: "#cdd6f4",
+      raised: "#313244",
+      control: "#45475a",
+      border: "#45475a",
+      mutedForeground: "#a6adc8",
+      ring: "#6c7086",
+    },
+  });
+  client.addSidebarView({ id: "seen", title: "Seen", Component: Seen });
+  client.addSettingsScreen({
+    id: "prefs",
+    title: "Prefs",
+    Component: ({ host }) => (
+      <Pressable accessibilityLabel="Use view" onPress={() => client.sidebarView.select("seen")}>
+        <Text>{"Settings on " + host.label}</Text>
+      </Pressable>
+    ),
+  });
   client.addWorkspacePanel({
     id: "board",
     title: "Board",
@@ -92,7 +119,7 @@ export default function contribute(client) {
     }),
   });
   return () => {};
-}"#;
+}"##;
 
 fn write_peer(home: &Path, fake_claude: &Path) {
     let plugin = home.join("plugins-under-test").join(ID);
@@ -225,7 +252,8 @@ fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
         shows(rt, "Peer greets Ada")
     });
     assert!(rt.state.available_plugin_panels().is_empty());
-    assert!(!shows(&rt, "Peer corner"));
+    // What is not about a workspace shows for every host.
+    assert!(shows(&rt, "Peer corner"));
 
     // On display, the peer's plugins have all their places in the window.
     rt.update(|state, _| support::select_host(state, &server_id));
@@ -253,7 +281,7 @@ fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
     let manager = support::host_id(&rt.state).unwrap().to_owned();
     rt.update(|state, _| support::select_host(state, &manager));
     pump_until(&mut rt, started, "the manager", |rt| {
-        support::directory_loaded(&rt.state) && !shows(rt, "Peer corner")
+        support::directory_loaded(&rt.state) && !shows(rt, "Peer mark")
     });
     rt.update(|state, _| support::select_host(state, &server_id));
     pump_until(&mut rt, started, "the board again", |rt| {
@@ -263,6 +291,34 @@ fn a_hosts_plugins_draw_its_conversations_and_workspaces() {
     pump_until(&mut rt, started, "the peer's screen", |rt| {
         shows(rt, "The corner")
     });
+
+    // Its settings, themes and sidebar views do not wait for it to be displayed.
+    rt.update(|state, _| {
+        support::select_host(state, &manager);
+        support::open_settings(state);
+        support::select_settings_section(state, SettingsSection::Appearance);
+    });
+    let theme = format!("settings-theme-{ID}/theme/dusk");
+    pump_until(&mut rt, started, "the peer's theme", |rt| {
+        rt.find(&theme).is_some()
+    });
+    rt.update(|state, _| {
+        support::select_settings_host(state, Some(server_id.clone()));
+        support::select_settings_section(state, SettingsSection::Plugins);
+    });
+    let settings = format!("plugin-open-settings-{ID}");
+    pump_until(&mut rt, started, "the peer's plugin list", |rt| {
+        rt.find(&settings).is_some()
+    });
+    rt.click(&settings);
+    pump_until(&mut rt, started, "the peer's settings screen", |rt| {
+        shows(rt, "Settings on Peer")
+    });
+    press(&mut rt, "Use view");
+    rt.click("settings-back");
+    // The view reads the workspaces of all hosts.
+    let seen = format!("Seen {name}");
+    pump_until(&mut rt, started, "the peer's view", |rt| shows(rt, &seen));
 
     handle
         .commands

@@ -2168,6 +2168,7 @@ mod tests {
             workspace_id: "ws-peer".into(),
             file: None,
             terminal: Some("term".into()),
+            project: None,
         });
         rt.state.server_info.as_mut().unwrap().features = ["connectedHosts".into()].into();
         rt.state.connected_hosts_loaded = false;

@@ -290,6 +290,7 @@ impl State {
             return;
         }
         self.managed_host = id;
+        self.plugin_page = false;
         self.remote_settings = RemoteSettings::default();
         self.daemon_action = DaemonAction::Idle;
         self.restart_deadline = None;

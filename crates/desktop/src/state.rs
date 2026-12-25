@@ -2416,6 +2416,8 @@ pub(crate) struct PendingHostWorkspace {
     pub(crate) workspace_id: String,
     pub(crate) file: Option<PendingHostFile>,
     pub(crate) terminal: Option<String>,
+    /// The project to open the form for a workspace in, instead of a workspace.
+    pub(crate) project: Option<ProjectInfo>,
 }
 
 /// A file tab target opened on another host after navigating to its workspace (upstream
@@ -3579,11 +3581,18 @@ impl State {
         self.plugin_listing.as_deref().filter(|_| self.plugin_page)
     }
 
+    /// The id in the window of the plugin that is selected in the settings of a host.
+    fn settings_plugin_id(&self) -> String {
+        let server_id = self.managed_host.as_deref().unwrap_or_default();
+        self.plugin_id_on(server_id, &self.selected_plugin)
+    }
+
     pub(crate) fn plugin_settings_screens(&self) -> Vec<&PluginWorkspacePanelSnapshot> {
+        let selected = self.settings_plugin_id();
         self.plugin_runtime_snapshots
             .iter()
             .filter(|_| self.open_listing().is_none())
-            .filter(|runtime| runtime.plugin_id == self.selected_plugin)
+            .filter(|runtime| runtime.plugin_id == selected)
             .flat_map(|runtime| &runtime.panels)
             .filter(|panel| panel.location == "settings")
             .collect()
@@ -3605,7 +3614,7 @@ impl State {
     }
 
     pub(crate) fn select_settings_screen(&mut self, id: String) {
-        self.selected_settings_screen = Some((self.selected_plugin.clone(), id));
+        self.selected_settings_screen = Some((self.settings_plugin_id(), id));
         self.plugin_select_open = None;
         self.plugin_ui_revision
             .set(self.plugin_ui_revision.get().wrapping_add(1));
@@ -3617,14 +3626,14 @@ impl State {
         let visible = self.page == Page::Settings
             && self.settings_section == SettingsSection::Plugins
             && self.plugin_page
-            && self.managed_host.is_none()
-            && self.plugins_enabled != Some(false)
             // The plugin page is its own route upstream, so the Installed search does not
             // hide its settings screen.
-            && self
-                .plugins
-                .iter()
-                .any(|plugin| plugin.enabled && plugin.id == self.selected_plugin);
+            && (self.managed_host.is_some()
+                || self.plugins_enabled != Some(false)
+                    && self
+                        .plugins
+                        .iter()
+                        .any(|plugin| plugin.enabled && plugin.id == self.selected_plugin));
         let next = self
             .active_settings_screen()
             .filter(|_| visible)
@@ -4227,10 +4236,13 @@ impl State {
         }
         self.plugins = plugins;
         self.plugins_listed = true;
-        let selection_valid = self
-            .plugins
-            .iter()
-            .any(|plugin| plugin.id == self.selected_plugin);
+        // The page of another host's plugin does not depend on this list.
+        let remote_page = self.managed_host.is_some() && self.plugin_page;
+        let selection_valid = remote_page
+            || self
+                .plugins
+                .iter()
+                .any(|plugin| plugin.id == self.selected_plugin);
         let selection_changed = if selection_valid {
             false
         } else {
@@ -4292,7 +4304,8 @@ impl State {
         if self.plugin_page {
             self.request_plugin_registry_detail();
         }
-        if !self.selected_plugin.is_empty()
+        if !remote_page
+            && !self.selected_plugin.is_empty()
             && (selection_changed
                 || (!self.plugin_logs.contains_key(&self.selected_plugin)
                     && !self.plugin_log_states.contains_key(&self.selected_plugin)))
@@ -4445,13 +4458,15 @@ impl State {
             }
             let mut rest = std::mem::take(&mut self.plugin_runtime_snapshots);
             rest.retain(|plugin| others(&plugin.plugin_id));
-            if host.is_none() {
-                snapshots.append(&mut rest);
-                self.plugin_runtime_snapshots = snapshots;
-            } else {
-                rest.append(&mut snapshots);
-                self.plugin_runtime_snapshots = rest;
+            rest.append(&mut snapshots);
+            // The manager's come first, whichever host drew last.
+            fn server(id: &str) -> Option<&str> {
+                split_host_plugin(id).1
             }
+            rest.sort_by(|a, b| server(&a.plugin_id).cmp(&server(&b.plugin_id)));
+            self.plugin_runtime_snapshots = rest;
+            self.plugin_surfaces
+                .sort_by(|a, b| server(&a.plugin_id).cmp(&server(&b.plugin_id)));
             crate::plugin_themes::reconcile(self, false);
             self.reconcile_plugin_pill();
             self.reconcile_file_panels();
@@ -7858,6 +7873,16 @@ pub(crate) fn select_plugin(state: &mut State, plugin_id: &str) {
     }
 }
 
+/// Shows the settings screens of a plugin of the managed host.
+pub(crate) fn select_remote_plugin(state: &mut State, plugin_id: &str) {
+    state.pending_plugin_removal = None;
+    state.plugin_listing = None;
+    state.selected_plugin = plugin_id.to_owned();
+    state.plugin_page = true;
+    state.plugin_select_open = None;
+    state.sync_settings_screen();
+}
+
 /// Opens a registry listing's page: the installed plugin's own page once it is installed.
 pub(crate) fn open_plugin_listing(state: &mut State, listing: &str) {
     if let Some(plugin) = state.listing_plugin(listing) {
@@ -8369,6 +8394,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             previous,
             HostWorkspaceDirectory {
                 machine_kind: None,
+                entities: Default::default(),
                 workspaces: state.workspaces.clone(),
                 projects: state.projects.clone(),
                 loaded: true,
@@ -8951,15 +8977,19 @@ pub(crate) fn show_settings_list(state: &mut State) {
 }
 
 /// Opens a plugin's settings screen on its plugin page (upstream `openSettings`, which
-/// navigates to `buildPluginSettingsRoute(serverId, pluginId, screenId)`). The panel worker
-/// runs the current host's plugins, so the page is the current host's.
+/// navigates to `buildPluginSettingsRoute(serverId, pluginId, screenId)`).
 pub(crate) fn open_plugin_settings(state: &mut State, plugin_id: &str, screen_id: &str) {
     state.row_menu = None;
     open_settings(state);
-    state.select_settings_host(None);
+    let (plugin_id, server_id) = split_host_plugin(plugin_id);
+    state.select_settings_host(server_id.map(str::to_owned));
     select_settings_section(state, SettingsSection::Plugins);
     state.set_plugin_tab(PluginTab::Installed);
-    select_plugin(state, plugin_id);
+    if server_id.is_some() {
+        select_remote_plugin(state, plugin_id);
+    } else {
+        select_plugin(state, plugin_id);
+    }
     if state.plugin_page && state.selected_plugin == plugin_id {
         state.select_settings_screen(screen_id.to_owned());
     }

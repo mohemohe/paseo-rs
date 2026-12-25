@@ -1760,6 +1760,7 @@ fn sidebar_badges(state: &mut State) {
     state.host_directories.insert(
         "build".into(),
         crate::state::HostWorkspaceDirectory {
+            entities: Default::default(),
             machine_kind: Some("cloud".into()),
             workspaces: vec![remote],
             projects: Vec::new(),
