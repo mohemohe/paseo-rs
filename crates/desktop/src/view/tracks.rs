@@ -13,7 +13,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::schedules::ScheduleKey;
 use crate::sidebar_model::{StatusBucket, agent_bucket, iso_millis};
-use crate::state::{ShellMenu, State, set_open_menu};
+use crate::state::{AgentSession, ShellMenu, State, set_open_menu};
 use crate::theme::{self, Theme, type_scale};
 use crate::timeline::{format_duration, task_display};
 use crate::tracks::{ArchiveFinished, ChildRow};
@@ -32,9 +32,7 @@ impl PillPane {
 
     /// Pills act on the selected agent, so theirs has to be that one first.
     pub(super) fn focus(self, state: &mut State) {
-        if let Some(id) = self.id {
-            state.focus_pane(id);
-        }
+        super::composer::focus_toolbar_pane(state, self.id);
     }
 }
 
@@ -682,6 +680,65 @@ fn parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
                 state.open_listed_agent(&id);
             }),
     )
+}
+
+/// Stands in the composer's place on a subagent shown without one: who the parent is, and the
+/// way back (upstream `ParentAgentCallout`).
+pub(super) fn parent_callout(
+    state: &State,
+    agent: &AgentSession,
+    key: String,
+    t: &Theme,
+) -> Option<El> {
+    let lang = state.settings.lang();
+    let id = agent.parent_agent_id.clone()?;
+    let mut callout = super::content_width(row())
+        .key(key.clone())
+        .center_y()
+        .gap(12.0)
+        .px(12.0)
+        .py(12.0)
+        .pr(16.0)
+        .fill(t.surface1)
+        .border(1.0, t.border)
+        .radius(16.0);
+    let parent = state.agent_by_id(&id);
+    if let Some(parent) = parent {
+        callout.push_child(crate::plugin_icons::agent_provider_glyph(
+            &parent.provider,
+            crate::state::displayed_host(state),
+            16.0,
+            t.foreground,
+        ));
+        let bucket = agent_bucket(parent);
+        if bucket != StatusBucket::Done {
+            callout.push_child(mark(&key, bucket, t));
+        }
+    }
+    let title = parent
+        .filter(|parent| !parent.title_is_placeholder)
+        .map_or(tr(lang, "親エージェント"), |parent| &parent.title);
+    let open = tr(lang, "親を開く");
+    let title = text(title.to_owned())
+        .font(type_scale::base_medium())
+        .color(t.foreground)
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink()
+        .truncate();
+    let open = action_button(
+        format!("{key}-open"),
+        open,
+        open,
+        true,
+        t.surface3,
+        t.foreground,
+        move |state: &mut State, _| {
+            let host = crate::state::displayed_host_id(state);
+            crate::sidebar_actions::open_plugin_agent(state, &host, &id);
+        },
+    );
+    Some(callout.child(title).child(open))
 }
 
 fn tasks(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {

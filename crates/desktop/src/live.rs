@@ -395,7 +395,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     Some(server_id) => selected.as_ref().is_some_and(|key| {
                         key.server_id.as_deref() == Some(server_id) && key.agent_id == agent_id
                     }),
-                    None => state.selected_agent().is_some_and(|a| a.id == agent_id),
+                    None => state.composer_agent().is_some_and(|a| a.id == agent_id),
                 };
                 if target_shown && let Some(owner) = selected.as_ref() {
                     let input = state.composer_input_key(owner);
@@ -1758,6 +1758,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= state.sync_chats();
     changed |= crate::completion::poll(state, tx);
     changed |= poll_editors(state, tx);
     // Apply queued directory updates before expiring pending history opens.

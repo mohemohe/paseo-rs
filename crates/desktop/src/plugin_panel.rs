@@ -3307,7 +3307,7 @@ mod tests {
     fn catalog_entry(hash: &str) -> PluginCatalogEntry {
         let source = r#"export default function contribute(client) {
             void client.paseo.agents.list({ subscribe: true });
-            client.addCommandCenterItem({ id: "item", title: "HASH", onSelect() {} });
+            client.addCommandCenterItem({ context: "workspace", id: "item", title: "HASH", onSelect() {} });
             return function cleanup() { throw new Error("cleanup marker"); };
         }"#
         .replace("HASH", hash);
@@ -3463,9 +3463,9 @@ mod tests {
                     button: { title: "Late", icon: ({agentId}) => agentId, label: "0",
                         behavior: { kind: "popover", Content: ({close}) => "details" } },
                 }); };
-                client.addCommandCenterItem({id: "add", title: "Add", onSelect: add});
-                client.addCommandCenterItem({id: "tick", title: "Tick", onSelect() { pill.update({label: "1"}); }});
-                client.addCommandCenterItem({id: "done", title: "Done", onSelect() { pill.update({icon: () => "done"}); }});
+                client.addCommandCenterItem({ context: "workspace", id: "add", title: "Add", onSelect: add});
+                client.addCommandCenterItem({ context: "workspace", id: "tick", title: "Tick", onSelect() { pill.update({label: "1"}); }});
+                client.addCommandCenterItem({ context: "workspace", id: "done", title: "Done", onSelect() { pill.update({icon: () => "done"}); }});
                 client.addWorkspacePanel({id: "panel", title: "Panel", locations: ["workspace"], Component: () => null});
                 client.addChatFooterItem({id: "end", Component: ({agentId}) => agentId});
                 return () => {};
@@ -4233,7 +4233,7 @@ mod tests {
                 schema: z.object({title: z.string()})});
             export default function contribute(client) {
                 client.addSettingsScreen({id: "prefs", title: "Prefs", Component() { return null; }});
-                client.addCommandCenterItem({id: "open", title: "Open",
+                client.addCommandCenterItem({ context: "workspace", id: "open", title: "Open",
                     onSelect({openSettings}) { openSettings("prefs"); }});
                 client.addAction({id: "act", title: "Act", context: "global",
                     run({openSettings}) { openSettings("prefs"); }});

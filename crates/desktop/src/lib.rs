@@ -11,6 +11,7 @@
 
 mod accounts;
 mod acp_provider_catalog;
+mod agent_chat;
 mod agent_profile_appearance;
 mod agent_usage;
 mod app_icon;
@@ -315,9 +316,10 @@ fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
     match id {
         ARCHIVE | UNDO => sidebar_rows::shortcuts_enabled(state, tx),
         COMPOSER => {
-            state.page == state::Page::Workspace
-                && state.command_center.is_none()
-                && state.selected_composer_key().is_some()
+            state.command_center.is_none()
+                && (state.page == state::Page::Workspace && state.selected_composer_key().is_some()
+                    || state.chat_composer_key().is_some()
+                    || state.front_chat().is_some())
         }
         INTERRUPT => interrupt_enabled(state),
         NEW_WORKSPACE => state.page != state::Page::Settings && state.command_center.is_none(),
@@ -327,9 +329,15 @@ fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
     }
 }
 
-/// Escape interrupts the agent the main pane shows: the remote view's agent while one is
+/// Escape interrupts the agent of the plugin's chat in use, or the one the main pane shows: the remote view's agent while one is
 /// shown, otherwise the selected local agent.
 fn interrupt_enabled(state: &State) -> bool {
+    if state.chat_composer_key().is_some() {
+        return composer::can_withdraw(state)
+            || state
+                .composer_agent()
+                .is_some_and(|agent| agent.status.can_interrupt());
+    }
     if state.page != state::Page::Workspace {
         return false;
     }
@@ -356,6 +364,11 @@ fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
         }
         UNDO => return sidebar_archive::undo(state),
         COMPOSER => {
+            if state.chat_composer_key().is_none()
+                && let Some(chat) = state.front_chat()
+            {
+                state.focus_chat(chat);
+            }
             let Some(owner) = state.selected_composer_key() else {
                 return false;
             };

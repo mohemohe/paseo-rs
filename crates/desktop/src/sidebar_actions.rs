@@ -1818,9 +1818,11 @@ fn forge_remote(workspace: &crate::state::Workspace) -> Option<crate::forge_url:
     })
 }
 
-/// What `#12` in a text of the selected workspace refers to.
-pub(crate) fn forge_references(state: &State) -> Option<crate::forge_url::References> {
-    crate::forge_url::references(&forge_remote(state.selected_workspace()?)?)
+/// What `#12` in a text of `workspace` refers to.
+pub(crate) fn forge_references(
+    workspace: Option<&Workspace>,
+) -> Option<crate::forge_url::References> {
+    crate::forge_url::references(&forge_remote(workspace?)?)
 }
 
 /// The git host's page of the selected workspace's branch, or of the shown file (upstream

@@ -33,6 +33,9 @@ fn search(state: &State) -> Option<Search> {
     }
     let token = autocomplete::token(&edit.text, edit.focus)?;
     let owner = state.selected_composer_key()?;
+    if state.chats.plain(&owner) {
+        return None;
+    }
     if owner.is_remote() {
         let remote = state.remote_agent.as_ref()?;
         if Some(remote.server_id.as_str()) != owner.server_id.as_deref()
@@ -58,7 +61,7 @@ fn search(state: &State) -> Option<Search> {
         .map(|f| &f.cwd)
         .or_else(|| {
             state
-                .selected_agent()
+                .composer_agent()
                 .filter(|_| !owner.is_draft())
                 .map(|a| &a.config.cwd)
         })

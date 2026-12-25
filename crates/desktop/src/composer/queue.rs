@@ -383,7 +383,10 @@ impl State {
                     });
                     return;
                 };
-                ComposerDraftKey::new(&workspace.id, agent_id)
+                // The plugin's chat it was taken from, or the agent's tab.
+                self.chat_composer_key()
+                    .filter(|key| key.agent_id == agent_id)
+                    .unwrap_or_else(|| ComposerDraftKey::new(&workspace.id, agent_id))
             }
         };
         let server_id = server_id

@@ -62,6 +62,11 @@ pub(crate) enum SessionAccess<'a> {
         composer: &'a ComposerDraftKey,
     },
     ReadOnly,
+    /// A plugin's `AgentChat`: `composer` says whether its composer has the keys, if it has one.
+    Chat {
+        owner: &'a ComposerDraftKey,
+        composer: Option<bool>,
+    },
     /// The timeline of a child that the provider runs inside the agent.
     Child {
         timeline: &'a ChildTimeline,
@@ -90,6 +95,22 @@ struct SessionPane<'a> {
 }
 
 impl SessionPane<'_> {
+    /// The workspace of the agent, which a plugin's chat may show from another one.
+    fn workspace(self, state: &State) -> Option<&crate::state::Workspace> {
+        let selected = state.selected_workspace();
+        if self.remote {
+            return selected;
+        }
+        let holds = |workspace: &&crate::state::Workspace| {
+            let mut agents = workspace.agents.iter();
+            agents.any(|agent| agent.id == self.agent.id)
+        };
+        selected
+            .filter(holds)
+            .or_else(|| state.workspaces.iter().find(holds))
+            .or(selected)
+    }
+
     fn key(self, key: &str) -> String {
         match self.prefix {
             Some(prefix) => format!("{prefix}-{key}"),
@@ -120,7 +141,12 @@ pub(crate) fn session_content(
     };
     let composer_owner = match access {
         SessionAccess::Unfocused { composer } => Some(composer),
+        SessionAccess::Chat {
+            owner,
+            composer: Some(false),
+        } => Some(owner),
         SessionAccess::Focused
+        | SessionAccess::Chat { .. }
         | SessionAccess::ReadOnly
         | SessionAccess::Child { .. }
         | SessionAccess::Remote { .. } => None,
@@ -325,21 +351,61 @@ pub(crate) fn session_content(
             viewport.push_child(find_panel::panel(&state.find, lang, t));
         }
     }
+    if matches!(access, SessionAccess::Unfocused { .. }) && state.chat_composer_key().is_some() {
+        // A plugin's chat took the keys from this conversation, which a press gives back.
+        viewport = viewport.on_any_press(|state: &mut State, _, p, _| {
+            if (0.0..p.w).contains(&p.x) && (0.0..p.h).contains(&p.y) {
+                state.release_chat();
+            }
+        });
+    }
+    let bare = matches!(access, SessionAccess::Chat { composer: None, .. });
+    if bare && let Some(facts) = state.agent_facts_line(agent) {
+        // Upstream `PaneSubtitle`.
+        pane.push_child(
+            col()
+                .self_stretch()
+                .mx(-16.0)
+                .child(
+                    text(facts)
+                        .key(session.key("agent-pane-subtitle"))
+                        .px(12.0)
+                        .py(4.0)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted)
+                        .truncate(),
+                )
+                .child(el().w_full().h(1.0).fill(t.border)),
+        );
+    }
     pane.push_child(viewport);
     let cards = if focused {
         permission::cards(state, t)
     } else {
-        state.with_permission_target(&state.selected_workspace, &agent.id, || {
-            permission::cards(state, t)
-        })
+        let workspace = match access {
+            SessionAccess::Chat { owner, .. } => &owner.workspace_id,
+            _ => &state.selected_workspace,
+        };
+        state.with_permission_target(workspace, &agent.id, || permission::cards(state, t))
     };
     if let Some(cards) = cards {
         pane.push_child(cards);
     }
+    let plain = match access {
+        SessionAccess::Chat { composer: None, .. } => {
+            let key = session.key("parent-agent-callout");
+            return pane.children(super::tracks::parent_callout(state, agent, key, t));
+        }
+        SessionAccess::Chat { owner, .. } => state.chats.plain(owner),
+        _ => false,
+    };
     if let Some(owner) = composer_owner {
         let pane = pane.child(super::composer::inactive_composer(
             state, owner, session.id, t, chrome, layer,
         ));
+        if plain {
+            return pane;
+        }
         return super::composer::file_drop_zone_for_owner(
             pane,
             state,
@@ -349,6 +415,9 @@ pub(crate) fn session_content(
         );
     }
     let pane = pane.child(super::composer::composer(state, t, chrome, layer, pane_id));
+    if plain {
+        return pane;
+    }
     super::composer::file_drop_zone(pane, state, t)
 }
 
@@ -894,7 +963,7 @@ fn stream_item(
             state,
             entry,
             session.server_id,
-            session.cwd,
+            (session.workspace(state), session.cwd),
             *streaming,
             *footer_below,
             t,
@@ -1108,38 +1177,6 @@ fn peer_sender(
 /// Rewind eligibility for one pane's agent. Mirrors `State::rewind_modes`, which reads the
 /// selected agent. The child-timeline check is not needed here: a focused pane showing a child
 /// returns before its parent timeline entries are built.
-fn rewind_modes_for(
-    agent: &AgentSession,
-    state: &State,
-    entry: &TimelineEntry,
-) -> Vec<paseo_protocol::AgentRewindMode> {
-    use paseo_protocol::AgentRewindMode::*;
-    if !state.supports_rewind
-        || !state.is_connected()
-        || entry.kind != TimelineKind::User
-        || entry.message_id.as_deref().is_none_or(str::is_empty)
-        || entry.body.trim().is_empty()
-    {
-        return Vec::new();
-    }
-    if let Some(start) = state
-        .timeline_pages
-        .get(&agent.id)
-        .and_then(|page| page.active_segment_start_seq)
-        && entry.position.as_ref().is_some_and(|at| at.seq <= start)
-    {
-        return Vec::new();
-    }
-    [
-        agent.supports_rewind_conversation.then_some(Conversation),
-        agent.supports_rewind_files.then_some(Files),
-        agent.supports_rewind_both.then_some(Both),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
 /// Split panes use this pane-scoped rewind menu: eligibility and pending state come from the
 /// pane's own agent, and choosing an item focuses the pane before `rewind_prompt` runs so the
 /// action targets that agent. The unsplit focused pane keeps `turn_actions::rewind_menu`.
@@ -1155,7 +1192,7 @@ fn pane_rewind_menu(
     use paseo_protocol::AgentRewindMode;
     let lang = state.settings.lang();
     let rewind = tr(lang, "このメッセージに巻き戻す");
-    let modes = rewind_modes_for(agent, state, entry);
+    let modes = state.rewind_modes_of(agent, entry);
     if modes.is_empty() {
         return None;
     }
@@ -1201,7 +1238,7 @@ fn pane_rewind_menu(
                 AgentRewindMode::Files => ("files", tr(lang, "ファイルを巻き戻す")),
                 AgentRewindMode::Both => ("both", tr(lang, "会話とファイルを巻き戻す")),
             };
-            let id = entry.id.clone();
+            let (agent_id, id) = (agent.id.clone(), entry.id.clone());
             let pane_id = session.id;
             let mut item = MenuItem::new(label)
                 .key(format!("{key}-{suffix}"))
@@ -1210,7 +1247,7 @@ fn pane_rewind_menu(
                     if let Some(pane_id) = pane_id {
                         state.focus_pane(pane_id);
                     }
-                    state.rewind_prompt(&id, mode);
+                    state.rewind_prompt_of(&agent_id, &id, mode);
                 });
             if pending == Some(mode) {
                 item = item.lead(synced_loader(lang, metrics::ICON_SM, t.foreground));
@@ -1452,15 +1489,19 @@ fn user_message(
                 .gap(4.0)
                 .child(glyph)
                 .child(label)
-                .on_press(move |state: &mut State| match &target {
-                    PeerTarget::Workspace(workspace) => {
-                        crate::state::select_agent(state, workspace, &id)
-                    }
-                    PeerTarget::Archived(row) => {
-                        crate::internal_link::open_archived(state, row);
-                    }
-                    PeerTarget::Remote(server) => {
-                        crate::sidebar_actions::open_peer_link(state, server, &id)
+                .on_press(move |state: &mut State| {
+                    // The message may be in a chat on a plugin's page.
+                    state.page = crate::state::Page::Workspace;
+                    match &target {
+                        PeerTarget::Workspace(workspace) => {
+                            crate::state::select_agent(state, workspace, &id)
+                        }
+                        PeerTarget::Archived(row) => {
+                            crate::internal_link::open_archived(state, row);
+                        }
+                        PeerTarget::Remote(server) => {
+                            crate::sidebar_actions::open_peer_link(state, server, &id)
+                        }
                     }
                 })
         } else {
@@ -1599,7 +1640,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
 pub(super) fn document(state: &State, key: String, source: &str, directory: &str, t: &Theme) -> El {
     let reply_id = body_digest(&key);
     let controls = markdown::version(state, reply_id);
-    let references = crate::sidebar_actions::forge_references(state);
+    let references = crate::sidebar_actions::forge_references(state.selected_workspace());
     let server = crate::state::displayed_host(state);
     let version = (
         (controls, state.settings.lang() == Lang::En),
@@ -1674,12 +1715,13 @@ fn assistant_message(
     state: &State,
     entry: &TimelineEntry,
     server_id: Option<&str>,
-    cwd: &str,
+    (workspace, cwd): (Option<&crate::state::Workspace>, &str),
     streaming: bool,
     footer_below: bool,
     t: &Theme,
 ) -> El {
-    let workspace = state.selected_workspace().map(|w| w.path.as_str());
+    let references = crate::sidebar_actions::forge_references(workspace);
+    let workspace = workspace.map(|w| w.path.as_str());
     let key = format!("timeline-entry-{}", entry.id);
     let lang = state.settings.lang();
     let reply_id = body_digest(&key);
@@ -1693,7 +1735,6 @@ fn assistant_message(
     let server = server_id.or(displayed.as_deref());
     let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
-    let references = crate::sidebar_actions::forge_references(state);
     let version = (
         (controls, lang == Lang::En),
         (body_digest(query), active, references.clone()),

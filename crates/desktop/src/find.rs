@@ -201,6 +201,8 @@ impl State {
         if !self.timeline_active() {
             return false;
         }
+        // The panel is drawn on the tab that has the keys.
+        self.release_chat();
         if !self.find.open_for(&self.selected_agent) {
             self.find.agent = Some(self.selected_agent.clone());
             self.find_query_changed(tx);

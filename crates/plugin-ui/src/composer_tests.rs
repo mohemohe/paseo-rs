@@ -168,7 +168,7 @@ fn popover_pill_draws_its_component_icon_and_live_content_from_a_store() {
                 id: "countdown", workspaceId: "workspace-1", agentId: "agent-1",
                 button: { title: "Countdown", icon: Icon, label: value, behavior: { kind: "popover", Content } },
             });
-            client.addCommandCenterItem({ id: "tick", title: "Tick", onSelect() {
+            client.addCommandCenterItem({ context: "workspace", id: "tick", title: "Tick", onSelect() {
                 value = "59:19";
                 for (const listener of [...listeners]) listener();
                 registration.update({ label: value });
@@ -310,7 +310,7 @@ fn a_pending_press_blocks_the_pill_and_a_failure_is_reported() {
                     console.log("press " + ++presses);
                     return new Promise((_, reject) => { settle = () => reject(new Error("too slow")); });
                 } } } });
-            client.addCommandCenterItem({ id: "settle", title: "Settle", onSelect() { settle(); } });
+            client.addCommandCenterItem({ context: "workspace", id: "settle", title: "Settle", onSelect() { settle(); } });
             return () => {};
         }"#,
     );
@@ -343,7 +343,7 @@ fn replacing_a_popover_closes_it_and_label_updates_keep_it() {
                 hide: { visible: false },
             };
             for (const id of Object.keys(patches))
-                client.addCommandCenterItem({ id, title: id, onSelect() { registration.update(patches[id]); } });
+                client.addCommandCenterItem({ context: "workspace", id, title: id, onSelect() { registration.update(patches[id]); } });
             return () => {};
         }"#,
     );
@@ -391,7 +391,7 @@ fn pill_items_draw_per_agent_and_open_their_own_popover() {
             let duplicate = "";
             try { client.addComposerPillItem({ id: "branch", title: "Again", Component: () => null }); }
             catch (error) { duplicate = error.message; }
-            client.addCommandCenterItem({ id: "remove", title: duplicate, onSelect: remove });
+            client.addCommandCenterItem({ context: "workspace", id: "remove", title: duplicate, onSelect: remove });
             return () => {};
         }"#,
     );
@@ -592,7 +592,7 @@ fn header_buttons_belong_to_a_workspace() {
             fails({}, "Duplicate plugin button: deploy");
             fails({ id: "No Way" }, "Invalid plugin button id: No Way");
             fails({ id: "other", workspaceId: " " }, "Plugin button needs a workspace");
-            client.addCommandCenterItem({ id: "off", title: "Off", onSelect() { registration.update({ disabled: true }); } });
+            client.addCommandCenterItem({ context: "workspace", id: "off", title: "Off", onSelect() { registration.update({ disabled: true }); } });
             return () => {};
         }"#,
     );
@@ -648,7 +648,7 @@ fn menu_items_draw_component_icons() {
                 id: "pill", agentId: "agent-1", workspaceId: "workspace-1",
                 button: { title: "Pill", icon: "Clock", behavior: menu(icon("first")) },
             });
-            const item = (id, patch) => client.addCommandCenterItem({ id, title: id,
+            const item = (id, patch) => client.addCommandCenterItem({ context: "workspace", id, title: id,
                 onSelect: () => registration.update(patch) });
             item("label", { label: "x" });
             item("menu", { behavior: menu(icon("second")) });

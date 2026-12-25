@@ -2486,8 +2486,8 @@ fn init_client_ui_module(module: &SyntheticModule, context: &mut Context) -> JsR
         "WorkspaceRowBadge",
         "Loading",
         "DocumentFrame",
+        "AgentChat",
     ];
-    // `AgentChat` stays undefined, which tells a plugin to fall back to the agent's tab.
     for name in components {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
@@ -6682,8 +6682,9 @@ fn validate_command_center_item(
     let title = kind.title(&id, source, context)?;
     let icon = parse_icon(source, context)?;
     let context_value = optional_string(source, "context", context)
-        .map_err(|_| plugin_error(format!("Command Center item {id} has invalid context")))?
-        .unwrap_or_else(|| "workspace".to_owned());
+        .ok()
+        .flatten()
+        .ok_or_else(|| plugin_error(format!("Command Center item {id} has invalid context")))?;
     if !matches!(context_value.as_str(), "workspace" | "agent" | "global") {
         let what = format!("Command Center item {id}: unsupported context \"{context_value}\"");
         warn_skipped(&what, context)?;

@@ -685,6 +685,9 @@ impl State {
     }
 
     pub fn focus_pane(&mut self, id: u64) -> bool {
+        if self.chats.contains(id) {
+            return self.focus_chat(id);
+        }
         let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
             return false;
         };

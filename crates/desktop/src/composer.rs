@@ -1489,7 +1489,7 @@ pub(crate) fn recall_prompt(state: &mut State, event: &rune::KeyEvent, tx: &mut 
             };
             &view.session.timeline
         } else {
-            let Some(agent) = state.selected_agent() else {
+            let Some(agent) = state.composer_agent() else {
                 return false;
             };
             &agent.timeline
@@ -1577,7 +1577,7 @@ pub struct ComposerStore {
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
     catalogs: Vec<ProviderCatalog>,
-    catalog_key: Option<CatalogKey>,
+    pub(crate) catalog_key: Option<CatalogKey>,
     catalog_hash: Option<String>,
     // Never reset on disconnect: even a return to the same cwd must reject late replies.
     catalog_generation: u64,
@@ -2253,7 +2253,7 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
             None => (&workspace?.path, None),
         }
     } else {
-        let config = &state.selected_agent()?.config;
+        let config = &state.composer_agent()?.config;
         (&config.cwd, config.project.as_ref().map(|p| p.is_git))
     };
     let cwd = if cwd.trim().is_empty() {
@@ -2285,6 +2285,7 @@ pub(crate) fn controls_view_for_owner(
     state: &State,
     key: &ComposerDraftKey,
 ) -> Option<ControlsView> {
+    let key = &key.of_agent();
     if let Some(draft) = provider_switch::staged(state, key) {
         let agent = provider_switch::session(state, key)?;
         // The context window stays the running session's until the agent has moved.
@@ -3174,14 +3175,20 @@ pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, ke
 }
 
 fn selected_catalog(state: &State) -> CatalogKey {
-    if let Some(remote) = &state.remote_agent {
+    // A plugin's chat may be with an agent of another workspace.
+    let chat = state.chat_composer_key();
+    if chat.is_none()
+        && let Some(remote) = &state.remote_agent
+    {
         return CatalogKey::new(&remote.server_id, Some(remote.session.config.cwd.as_str()));
     }
+    let workspace = match chat {
+        Some(chat) => state.workspaces.iter().find(|w| w.id == chat.workspace_id),
+        None => state.selected_workspace(),
+    };
     CatalogKey::new(
         &crate::state::displayed_host_id(state),
-        state
-            .selected_workspace()
-            .map(|workspace| workspace.path.as_str()),
+        workspace.map(|workspace| workspace.path.as_str()),
     )
 }
 
@@ -3250,7 +3257,7 @@ pub(crate) fn request_catalog(state: &mut State) {
 /// `provider.controls.list.request`).
 pub(crate) fn ensure_draft_controls(state: &mut State) {
     ensure_catalog(state);
-    let Some(key) = state.selected_composer_key() else {
+    let Some(key) = state.selected_composer_key().map(|key| key.of_agent()) else {
         return;
     };
     provider_switch::settle(state, &key);
@@ -4196,6 +4203,7 @@ pub(crate) fn sync_review_attachment(
     );
     if elsewhere
         || key.is_remote()
+        || key.chat.is_some()
         || key.workspace_id != workspace_id
         || state.compose.creating.contains_key(&key)
         || state
@@ -4478,6 +4486,13 @@ fn linked_paste_markdown(plain: &str, html: &str) -> Option<String> {
 
 /// Images and files take priority over any HTML or plain text on the clipboard.
 pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx) -> bool {
+    // A chat of only a text box takes text, as it is.
+    if state
+        .chat_composer_key()
+        .is_some_and(|key| state.chats.plain(&key))
+    {
+        return false;
+    }
     if let Some(image) = content.image() {
         let png: Arc<[u8]> = Arc::from(image.png());
         add_image_bytes(state, png);
@@ -4853,7 +4868,7 @@ pub(crate) fn run_client_command(
     {
         return false;
     }
-    let Some(agent) = state.selected_agent() else {
+    let Some(agent) = state.composer_agent() else {
         return false;
     };
     let config =
@@ -4880,18 +4895,20 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         state.send_remote_message_action(alternate);
         return;
     }
-    if let Some(command) = state
-        .composer
-        .text
-        .trim()
-        .strip_prefix('/')
-        .and_then(crate::completion::client_command)
+    let plain = state.chats.plain(&key);
+    if !plain
+        && let Some(command) = state
+            .composer
+            .text
+            .trim()
+            .strip_prefix('/')
+            .and_then(crate::completion::client_command)
         && run_client_command(state, &key, command)
     {
         return;
     }
     let text = state.composer.text.clone();
-    if crate::completion::run_plugin_command(state, &key, &text) {
+    if !plain && crate::completion::run_plugin_command(state, &key, &text) {
         return;
     }
     exit_fullscreen(state);
@@ -4926,7 +4943,7 @@ fn send_message(
     attachments: Vec<AgentAttachment>,
     alternate: bool,
 ) {
-    let Some(agent) = state.selected_agent() else {
+    let Some(agent) = state.composer_agent() else {
         return;
     };
     let agent_id = agent.id.clone();
@@ -5012,7 +5029,7 @@ fn send_message(
                 },
             );
             if behavior != SendBehavior::Queue {
-                tx.scroll_to_bottom(state.timeline_scroll_key());
+                tx.scroll_to_bottom(state.composer_scroll_key());
             }
         } else {
             if behavior == SendBehavior::Queue
@@ -5046,7 +5063,7 @@ fn send_message(
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
     state.append_streaming_mock_reply(State::MOCK_PROMPT_REPLY);
     state.clear_composer_draft(&key);
-    tx.scroll_to_bottom(state.timeline_scroll_key());
+    tx.scroll_to_bottom(state.composer_scroll_key());
 }
 
 fn create_agent(

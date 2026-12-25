@@ -273,6 +273,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         composer_toolbar: cx.layout_with(&toolbar_key, |rect| rect[2].round()),
     };
     let mut layer = Vec::new();
+    state.chats.begin(chrome);
     let body = match state.page {
         Page::Workspace | Page::History | Page::Schedules | Page::PluginScreen(_) => {
             let sidebar = state
@@ -286,6 +287,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 }
             } else {
                 let pane = if let Page::PluginScreen(route) = &state.page {
+                    state.chats.place.set(crate::agent_chat::Place::Screen);
                     plugin_screen(state, route, t, chrome)
                 } else if state.page == Page::Schedules {
                     schedules::schedules_pane(state, t, chrome)
@@ -311,7 +313,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         Page::Settings => settings::settings_page(state, t, chrome, &kit, &mut layer),
     };
-    if state.page == Page::Workspace
+    layer.extend(state.chats.end());
+    if (state.page == Page::Workspace || state.chat_composer_key().is_some())
         && state.open_menu.is_none()
         && let Some(popup) = crate::completion::popup(state)
         && let Some(width) =

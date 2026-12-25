@@ -107,16 +107,30 @@ impl std::fmt::Debug for PluginComposerCall {
 pub(crate) fn composer_id(key: &ComposerDraftKey) -> String {
     if key.is_draft() {
         format!("{}\n{}", key.agent_id, key.workspace_id)
+    } else if let Some(chat) = key.chat {
+        format!("agent:{}\n{chat}", key.agent_id)
     } else {
         format!("agent:{}", key.agent_id)
     }
 }
 
-fn composer_key(state: &State, id: &str) -> Result<ComposerDraftKey, String> {
-    if let Some(agent) = id.strip_prefix("agent:") {
-        return composer::provider_switch::agent_key(state, agent)
+pub(crate) fn composer_key(state: &State, id: &str) -> Result<ComposerDraftKey, String> {
+    if let Some(id) = id.strip_prefix("agent:") {
+        let (agent, chat) = match id.split_once('\n') {
+            Some((agent, chat)) => (agent, Some(chat)),
+            None => (id, None),
+        };
+        let mut key = composer::provider_switch::agent_key(state, agent)
             .filter(|_| !state.pending_archives.contains_key(agent))
-            .ok_or_else(|| AGENT_GONE.to_owned());
+            .ok_or_else(|| AGENT_GONE.to_owned())?;
+        if let Some(chat) = chat {
+            let chat = chat.parse().ok();
+            key.chat = Some(
+                chat.filter(|id| state.chats.contains(*id))
+                    .ok_or(NOT_SHOWN)?,
+            );
+        }
+        return Ok(key);
     }
     let (draft, workspace) = id.split_once('\n').ok_or(NOT_SHOWN)?;
     let key = ComposerDraftKey::new(workspace, draft);
@@ -139,6 +153,9 @@ fn composer_key(state: &State, id: &str) -> Result<ComposerDraftKey, String> {
 /// in the focused pane has none.
 pub(crate) fn shown(state: &State) -> Option<ComposerDraftKey> {
     let key = state.selected_composer_key()?;
+    if key.chat.is_some() {
+        return (!state.chats.plain(&key)).then_some(key);
+    }
     let composes = matches!(
         state.active_tab,
         ActiveTab::Agent
@@ -180,15 +197,19 @@ pub(crate) fn states(state: &State, all: bool) -> ComposerStates {
         }
     }
     let shown = shown(state);
-    let focused = shown
-        .as_ref()
-        .and_then(|_| crate::plugin_shortcuts::location(state).agent_id);
+    let focused = match &shown {
+        Some(key) if key.chat.is_some() => Some(composer_id(key)),
+        Some(_) => crate::plugin_shortcuts::location(state)
+            .agent_id
+            .map(|agent| format!("agent:{agent}")),
+        None => None,
+    };
     if let Some(key) = shown {
         add(key);
     }
     ComposerStates {
         composers,
-        focused: focused.map(|agent| format!("agent:{agent}")),
+        focused,
         new_workspace: new_workspace_state(state),
     }
 }
@@ -365,7 +386,7 @@ fn change_composer(
 
 /// Puts the cursor in the composer. That of a running agent is brought on the screen; a draft
 /// has to be there already.
-fn focus(
+pub(crate) fn focus(
     state: &mut State,
     tx: &mut Tx,
     key: &ComposerDraftKey,
@@ -373,6 +394,10 @@ fn focus(
 ) -> Result<(), String> {
     if key.is_draft() {
         if state.page != Page::Workspace || !state.activate_composer_owner(key) {
+            return Err(NOT_SHOWN.into());
+        }
+    } else if key.chat.is_some() {
+        if !state.activate_composer_owner(key) {
             return Err(NOT_SHOWN.into());
         }
     } else if shown(state).as_ref() != Some(key) {

@@ -574,11 +574,17 @@ fn plugin_agent_panel_registration_shares_ids_and_skips_unknown_contexts() {
             }
             const legacy = client.addWorkspacePanel({...panel, id: "legacy", context: "agent"});
             // An item may have the id of a panel.
-            client.addCommandCenterItem({id: "details", title: "Details", onSelect() {}});
+            client.addCommandCenterItem({ context: "workspace", id: "details", title: "Details", onSelect() {}});
             client.addCommandCenterItem({id: "other", title: "Other", context: "other", onSelect() {}});
+            try {
+                client.addCommandCenterItem({id: "none", title: "None", onSelect() {}});
+                throw new Error("no context accepted");
+            } catch (error) {
+                if (!String(error).includes("Command Center item none has invalid context")) throw error;
+            }
             client.addWorkspacePanel({...panel, id: "elsewhere", locations: ["elsewhere"]});
             client.addWorkspacePanel({...panel, id: "both", locations: ["elsewhere", "explorer"]})();
-            client.addCommandCenterItem({id: "replace", title: "Replace", onSelect() {
+            client.addCommandCenterItem({ context: "workspace", id: "replace", title: "Replace", onSelect() {
                 remove();
                 client.addWorkspacePanel(panel);
                 remove();
@@ -663,7 +669,7 @@ fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
             client.openPanel("plain");
             client.openPanel("plain", { workspaceId: "  ", agentId: "a" });
             client.openPanel("plain", { workspaceId: " ws ", agentId: "  " });
-            return client.addCommandCenterItem({ id: "show", title: "Show", onSelect({openPanel}) {
+            return client.addCommandCenterItem({ context: "workspace", id: "show", title: "Show", onSelect({openPanel}) {
                 openPanel("plain", { location: "explorer" });
             }});
         }"#,
@@ -1128,7 +1134,7 @@ fn one_shot_agents_list_operations_are_removed_after_successful_completion() {
     let runtime = start_synthetic_with_host(
         r#"export default function contribute(client) {
             void client.paseo.agents.list({});
-            client.addCommandCenterItem({
+            client.addCommandCenterItem({ context: "workspace",
                 id: "reload-agents",
                 title: "Reload agents",
                 onSelect() { void client.paseo.agents.list({}); },
@@ -1158,7 +1164,7 @@ fn callable_removers_dispose_panel_instances_and_are_cleanup_safe() {
             let removePanel = client.addWorkspacePanel({
                 id: "disposable", title: "Disposable", locations: ["workspace"], Component: Panel,
             });
-            const removeCommand = client.addCommandCenterItem({
+            const removeCommand = client.addCommandCenterItem({ context: "workspace",
                 id: "recreate-panel", title: "Recreate",
                 onSelect() {
                     removePanel();
@@ -1284,7 +1290,7 @@ fn composer_pill_partial_button_update_merges_and_publishes_label() {
 fn async_command_and_pill_rejections_are_diagnosed() {
     let runtime = start_synthetic(
         r#"export default function contribute(client) {
-            client.addCommandCenterItem({
+            client.addCommandCenterItem({ context: "workspace",
                 id: "async-command", title: "Async",
                 onSelect() { return Promise.reject(new Error("command async failure")); },
             });
@@ -1333,7 +1339,7 @@ fn async_command_rejection_after_host_completion_is_diagnosed() {
                 id: "barrier", title: "Barrier", locations: ["workspace"],
                 Component() { return null; },
             });
-            client.addCommandCenterItem({
+            client.addCommandCenterItem({ context: "workspace",
                 id: "deferred-command", title: "Deferred",
                 onSelect() {
                     return client.paseo.agents.list({}).then(() => {
@@ -2914,7 +2920,7 @@ fn attachment_source_publishes_search_metadata_and_supports_cleanup() {
                 try { client.addAttachmentSource(invalid); } catch { rejected = true; }
                 if (!rejected) throw new Error("invalid registration accepted");
             }
-            const removeCommand = client.addCommandCenterItem({
+            const removeCommand = client.addCommandCenterItem({ context: "workspace",
                 id: "dispose", title: "Dispose", onSelect() { remove(); },
             });
             return () => { remove(); removeCommand(); };
@@ -4303,9 +4309,9 @@ fn open_settings_requests_a_registered_settings_screen() {
     let runtime = start_synthetic(
         r#"export default client => {
             client.addSettingsScreen({id: "display", title: "Display", Component() { return null; }});
-            client.addCommandCenterItem({id: "open", title: "Open",
+            client.addCommandCenterItem({ context: "workspace", id: "open", title: "Open",
                 onSelect({ openSettings }) { openSettings("display"); }});
-            client.addCommandCenterItem({id: "missing", title: "Missing",
+            client.addCommandCenterItem({ context: "workspace", id: "missing", title: "Missing",
                 onSelect({ openSettings }) { openSettings("general"); }});
             return () => {};
         }"#,
@@ -4464,7 +4470,7 @@ fn settings_screens_validate_registration_and_preserve_order() {
                 }
             }
             client.addSettingsScreen({id: "advanced", title: "Advanced", component() { return null; }});
-            client.addCommandCenterItem({id: "remove", title: "Remove", onSelect() { remove(); remove(); }});
+            client.addCommandCenterItem({ context: "workspace", id: "remove", title: "Remove", onSelect() { remove(); remove(); }});
             return remove;
         }"#,
     )
@@ -4527,7 +4533,7 @@ fn settings_screen_dispatch_is_scoped_to_the_mounted_instance() {
                     }, String(count));
                 },
             });
-            client.addCommandCenterItem({id: "dispose", title: "Dispose", onSelect: dispose});
+            client.addCommandCenterItem({ context: "workspace", id: "dispose", title: "Dispose", onSelect: dispose});
             return dispose;
         }"#,
     )

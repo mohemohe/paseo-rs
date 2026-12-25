@@ -546,6 +546,9 @@ pub enum HostComponentKind {
     Shortcut,
     /// The local document its `url` prop has the bytes of.
     DocumentFrame,
+    /// The conversation of the agent `agentId`, with the composer its `composer` prop describes
+    /// or none.
+    AgentChat,
     /// The page of its `html`, which the frame named `frame` exchanges messages with.
     HtmlFrame,
     ExternalLink,

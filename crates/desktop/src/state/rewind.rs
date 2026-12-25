@@ -1,8 +1,8 @@
 //! Capture the prompt at click time: its retirement may arrive before the RPC reply.
 
 use super::{
-    BridgeCommand, ComposerDraftKey, RemotePendingRewind, State, TimelineEntry, TimelineKind,
-    VisibleError, turn_overlay::TurnOverlay,
+    AgentSession, BridgeCommand, ComposerDraftKey, RemotePendingRewind, State, TimelineEntry,
+    TimelineKind, VisibleError, turn_overlay::TurnOverlay,
 };
 use crate::i18n::tr;
 use paseo_protocol::AgentRewindMode;
@@ -18,6 +18,17 @@ pub(crate) struct PendingRewind {
 
 impl State {
     pub(crate) fn rewind_modes(&self, entry: &TimelineEntry) -> Vec<AgentRewindMode> {
+        self.selected_agent()
+            .map(|agent| self.rewind_modes_of(agent, entry))
+            .unwrap_or_default()
+    }
+
+    /// How `agent` can go back to its prompt `entry`.
+    pub(crate) fn rewind_modes_of(
+        &self,
+        agent: &AgentSession,
+        entry: &TimelineEntry,
+    ) -> Vec<AgentRewindMode> {
         use AgentRewindMode::*;
         if !self.supports_rewind
             || !self.is_connected()
@@ -27,9 +38,6 @@ impl State {
         {
             return Vec::new();
         }
-        let Some(agent) = self.selected_agent() else {
-            return Vec::new();
-        };
         if let Some(start) = self
             .timeline_pages
             .get(&agent.id)
@@ -127,7 +135,13 @@ impl State {
     }
 
     pub(crate) fn rewind_prompt(&mut self, id: &str, mode: AgentRewindMode) {
-        let Some(agent) = self.selected_agent() else {
+        if let Some(agent) = self.selected_agent() {
+            self.rewind_prompt_of(&agent.id.clone(), id, mode);
+        }
+    }
+
+    pub(crate) fn rewind_prompt_of(&mut self, agent_id: &str, id: &str, mode: AgentRewindMode) {
+        let Some(agent) = self.agent_by_id(agent_id) else {
             return;
         };
         if self.pending_rewinds.contains_key(&agent.id) {
@@ -139,7 +153,7 @@ impl State {
         let Some(message_id) = &row.message_id else {
             return;
         };
-        if !self.rewind_modes(row).contains(&mode) {
+        if !self.rewind_modes_of(agent, row).contains(&mode) {
             return;
         }
         let command = BridgeCommand::Rewind {
@@ -160,7 +174,11 @@ impl State {
             agent.id.clone(),
             PendingRewind {
                 mode,
-                key: ComposerDraftKey::new(&self.selected_workspace, &agent.id),
+                key: self
+                    .chat_composer_key()
+                    .filter(|key| key.agent_id == agent_id)
+                    .or_else(|| crate::composer::provider_switch::agent_key(self, agent_id))
+                    .unwrap_or_else(|| ComposerDraftKey::new(&self.selected_workspace, agent_id)),
                 text: row.body.clone(),
             },
         );
@@ -272,7 +290,10 @@ impl State {
         let Some(pending) = self.pending_rewinds.remove(agent_id) else {
             return;
         };
-        if self.selected_agent == agent_id && matches!(self.turn_overlay, TurnOverlay::Rewind(_)) {
+        let chat = pending.key.chat.is_some();
+        if (chat || self.selected_agent == agent_id)
+            && matches!(self.turn_overlay, TurnOverlay::Rewind(_))
+        {
             self.turn_overlay.dismiss();
         }
         if let Err(message) = result {
@@ -280,7 +301,7 @@ impl State {
         } else if pending.mode != AgentRewindMode::Files && self.composer_is_empty(&pending.key) {
             self.set_composer_text(&pending.key, pending.text);
             if self.selected_composer_key().as_ref() == Some(&pending.key) {
-                tx.scroll_to_bottom(self.timeline_scroll_key());
+                tx.scroll_to_bottom(self.composer_scroll_key());
                 let input_key = self.composer_input_key(&pending.key);
                 tx.focus(&input_key, false);
             }

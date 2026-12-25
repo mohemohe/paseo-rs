@@ -372,6 +372,14 @@ impl State {
         self.timeline_key("timeline-scroll")
     }
 
+    /// The timeline above the active composer.
+    pub(crate) fn composer_scroll_key(&self) -> String {
+        match self.chat_composer_key() {
+            Some(key) => crate::view::pane_key(key.chat, "timeline-scroll"),
+            None => self.timeline_scroll_key(),
+        }
+    }
+
     /// The host's index of an agent's prompts, as far as it was read.
     pub(crate) fn prompt_index(&self, agent_id: &str) -> &[AgentTimelinePrompt] {
         self.timeline_pages

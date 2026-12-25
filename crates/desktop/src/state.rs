@@ -1952,6 +1952,8 @@ pub struct ComposerDraftKey {
     /// Set for an agent shown from another host; its composer never shares state with a
     /// local agent of the same id.
     pub server_id: Option<String>,
+    /// Set for the composer of a plugin's `AgentChat`, which edits apart from the agent's tab.
+    pub(crate) chat: Option<u64>,
 }
 
 impl ComposerDraftKey {
@@ -1962,6 +1964,7 @@ impl ComposerDraftKey {
             workspace_id: workspace_id.to_owned(),
             agent_id: agent_id.to_owned(),
             server_id: None,
+            chat: None,
         }
     }
 
@@ -1971,6 +1974,7 @@ impl ComposerDraftKey {
             workspace_id: String::new(),
             agent_id: agent_id.to_owned(),
             server_id: Some(server_id.to_owned()),
+            chat: None,
         }
     }
 
@@ -1982,6 +1986,14 @@ impl ComposerDraftKey {
     /// The composer of a workspace without agents.
     pub fn empty_workspace(workspace_id: &str) -> Self {
         Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
+    }
+
+    /// The composer of the agent's own tab, whose settings its chats share.
+    pub(crate) fn of_agent(&self) -> Self {
+        Self {
+            chat: None,
+            ..self.clone()
+        }
     }
 
     /// Whether this composer belongs to an agent on another host.
@@ -2377,6 +2389,7 @@ pub struct State {
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
     pub(crate) tracks: crate::tracks::Tracks,
+    pub(crate) chats: crate::agent_chat::AgentChats,
     /// Keep closed child tabs out of directory reconciliation until explicitly reopened.
     pub(crate) closed_child_tabs: BTreeSet<String>,
     /// The workspace, a tab and the tab it was opened from (upstream `parentTabIdByTabId`).
@@ -3221,6 +3234,7 @@ impl Default for State {
             saved_directory: None,
             attention: Default::default(),
             tracks: Default::default(),
+            chats: Default::default(),
             forge_search: false,
             queue_supported: false,
             queues: Default::default(),
@@ -3443,18 +3457,30 @@ impl State {
         let Some(commands) = &self.bridge_commands else {
             return;
         };
-        if let Some(layout) = self.selected_workspace_layout()
-            && matches!(layout.root, SplitNode::Group { .. })
-        {
-            let viewed = ViewedAgents {
-                focused: layout
+        let split = self
+            .selected_workspace_layout()
+            .filter(|layout| matches!(layout.root, SplitNode::Group { .. }));
+        let mut visible = self.chats.agents();
+        if split.is_some() || !visible.is_empty() {
+            let focused = match (self.chat_composer_key(), split) {
+                (Some(key), _) => Some(key.agent_id),
+                (None, Some(layout)) => layout
                     .focused()
                     .selected
                     .as_ref()
                     .and_then(WorkspaceTabSlot::listed_agent)
                     .map(str::to_owned),
-                visible: self.visible_agent_ids().map(str::to_owned).collect(),
+                (None, None) => self
+                    .selected_agent()
+                    .map(|agent| agent.id.clone())
+                    .filter(|id| !id.is_empty()),
             };
+            if split.is_some() {
+                visible.extend(self.visible_agent_ids().map(str::to_owned));
+            } else if let Some(agent) = self.selected_agent().filter(|agent| !agent.id.is_empty()) {
+                visible.insert(agent.id.clone());
+            }
+            let viewed = ViewedAgents { focused, visible };
             if self.split_timelines.as_ref() != Some(&viewed) {
                 let _ = commands.send(BridgeCommand::ViewAgents(viewed.clone()));
                 self.split_timelines = Some(viewed);
@@ -4654,6 +4680,7 @@ impl State {
     /// timeline caches untouched. The composer draft of the view being replaced is kept for its
     /// own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        self.release_chat();
         // Reopening the same agent keeps its shown view, loaded rows and live subscription
         // instead of rebuilding it as `live: false` while the watch task is reused (#584).
         if self
@@ -5610,34 +5637,39 @@ impl State {
             | self.poll_agent_viewport()
     }
 
-    fn poll_agent_viewport(&mut self) -> bool {
-        if self.page != Page::Workspace {
-            return false;
-        }
+    pub(crate) fn poll_agent_viewport(&mut self) -> bool {
+        let in_workspace = self.page == Page::Workspace;
         let mut changed = false;
         let connected = matches!(self.connection, ConnectionStatus::Connected { .. });
-        let mut older = Vec::new();
-        if let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
+        let mut others = self.chats.agents();
+        if in_workspace
+            && let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
             && matches!(layout.root, SplitNode::Group { .. })
         {
             for (pane, focused) in layout.panes() {
                 if !focused && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected {
-                    let partial = self.completes_turn(id);
-                    let Some(page) = self.timeline_pages.get_mut(id) else {
-                        continue;
-                    };
-                    let (moved, near_top) = page.poll_viewport(partial);
-                    changed |= moved;
-                    if connected && near_top {
-                        older.push(id.clone());
-                    }
+                    others.insert(id.clone());
                 }
             }
         }
-        for id in older {
-            changed |= self.load_older_timeline_for(&id);
+        let focused = in_workspace
+            && self.active_tab == ActiveTab::Agent
+            && self.compose.pending_selection.is_none();
+        if focused {
+            others.remove(&self.selected_agent);
         }
-        if self.active_tab != ActiveTab::Agent || self.compose.pending_selection.is_some() {
+        for id in others {
+            let partial = self.completes_turn(&id);
+            let Some(page) = self.timeline_pages.get_mut(&id) else {
+                continue;
+            };
+            let (moved, near_top) = page.poll_viewport(partial);
+            changed |= moved;
+            if connected && near_top {
+                changed |= self.load_older_timeline_for(&id);
+            }
+        }
+        if !focused {
             return changed;
         }
         let partial = self.completes_turn(&self.selected_agent);
@@ -6372,6 +6404,12 @@ impl State {
     }
 
     pub(crate) fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
+        self.chat_composer_key()
+            .or_else(|| self.workspace_composer_key())
+    }
+
+    /// The composer of the workspace's own pane, also while a plugin's chat has the keys.
+    pub(crate) fn workspace_composer_key(&self) -> Option<ComposerDraftKey> {
         if let Some(view) = &self.remote_agent {
             return Some(ComposerDraftKey::remote(&view.server_id, &view.agent_id));
         }
@@ -6403,7 +6441,11 @@ impl State {
     }
 
     /// The pane showing `owner` in a split workspace, or `None` when it is unsplit or not shown.
+    /// A plugin's chat stands for a pane of its own.
     fn composer_pane_id(&self, owner: &ComposerDraftKey) -> Option<u64> {
+        if owner.chat.is_some() {
+            return owner.chat;
+        }
         if owner.is_remote() || owner.workspace_id != self.selected_workspace {
             return None;
         }
@@ -6457,10 +6499,12 @@ impl State {
     /// is now the selected composer.
     pub(crate) fn activate_composer_owner(&mut self, owner: &ComposerDraftKey) -> bool {
         if !self.composer_is_selected(owner) {
-            let Some(pane) = self.composer_pane_id(owner) else {
-                return false;
-            };
-            self.focus_pane(pane);
+            if owner.chat.is_none() {
+                self.release_chat();
+            }
+            if let Some(pane) = self.composer_pane_id(owner) {
+                self.focus_pane(pane);
+            }
         }
         self.composer_is_selected(owner)
     }
@@ -6626,8 +6670,15 @@ impl State {
 
     /// Whether `owner`'s composer is on the screen, in the focused pane or another one.
     pub(crate) fn composer_is_shown(&self, owner: &ComposerDraftKey) -> bool {
-        self.page == Page::Workspace
-            && (self.composer_is_selected(owner) || self.composer_pane_id(owner).is_some())
+        match owner.chat {
+            Some(id) => self.chats.contains(id),
+            None => {
+                self.page == Page::Workspace
+                    // Also while a plugin's chat has the keys.
+                    && (self.workspace_composer_key().as_ref() == Some(owner)
+                        || self.composer_pane_id(owner).is_some())
+            }
+        }
     }
 
     /// A view snapshot of `owner`'s editor for its keyed `TextArea`.
@@ -6737,7 +6788,7 @@ impl State {
         }
     }
 
-    fn agent_by_id(&self, agent_id: &str) -> Option<&AgentSession> {
+    pub(crate) fn agent_by_id(&self, agent_id: &str) -> Option<&AgentSession> {
         self.workspaces
             .iter()
             .flat_map(|workspace| &workspace.agents)
@@ -7384,6 +7435,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
         state.close_remote_agent();
+        state.release_chat();
         state.attention.request_focus();
         state.initial_project = None;
         state.compose.pending_selection = None;
@@ -7455,13 +7507,13 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
         interrupt_remote_agent(state);
         return;
     }
-    let selected = state.selected_agent().map(|agent| {
-        (
-            state.selected_workspace.clone(),
-            agent.id.clone(),
-            agent.status,
-        )
-    });
+    let workspace_id = match state.chat_composer_key() {
+        Some(key) => key.workspace_id,
+        None => state.selected_workspace.clone(),
+    };
+    let selected = state
+        .composer_agent()
+        .map(|agent| (workspace_id, agent.id.clone(), agent.status));
     let Some((workspace_id, agent_id, status)) = selected else {
         return;
     };
@@ -9152,8 +9204,10 @@ impl State {
         }
         let host = self.resolve_browser_host(server_id);
         self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
-        // The new tab is the active workspace tab; leave the remote agent view so it shows.
+        // The new tab is the active workspace tab; leave the remote agent view, or the plugin's
+        // page, so it shows.
         self.close_remote_agent();
+        self.page = Page::Workspace;
         true
     }
 

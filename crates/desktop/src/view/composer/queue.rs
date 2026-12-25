@@ -28,7 +28,7 @@ pub(super) fn track(state: &State, key: &ComposerDraftKey, t: &Theme) -> Option<
             .filter(|view| &view.server_id == server_id && view.agent_id == key.agent_id)
             .map_or(&[][..], |view| view.session.timeline.as_slice()),
         None => state
-            .selected_agent()
+            .composer_agent()
             .map_or(&[][..], |agent| agent.timeline.as_slice()),
     };
     // A timeline commit may beat the queue's removal delta. Only hide dispatching

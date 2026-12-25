@@ -52,7 +52,7 @@ fn a_plugin_registers_and_selects_its_sidebar_views() {
             show();
             const stop = sidebarView.subscribe(show);
             sidebarView.subscribe(() => { throw new Error("broken"); });
-            const item = (id, onSelect) => client.addCommandCenterItem({ id, title: id, onSelect });
+            const item = (id, onSelect) => client.addCommandCenterItem({ context: "workspace", id, title: id, onSelect });
             item("select", async () => { await sidebarView.select(" board "); show(); });
             item("toggle", () => sidebarView.toggle("board"));
             item("default", () => sidebarView.selectDefault());
@@ -115,7 +115,7 @@ fn a_sidebar_view_knows_what_is_on_screen_and_opens_references() {
                 const name = (ref) => ref && `${ref.kind}:${ref.hostId}:${ref.id}`;
                 return `${name(workspace)} ${name(agent)} ${same} ${Object.keys(props)} ${props.layout.compact}`;
             }});
-            const item = (id, run) => client.addCommandCenterItem({ id, title: id, onSelect: () => run(props) });
+            const item = (id, run) => client.addCommandCenterItem({ context: "workspace", id, title: id, onSelect: () => run(props) });
             item("open", ({ active, navigation, dismiss }) => {
                 navigation.openWorkspace(active.workspace);
                 navigation.openAgent(active.agent);

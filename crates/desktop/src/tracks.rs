@@ -2,7 +2,7 @@
 use crate::{
     State,
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
-    composer::controls_view_for_agent,
+    composer::{controls_view_for_agent, format_tokens},
     i18n::{Lang, tr},
     preferences::OpenSource,
     sidebar_model::StatusBucket,
@@ -347,13 +347,34 @@ impl State {
         if workspace.id != self.selected_workspace {
             facts.push(workspace.name.clone());
         }
-        let has_model = agent.config.runtime_model.is_some() || agent.config.model.is_some();
-        if has_model && let Some(view) = controls_view_for_agent(self, &agent.id) {
-            facts.push(view.model_label.clone());
-            facts.extend(view.thinking_label());
-            facts.extend(view.mode_label());
-        }
+        facts.extend(self.control_facts(agent).into_iter().flatten());
         (!facts.is_empty()).then(|| facts.join(" · "))
+    }
+
+    /// The model, effort and mode an agent runs with, once it has a model.
+    fn control_facts(&self, agent: &AgentSession) -> Option<Vec<String>> {
+        agent
+            .config
+            .runtime_model
+            .as_ref()
+            .or(agent.config.model.as_ref())?;
+        let view = controls_view_for_agent(self, &agent.id)?;
+        let mut facts = vec![view.model_label.clone()];
+        facts.extend(view.thinking_label());
+        facts.extend(view.mode_label());
+        Some(facts)
+    }
+
+    /// What the composer's controls and context meter would show, as one line, for an agent
+    /// shown without its composer (upstream `buildAgentFactsLine`).
+    pub(crate) fn agent_facts_line(&self, agent: &AgentSession) -> Option<String> {
+        let mut facts = self.control_facts(agent)?;
+        if let Some(usage) = agent.config.usage.filter(|usage| usage.max_tokens > 0) {
+            let share = usage.used_tokens as f64 / usage.max_tokens as f64 * 100.0;
+            let [used, max] = [usage.used_tokens, usage.max_tokens].map(format_tokens);
+            facts.push(format!("{used} / {max} tokens ({:.0}%)", share.min(100.0)));
+        }
+        Some(facts.join(" · "))
     }
 
     /// The parent of the agent, while it is listed.

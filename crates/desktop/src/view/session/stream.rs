@@ -68,7 +68,7 @@ impl Source {
             agent: agent.id.clone(),
             owner: match access {
                 Focused => Owner::Agent { focused: true },
-                Unfocused { .. } => Owner::Agent { focused: false },
+                Unfocused { .. } | Chat { .. } => Owner::Agent { focused: false },
                 ReadOnly => Owner::Archived,
                 Child { timeline } => Owner::Child(timeline.id.clone()),
                 Remote {

@@ -172,7 +172,7 @@ const PANEL: &str = r#"
         };
         client.addFilePanel({id: "notes", title: "Notes", icon: "File",
             files: {extensions: ["notes"], filenames: ["NOTES"]}, Component});
-        const command = (id, onSelect) => client.addCommandCenterItem({id, title: id, onSelect});
+        const command = (id, onSelect) => client.addCommandCenterItem({ context: "workspace", id, title: id, onSelect});
         command("save", async () => {
             current.tab.setModified(true);
             current.tab.setTitle(" Draft ");

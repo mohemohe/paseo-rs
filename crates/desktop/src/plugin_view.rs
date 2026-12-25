@@ -1654,6 +1654,11 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             style_string(props, "url").unwrap_or_default(),
             &palette.theme,
         ),
+        HostComponentKind::AgentChat => {
+            let panel = (plugin_id, &*tree.panel_id);
+            crate::agent_chat::element(context.state, props, panel, &path, &palette.theme)
+                .key(path.clone())
+        }
         HostComponentKind::HtmlFrame => {
             crate::document_frame::html_frame(context.state, tree, plugin_id, props, &palette.theme)
         }
@@ -1764,6 +1769,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             HostComponentKind::View
             | HostComponentKind::DocumentFrame
             | HostComponentKind::HtmlFrame
+            | HostComponentKind::AgentChat
             | HostComponentKind::TextInput
             | HostComponentKind::Modal
             | HostComponentKind::SettingsSection

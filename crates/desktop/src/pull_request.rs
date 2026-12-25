@@ -430,7 +430,7 @@ impl State {
     /// used.
     pub(crate) fn pull_request_chat(&self) -> Option<ComposerDraftKey> {
         if self.explorer_chat_target() {
-            return self.selected_composer_key();
+            return self.workspace_composer_key();
         }
         self.last_chat()
             .and_then(|slot| match slot {
@@ -442,7 +442,7 @@ impl State {
                 }
                 _ => None,
             })
-            .or_else(|| self.selected_composer_key())
+            .or_else(|| self.workspace_composer_key())
     }
 
     fn pull_request_pane_mut(&mut self) -> &mut Pane {

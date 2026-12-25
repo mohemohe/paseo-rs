@@ -792,6 +792,7 @@ impl State {
     /// Shows a workspace-relative folder in the Files panel (upstream `openInlineDirectory`:
     /// `revealDirectory` then the explorer sidebar in its files view).
     pub(crate) fn reveal_explorer_folder(&mut self, path: &str) {
+        self.page = Page::Workspace;
         self.explorer_open = true;
         self.select_explorer_tab(ExplorerTab::Files);
         self.reveal_explorer_directory(path);
@@ -1292,12 +1293,12 @@ impl State {
         matches!(
             self.active_tab,
             ActiveTab::Agent | ActiveTab::Other(WorkspaceTab::NewAgent { .. })
-        ) && self.selected_composer_key().is_some()
+        ) && self.workspace_composer_key().is_some()
     }
 
     pub(crate) fn explorer_add_to_chat(&mut self, path: &str) {
         if self.explorer_chat_target()
-            && let Some(key) = self.selected_composer_key()
+            && let Some(key) = self.workspace_composer_key()
         {
             crate::composer::attach_workspace_file(
                 self,

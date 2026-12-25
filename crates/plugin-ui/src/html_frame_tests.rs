@@ -10,10 +10,9 @@ use crate::{
 
 const PANEL: &str = r#"
 import {createElement, useRef, useState} from "react";
-import {AgentChat, HtmlFrame} from "@getpaseo/plugin/client/ui";
+import {HtmlFrame} from "@getpaseo/plugin/client/ui";
 import {Text, Pressable, View} from "react-native";
 export default client => {
-    if (AgentChat !== undefined) throw new Error("AgentChat");
     client.addWorkspacePanel({id: "page", title: "Page", Component: () => {
         const [first, second] = [useRef(null), useRef(null)];
         const [log, setLog] = useState([]);
@@ -246,4 +245,48 @@ fn only_plain_web_origins_reach_the_policy() {
         assert!(message.ends_with(reason), "{message}");
     }
     panel.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn an_agent_chat_names_its_agent_and_composer() {
+    let runtime = start_synthetic(
+        r#"import {createElement} from "react";
+        import {AgentChat} from "@getpaseo/plugin/client/ui";
+        import {View} from "react-native";
+        const chat = props => createElement(AgentChat, {agentId: "a", ...props});
+        export default client => {
+            client.addWorkspacePanel({id: "page", title: "Page", Component: () =>
+                createElement(View, null, chat(), chat({composer: false}),
+                    chat({hostId: "h", composer: {controls: "none", placeholder: "Ask"}}))});
+            return () => {};
+        };"#,
+    )
+    .unwrap();
+    let input = PanelRenderInput::new("wks", "Workspace");
+    let tree = runtime.render_workspace_panel("page", input).unwrap();
+    let NeutralNode::Element { children, .. } = tree.root else {
+        panic!("{:?}", tree.root);
+    };
+    let chats = children.iter().map(|node| match node {
+        NeutralNode::Element {
+            component: HostComponentKind::AgentChat,
+            props,
+            style,
+            ..
+        } => {
+            assert_eq!(style["flex"], json!(1));
+            json!(props)
+        }
+        node => panic!("{node:?}"),
+    });
+    let composer = json!({"controls": "none", "placeholder": "Ask"});
+    assert_eq!(
+        chats.collect::<Vec<_>>(),
+        [
+            json!({"agentId": "a", "composer": {}}),
+            json!({"agentId": "a"}),
+            json!({"agentId": "a", "hostId": "h", "composer": composer}),
+        ]
+    );
+    runtime.shutdown().unwrap();
 }

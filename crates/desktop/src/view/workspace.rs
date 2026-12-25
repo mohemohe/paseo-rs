@@ -7,6 +7,7 @@ mod file_tab;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
+use crate::agent_chat::Place;
 use crate::composer;
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
@@ -145,7 +146,10 @@ pub(super) fn main_pane(
         if let Some(banner) = error_banner(state, t) {
             pane.push_child(banner);
         }
-        view.content(None, true, layer)
+        state.chats.place.set(Place::Tab(None));
+        let content = view.content(None, true, layer);
+        state.chats.place.set(Place::Aside);
+        content
     };
     if show_tabs && state.explorer_open {
         let available = (!overlay).then(|| {
@@ -224,7 +228,11 @@ impl WorkspaceView<'_> {
                 if focused && let Some(banner) = error_banner(self.state, self.t) {
                     leaf.push_child(banner);
                 }
-                leaf.child(self.content(Some(pane), focused, layer))
+                let place = &self.state.chats.place;
+                place.set(Place::Tab(Some(id)));
+                let content = self.content(Some(pane), focused, layer);
+                place.set(Place::Aside);
+                leaf.child(content)
             }
             SplitNode::Group {
                 id,
@@ -283,15 +291,15 @@ impl WorkspaceView<'_> {
                 }
                 ActiveTab::Agent => {
                     return match state.selected_agent() {
-                        Some(agent) => session::session_content(
-                            state,
-                            agent,
-                            t,
-                            chrome,
-                            layer,
-                            session::SessionAccess::Focused,
-                            id,
-                        ),
+                        Some(agent) => {
+                            // A plugin's chat beside the pane may own the composer.
+                            let owner = ComposerDraftKey::new(&workspace.id, &agent.id);
+                            let access = match state.chat_composer_key() {
+                                Some(_) => session::SessionAccess::Unfocused { composer: &owner },
+                                None => session::SessionAccess::Focused,
+                            };
+                            session::session_content(state, agent, t, chrome, layer, access, id)
+                        }
                         None => draft_pane(
                             state,
                             id,
@@ -836,7 +844,7 @@ fn draft_pane(
     chrome: Chrome,
     layer: &mut Vec<El>,
 ) -> El {
-    let owner = state.selected_composer_key();
+    let owner = state.workspace_composer_key();
     let new_workspace = matches!(
         state.active_tab,
         ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
@@ -845,7 +853,8 @@ fn draft_pane(
         state,
         id,
         owner.as_ref(),
-        true,
+        // A plugin's chat beside the pane may own the composer.
+        state.chat_composer_key().is_none(),
         key,
         title,
         new_workspace,

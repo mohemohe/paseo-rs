@@ -861,7 +861,7 @@ impl Look<'_> {
             .compose
             .frame_images
             .resolver(0, None, "", self.state);
-        let references = sidebar_actions::forge_references(self.state);
+        let references = sidebar_actions::forge_references(self.state.selected_workspace());
         let markdown = Markdown::new(crate::markdown_html::to_markdown(body).into_owned())
             // Upstream shows a comment with `destinations="https"`.
             .images(move |source| {

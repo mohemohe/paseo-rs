@@ -1019,6 +1019,21 @@ impl Binding {
             Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme | Focus => {
                 true
             }
+            // A chat's controls work on any page; one of only a text box has none.
+            ModelMenu | CycleThinking | CycleMode
+                if let Some(owner) = state.chat_composer_key() =>
+            {
+                !state.chats.plain(&owner)
+                    && match state.open_menu {
+                        Some(ShellMenu::ComposerModel) => matches!(self.action, ModelMenu),
+                        Some(_) => false,
+                        // The fullscreen editor draws no model menu.
+                        None if state.compose.fullscreen && matches!(self.action, ModelMenu) => {
+                            false
+                        }
+                        None => tx.focus_within(&state.composer_input_key(&owner)),
+                    }
+            }
             _ if state.page != Page::Workspace => false,
             ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => true,
             ModelMenu if state.compose.fullscreen => false,

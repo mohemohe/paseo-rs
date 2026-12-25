@@ -657,6 +657,8 @@ impl State {
     /// [`Self::open_file_tab_from_link`], or the same in the side panel whatever the settings
     /// say, taking the tab there when it is open elsewhere.
     pub(crate) fn open_linked_file(&mut self, path: &str, line: Option<(u64, u64)>, beside: bool) {
+        // The link may be in a chat on a plugin's page.
+        self.page = Page::Workspace;
         let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
         if beside {
             let tab = WorkspaceTab::File { path: path.into() };

@@ -75,6 +75,7 @@ pub(crate) fn staged<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'a
     if key.is_draft() {
         return None;
     }
+    let key = &key.of_agent();
     let draft = state.compose.drafts.get(key)?;
     let live = &session(state, key)?.config.provider;
     ((draft.provider.as_ref() != Some(live) || in_flight(state, key))
@@ -88,11 +89,9 @@ pub(crate) fn in_flight(state: &State, key: &ComposerDraftKey) -> bool {
     if let Some(server_id) = &key.server_id {
         return state.remote_switch_in_flight(server_id, &key.agent_id);
     }
-    state
-        .compose
-        .pending_sends
-        .values()
-        .any(|pending| pending.key == *key && pending.switch.is_some() && !pending.accepted)
+    state.compose.pending_sends.values().any(|pending| {
+        pending.key.of_agent() == key.of_agent() && pending.switch.is_some() && !pending.accepted
+    })
 }
 
 /// Whether `target`'s controls show choices that were already sent.
@@ -173,6 +172,7 @@ pub(super) fn apply_profile(
 }
 
 fn stage(state: &mut State, key: ComposerDraftKey, mut draft: DraftConfig) {
+    let key = key.of_agent();
     draft.defaults = state.prefs.create_agent_preferences().clone();
     state.compose.drafts.insert(key, draft);
     ensure_draft_controls(state);
@@ -203,12 +203,13 @@ pub(super) fn restage(state: &mut State, key: &ComposerDraftKey, switch: QueuedP
 
 pub(crate) fn clear(state: &mut State, key: &ComposerDraftKey) {
     if !key.is_draft() {
-        state.compose.drafts.remove(key);
+        state.compose.drafts.remove(&key.of_agent());
     }
 }
 
 /// A message left with `key`'s staged provider.
 pub(crate) fn dispatched(state: &mut State, key: &ComposerDraftKey) {
+    let key = &key.of_agent();
     if let Some(draft) = state.compose.drafts.get(key) {
         state
             .compose
@@ -221,6 +222,7 @@ pub(crate) fn dispatched(state: &mut State, key: &ComposerDraftKey) {
 /// made since it was sent is not lost (upstream `settleCommittedProviderSwitch`): settings of
 /// the provider the agent moved to go to the agent, another provider stays staged.
 pub(crate) fn delivered(state: &mut State, key: &ComposerDraftKey, queued: bool) {
+    let key = &key.of_agent();
     let sent = state.compose.sent_switches.remove(key);
     let Some((sent, draft)) = sent.zip(state.compose.drafts.get(key).cloned()) else {
         return clear(state, key);
@@ -308,20 +310,20 @@ pub(super) fn edits_answered(state: &mut State, seq: u64, error: Option<&str>) -
 }
 
 pub(crate) fn failed_edits<'a>(state: &'a State, key: &ComposerDraftKey) -> Option<&'a str> {
-    let (_, message) = state.compose.failed_edits.get(key)?;
+    let (_, message) = state.compose.failed_edits.get(&key.of_agent())?;
     Some(message)
 }
 
 pub(crate) fn retry_failed_edits(state: &mut State, key: &ComposerDraftKey) {
     if state.is_connected()
-        && let Some((edits, _)) = state.compose.failed_edits.remove(key)
+        && let Some((edits, _)) = state.compose.failed_edits.remove(&key.of_agent())
     {
         send_edits(state, edits);
     }
 }
 
 pub(crate) fn dismiss_failed_edits(state: &mut State, key: &ComposerDraftKey) {
-    state.compose.failed_edits.remove(key);
+    state.compose.failed_edits.remove(&key.of_agent());
 }
 
 /// What the user changed between two drafts of one provider.

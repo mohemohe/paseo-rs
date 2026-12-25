@@ -490,6 +490,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             acknowledge(state);
         }
     }
+    acknowledge_chats(state);
     // A remote agent's live subscription delivers changes while it is established (#533).
     // Only fall back to reading its page on the heartbeat's interval when the stream is not
     // active (a host without live subscriptions or while it reconnects), the window is in
@@ -549,7 +550,21 @@ pub(crate) fn acknowledge(state: &mut State) {
         }
         return;
     }
-    let Some(agent) = state.selected_agent() else {
+    clear_local(state, &state.selected_agent.clone());
+}
+
+/// The user acts on an agent in a plugin's chat with a composer, so its being in front is enough.
+fn acknowledge_chats(state: &mut State) {
+    if !state.live_mode || !state.is_connected() || !state.attention.visible {
+        return;
+    }
+    for agent in state.front_chat_agents() {
+        clear_local(state, &agent);
+    }
+}
+
+fn clear_local(state: &mut State, agent_id: &str) {
+    let Some(agent) = state.agent_by_id(agent_id) else {
         return;
     };
     if !agent.requires_attention

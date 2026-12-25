@@ -124,9 +124,10 @@ pub(crate) fn composer(
     let creating = state.compose.creating.contains_key(&key);
     let mut column = super::content_width(col().key(keys.get("composer-area"))).gap(10.0);
     // Upstream renders the agent tracks in the agent panel only, not on a draft or a remote
-    // agent's composer.
+    // agent's composer, nor in a plugin's chat.
     if !key.is_draft()
         && !key.is_remote()
+        && key.chat.is_none()
         && let Some(agent) = state.selected_agent()
         && let Some(pills) = pills_row(
             state,
@@ -370,11 +371,12 @@ pub(crate) fn inactive_composer(
                 if let Some(id) = id {
                     state.focus_pane(id);
                 }
+                state.activate_composer_owner(&owner_press);
                 let input_key = state.composer_input_key(&owner_press);
                 tx.focus(&input_key, false);
             }),
     );
-    if !owner.is_draft() && !owner.is_remote() {
+    if !owner.is_draft() && !owner.is_remote() && owner.chat.is_none() {
         let pane = PillPane { id, focused: false };
         column = column.children(state.with_tracks_of(&owner.agent_id, || {
             pills_row(state, &owner.agent_id, pane, t, layer)
@@ -1340,6 +1342,7 @@ fn text_surface(
         .keys(&state.prefs)
         .map(|keys| crate::i18n::trf(lang, "{0}でフォーカス", &[&keys]))
         .unwrap_or_default();
+    let chat = state.chats.composer(owner);
     let editor = state.composer_editor_snapshot(owner);
     let focused = live && state.composer.focused;
     let (placeholder, hint) = placeholder_with_hint(
@@ -1348,6 +1351,9 @@ fn text_surface(
         !focus_hint.is_empty() && !focused && editor.text.is_empty(),
         &focus_hint,
     );
+    let placeholder = chat
+        .and_then(|chat| chat.placeholder)
+        .unwrap_or_else(|| placeholder.to_owned());
     let (min_rows, max_rows) = editor_rows.map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
     let edit_owner = owner.clone();
     let change_owner = owner.clone();
@@ -1485,7 +1491,7 @@ fn agent_running(state: &State) -> bool {
         .selected_composer_key()
         .is_some_and(|key| !key.is_draft())
         && state
-            .selected_agent()
+            .composer_agent()
             .is_some_and(|agent| agent.status.can_interrupt())
 }
 
@@ -1637,7 +1643,10 @@ fn density(
 }
 
 /// Focuses the clicked composer's pane when it is not already focused.
-fn focus_toolbar_pane(state: &mut State, pane: Option<u64>) {
+pub(super) fn focus_toolbar_pane(state: &mut State, pane: Option<u64>) {
+    if pane.is_none_or(|pane| !state.chats.contains(pane)) {
+        state.release_chat();
+    }
     if let Some(pane) = pane {
         state.focus_pane(pane);
     }
@@ -1656,6 +1665,20 @@ fn toolbar(
     live: bool,
 ) -> El {
     let lang = state.settings.lang();
+    if state.chats.plain(owner) {
+        let send = if live {
+            primary_disc(state, t, keys.clone())
+        } else {
+            send_silhouette(t)
+        };
+        return row()
+            .key(keys.get("composer-toolbar"))
+            .mx(-TOOLBAR_OVERHANG)
+            .min_h(metrics::TOOLBAR_BUTTON)
+            .center_y()
+            .justify_end()
+            .child(send);
+    }
     let mut right = row().key(keys.get("composer-actions")).gap(4.0).center_y();
     // Reserve both icon buttons, both discs and the three gaps before showing the meter.
     const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
@@ -1958,9 +1981,7 @@ fn attach_menu(
     .on_press(move |state: &mut State| {
         // Attaching through an unfocused pane's composer makes that pane active first so the
         // picker and uploads resolve against its composer.
-        if let Some(pane) = pane {
-            state.focus_pane(pane);
-        }
+        focus_toolbar_pane(state, pane);
         toggle_menu(state, ShellMenu::ComposerAttach, &owner_press);
     });
     if searching && let Some(resources) = &state.compose.picker.resources {
@@ -2406,7 +2427,9 @@ fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
                     .cancelling_remote
                     .contains(&(server_id.to_owned(), key.agent_id.clone()))
             }
-            None => state.compose.cancelling.contains(&state.selected_agent),
+            None => state
+                .composer_agent()
+                .is_some_and(|agent| state.compose.cancelling.contains(&agent.id)),
         };
         let enabled = state.is_connected() && !cancelling;
         let (label, glyph) = if cancelling {

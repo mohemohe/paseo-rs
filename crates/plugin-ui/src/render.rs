@@ -375,6 +375,7 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "Shortcut" => HostComponentKind::Shortcut,
         "DocumentFrame" => HostComponentKind::DocumentFrame,
         "HtmlFrame" => HostComponentKind::HtmlFrame,
+        "AgentChat" => HostComponentKind::AgentChat,
         "Pressable" | "TouchableOpacity" | "TouchableHighlight" => HostComponentKind::Pressable,
         "TextInput" | "SettingsInput" => HostComponentKind::TextInput,
         "Switch" | "SettingsSwitch" => HostComponentKind::SettingsSwitch,
@@ -396,6 +397,49 @@ fn host_component_kind(name: &str) -> Option<HostComponentKind> {
         "ComposerControl" => HostComponentKind::ComposerControl,
         "WorkspaceRowBadge" => HostComponentKind::WorkspaceRowBadge,
         _ => return None,
+    })
+}
+
+/// Fills its parent, as upstream's embed does. `composer` is left out for a chat without one.
+fn neutralize_agent_chat(
+    source: &JsObject,
+    key: Option<String>,
+    context: &mut Context,
+) -> Result<NeutralNode, JsError> {
+    let text = |source: &JsObject, name: &str, context: &mut Context| {
+        let value = source.get(boa_engine::JsString::from(name), context)?;
+        Ok::<_, JsError>(value.as_string().map(|value| value.to_std_string_escaped()))
+    };
+    let mut props = BTreeMap::new();
+    for name in ["agentId", "hostId"] {
+        if let Some(value) = text(source, name, context)? {
+            props.insert(name.to_owned(), Value::String(value));
+        }
+    }
+    let composer = source.get(js_string!("composer"), context)?;
+    if composer.as_boolean() != Some(false) {
+        let mut options = serde_json::Map::new();
+        if let Some(composer) = composer.as_object() {
+            for name in ["controls", "placeholder"] {
+                if let Some(value) = text(&composer, name, context)? {
+                    options.insert(name.to_owned(), Value::String(value));
+                }
+            }
+        }
+        props.insert("composer".to_owned(), Value::Object(options));
+    }
+    Ok(NeutralNode::Element {
+        component: HostComponentKind::AgentChat,
+        key,
+        props,
+        style: BTreeMap::from([
+            ("flex".to_owned(), 1.into()),
+            ("minHeight".to_owned(), 0.into()),
+        ]),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children: Vec::new(),
     })
 }
 
@@ -798,6 +842,9 @@ fn neutralize_element(
             events: BTreeMap::new(),
             children: Vec::new(),
         });
+    }
+    if component == HostComponentKind::AgentChat {
+        return neutralize_agent_chat(&props_object, key, context);
     }
     if component == HostComponentKind::SidebarFooterIcon {
         return neutralize_footer_icon(
