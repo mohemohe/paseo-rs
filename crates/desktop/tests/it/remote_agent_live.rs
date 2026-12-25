@@ -23,7 +23,7 @@ use paseo_protocol::{
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
 const OFFLINE_CONFIG: &str =
     r#"{"daemon":{"listen":"0"},"agents":{"providers":{"claude":{"enabled":false}}}}"#;
@@ -37,7 +37,7 @@ fn write_fake_claude_config(home: &Path, fake_claude: &Path) {
         .expect("write fake Claude daemon config");
 }
 
-fn test_tokio() -> tokio::runtime::Runtime {
+pub(super) fn test_tokio() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -45,7 +45,7 @@ fn test_tokio() -> tokio::runtime::Runtime {
         .expect("test tokio runtime")
 }
 
-async fn start_host(home: &Path) -> DaemonHandle {
+pub(super) async fn start_host(home: &Path) -> DaemonHandle {
     tokio::time::timeout(
         WAIT,
         paseo_daemon::start_daemon_with_integrations(
@@ -69,7 +69,7 @@ fn pump(rt: &mut Runtime<State>, started: Instant) {
     rt.frame(1.0 / 60.0);
 }
 
-fn pump_until(
+pub(super) fn pump_until(
     rt: &mut Runtime<State>,
     started: Instant,
     what: &str,
@@ -168,7 +168,7 @@ fn agent_create_request(
     }))
 }
 
-async fn create_workspace_and_agent(
+pub(super) async fn create_workspace_and_agent(
     client: &mut DaemonClient,
     workspace_path: &Path,
     script: &str,

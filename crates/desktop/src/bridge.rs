@@ -92,6 +92,7 @@ mod host_settings;
 mod mcp_server;
 mod plugin_entities;
 mod plugin_files;
+mod plugin_hosts;
 mod plugin_session;
 mod plugin_timelines;
 mod remote_agent_live;
@@ -1041,6 +1042,8 @@ pub enum BridgeCommand {
         allowed: BTreeSet<String>,
         bypass: bool,
     },
+    /// Runs the client plugins of these hosts, and stops those of all others but the manager.
+    RunHostPlugins(crate::state::HostPluginsWanted),
     /// Enable one installed plugin after an explicit user action.
     EnablePlugin {
         plugin_id: String,
@@ -1437,6 +1440,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field(enabled)
                 .finish(),
             Self::SetPluginApprovals { .. } => formatter.write_str("SetPluginApprovals"),
+            Self::RunHostPlugins(_) => formatter.write_str("RunHostPlugins"),
             Self::EnablePlugin { plugin_id } => formatter
                 .debug_struct("EnablePlugin")
                 .field("plugin_id", plugin_id)
@@ -3452,6 +3456,11 @@ pub enum BridgeEvent {
     PluginPanelsUpdated {
         plugins: Vec<PluginRuntimeSnapshot>,
     },
+    /// The client plugins of a host other than the manager.
+    HostPlugins {
+        server_id: String,
+        update: crate::state::HostPluginUpdate,
+    },
     Error {
         title: String,
         message: String,
@@ -4811,6 +4820,8 @@ pub struct RemoteAgentPage {
     pub provider: Option<String>,
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
+    /// The agent that started it, if any, when the read included the agent snapshot.
+    pub parent_agent_id: Option<Option<String>>,
     /// The composer controls from the agent snapshot, when the read included it.
     pub config: Option<Box<crate::composer::AgentConfig>>,
     /// Set on the read that included the agent snapshot.
@@ -5512,6 +5523,8 @@ struct ComposerConnector {
     manager_id: String,
     /// The connected host whose session is displayed (`None` shows the manager).
     host: Option<String>,
+    /// The host whose plugins run over it (`None` for the manager's).
+    plugin_host: Option<String>,
     identity: ManagerIdentity,
     endpoint: String,
     home: PathBuf,
@@ -5538,6 +5551,11 @@ impl ComposerConnector {
             &self.identity.snapshot(),
         )
         .await
+    }
+
+    /// A connection to the host whose plugins run over it.
+    async fn connect_plugins(&self) -> Result<DaemonClient, paseo_client::ClientError> {
+        self.connect_host(self.plugin_host.as_deref()).await
     }
 
     /// Whether the displayed host is reached without leaving this computer.
@@ -7008,6 +7026,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::WatchRemoteAgent { .. })
             | Ok(BridgeCommand::UnwatchRemoteAgent { .. })
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
+            | Ok(BridgeCommand::RunHostPlugins(_))
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
             | Ok(BridgeCommand::PromoteQueued { .. })
@@ -7346,6 +7365,7 @@ async fn establish_session(
             identity: manager_identity,
             manager_id,
             host: host.clone(),
+            plugin_host: None,
             endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
@@ -8344,6 +8364,12 @@ async fn run_connected(
     );
     let mut remote_agent_live = remote_agent_live::RemoteAgentLive::new(
         checkout_connector.clone(),
+        events.clone(),
+        waker.clone(),
+    );
+    let mut plugin_hosts = plugin_hosts::PluginHosts::new(
+        checkout_connector.clone(),
+        cache.role,
         events.clone(),
         waker.clone(),
     );
@@ -9795,6 +9821,7 @@ async fn run_connected(
                                         supervisor.send(PluginPanelCommand::SetPluginApprovals { allowed, bypass });
                                     }
                                 }
+                                Ok(BridgeCommand::RunHostPlugins(wanted)) => plugin_hosts.sync(wanted),
                                 Ok(BridgeCommand::RefreshPlugins) => {
                                     plugin_list_pending = true;
                                     queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::LoadPluginSettings, "プラグイン設定が利用できません", events, waker);
@@ -9904,13 +9931,18 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::PluginTimelineRows(rows)) => {
+                                    plugin_hosts.show_rows(rows.clone());
                                     if let Some(supervisor) = &plugin_panels {
                                         supervisor.send(PluginPanelCommand::TimelineRows(rows));
                                     }
                                 }
                                 Ok(BridgeCommand::TransformTimeline(request)) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::TransformTimeline(request));
+                                    let server_id = request.server_id.clone();
+                                    let command = PluginPanelCommand::TransformTimeline(request);
+                                    if plugin_hosts.runs(&server_id) {
+                                        plugin_hosts.send(&server_id, command);
+                                    } else if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(command);
                                     }
                                 }
                                 Ok(BridgeCommand::PluginWorkspaceInput {
@@ -9940,14 +9972,18 @@ async fn run_connected(
                                     handler_id,
                                     payload,
                                 }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::DispatchUiEvent {
-                                            plugin_id,
-                                            panel_id,
-                                            revision,
-                                            handler_id,
-                                            payload,
-                                        });
+                                    let (plugin, host) = crate::state::split_host_plugin(&plugin_id);
+                                    let command = PluginPanelCommand::DispatchUiEvent {
+                                        plugin_id: plugin.to_owned(),
+                                        panel_id,
+                                        revision,
+                                        handler_id,
+                                        payload,
+                                    };
+                                    if let Some(host) = host {
+                                        plugin_hosts.send(host, command);
+                                    } else if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(command);
                                     }
                                 }
                                 Ok(BridgeCommand::RunPluginSlashCommand { plugin_id, name, args, target }) => {
@@ -10004,8 +10040,16 @@ async fn run_connected(
                                     }
                                 }
                                 Ok(BridgeCommand::PluginHtmlFrame { plugin_id, frame, event }) => {
-                                    if let Some(supervisor) = &plugin_panels {
-                                        supervisor.send(PluginPanelCommand::HtmlFrame { plugin_id, frame, event });
+                                    let (plugin, host) = crate::state::split_host_plugin(&plugin_id);
+                                    let command = PluginPanelCommand::HtmlFrame {
+                                        plugin_id: plugin.to_owned(),
+                                        frame,
+                                        event,
+                                    };
+                                    if let Some(host) = host {
+                                        plugin_hosts.send(host, command);
+                                    } else if let Some(supervisor) = &plugin_panels {
+                                        supervisor.send(command);
                                     }
                                 }
                                 Ok(BridgeCommand::PluginComposer(mount)) => {
@@ -11912,7 +11956,7 @@ async fn plugin_control_client<'a>(
         return Ok(session);
     }
     if manager.is_none() {
-        *manager = Some(connector.connect().await?);
+        *manager = Some(connector.connect_plugins().await?);
     }
     match manager {
         Some(client) => Ok(client),
@@ -12077,8 +12121,10 @@ async fn control_loop(
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
     let lang = &connector.lang;
-    // Plugins belong to the manager; a routed session runs them on a manager connection.
-    let routed = client.server_info().server_id.as_str() != connector.manager_id;
+    // The manager's plugins run on a connection to it while another host is displayed.
+    let plugin_host = connector.plugin_host.as_ref();
+    let routed =
+        client.server_info().server_id.as_str() != plugin_host.unwrap_or(&connector.manager_id);
     let mut plugin_manager: Option<DaemonClient> = None;
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
@@ -12963,7 +13009,7 @@ async fn drive_plugin_subscription(
     mut cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), paseo_client::ClientError> {
     use paseo_client::PluginRpcEvent;
-    let mut client = connector.connect().await?;
+    let mut client = connector.connect_plugins().await?;
     if cancel.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
         events.send(RpcSubscriptionEvent::Closed(None));
         return Ok(());
@@ -16123,6 +16169,7 @@ async fn remote_agent_page_on(
             .map(|agent| provider_label(&agent.provider)),
         status: snapshot.as_deref().map(agent_status),
         cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
+        parent_agent_id: snapshot.as_deref().map(parent_agent_id),
         config: snapshot
             .as_deref()
             .map(|agent| Box::new(bridge_composer::agent_config(agent))),

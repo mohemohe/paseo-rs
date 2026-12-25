@@ -39,6 +39,7 @@ mod project_actions;
 mod project_sync;
 mod provider_account;
 mod remote_agent_live;
+mod remote_plugins;
 mod schedules_bridge;
 mod select_host;
 mod text_segmentation;

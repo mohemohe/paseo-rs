@@ -26,8 +26,12 @@ type Rows = Arc<[Arc<TimelineEntry>]>;
 /// How many rows one request holds: long histories arrive in parts, the newest first.
 const BATCH: usize = 64;
 
+/// By the host whose plugins replace the rows.
 #[derive(Default)]
-pub(crate) struct TimelineTransforms {
+pub(crate) struct TimelineTransforms(HashMap<String, HostTransforms>);
+
+#[derive(Default)]
+struct HostTransforms {
     /// The transformers the replacements come from, by plugin.
     transformers: Vec<(String, TimelineTransformerContribution)>,
     /// Counts the changes of `transformers`, to tell late answers apart.
@@ -78,6 +82,7 @@ impl Stamp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransformRequest {
+    pub(crate) server_id: String,
     generation: u64,
     timeline: String,
     /// Each row, and whether it is still arriving.
@@ -86,6 +91,7 @@ pub struct TransformRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransformedRows {
+    server_id: String,
     generation: u64,
     timeline: String,
     /// `None` leaves the row as it is.
@@ -127,6 +133,7 @@ impl TransformedRows {
         }
         let ids = request.rows.into_iter().map(|(row, _)| row.id);
         Self {
+            server_id: request.server_id,
             generation: request.generation,
             timeline: request.timeline,
             rows: ids.zip(outputs).collect(),
@@ -268,17 +275,22 @@ fn tool_call(row: &TimelineEntry) -> Value {
     item
 }
 
-/// The replacements for the rows of the timeline `id`, once those that changed are on their way to the
-/// plugins. `open` tells that the turn of the last row still runs.
+/// The replacements for the rows of the timeline `id` on `server_id`, once those that changed are
+/// on their way to its plugins. `open` tells that the turn of the last row still runs.
 pub(crate) fn sync(
     state: &State,
+    server_id: &str,
     id: &str,
     rows: &[TimelineEntry],
     open: bool,
 ) -> Arc<Replacements> {
     let mut store = state.timeline_transforms.borrow_mut();
-    let store = &mut *store;
-    let transformers = state.plugin_runtime_snapshots.iter().flat_map(|plugin| {
+    let plugins = state.plugins_on(server_id);
+    if plugins.is_empty() && !store.0.contains_key(server_id) {
+        return Arc::default();
+    }
+    let store = store.0.entry(server_id.to_owned()).or_default();
+    let transformers = plugins.iter().flat_map(|plugin| {
         let own = plugin.timeline_transformers.iter();
         own.map(|transformer| (&plugin.plugin_id, transformer))
     });
@@ -340,6 +352,7 @@ pub(crate) fn sync(
         let rows = changed.split_off(changed.len().saturating_sub(BATCH));
         let _ = commands.send(BridgeCommand::TransformTimeline(Box::new(
             TransformRequest {
+                server_id: server_id.to_owned(),
                 generation: store.generation,
                 timeline: id.to_owned(),
                 rows,
@@ -350,13 +363,26 @@ pub(crate) fn sync(
 }
 
 impl TimelineTransforms {
-    /// What the timeline of the agent `id` was last drawn with.
-    pub(crate) fn shown(&self, id: &str) -> Arc<Replacements> {
+    /// What the timeline of the agent `id` on `server_id` was last drawn with.
+    pub(crate) fn shown(&self, server_id: &str, id: &str) -> Arc<Replacements> {
+        let host = self.0.get(server_id);
+        host.map_or_else(Arc::default, |host| host.shown(id))
+    }
+
+    pub(crate) fn apply(&mut self, transformed: TransformedRows) {
+        if let Some(host) = self.0.get_mut(&transformed.server_id) {
+            host.apply(transformed);
+        }
+    }
+}
+
+impl HostTransforms {
+    fn shown(&self, id: &str) -> Arc<Replacements> {
         let timeline = self.timelines.get(id);
         timeline.map_or_else(Arc::default, |timeline| timeline.shown.clone())
     }
 
-    pub(crate) fn apply(&mut self, transformed: TransformedRows) {
+    fn apply(&mut self, transformed: TransformedRows) {
         if transformed.generation != self.generation {
             return;
         }

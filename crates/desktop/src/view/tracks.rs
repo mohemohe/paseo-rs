@@ -683,15 +683,30 @@ fn parent_pill(state: &State, pane: PillPane, t: &Theme) -> Option<El> {
 }
 
 /// Stands in the composer's place on a subagent shown without one: who the parent is, and the
-/// way back (upstream `ParentAgentCallout`).
-pub(super) fn parent_callout(
+/// way back (upstream `ParentAgentCallout`). `server` is the host of an agent that is not on the
+/// displayed one.
+pub(crate) fn parent_callout(
     state: &State,
     agent: &AgentSession,
+    server: Option<&str>,
     key: String,
     t: &Theme,
 ) -> Option<El> {
     let lang = state.settings.lang();
     let id = agent.parent_agent_id.clone()?;
+    let listed = match server {
+        Some(_) => None,
+        None => state.agent_by_id(&id),
+    };
+    let fetched = server.and_then(|server| super::session::lookup_peer(state, server, &id));
+    let (title, provider) = match (listed, &fetched) {
+        (Some(parent), _) => (
+            (!parent.title_is_placeholder).then_some(&*parent.title),
+            Some(&*parent.provider),
+        ),
+        (None, Some(row)) => (Some(&*row.title), Some(&*row.provider)),
+        (None, None) => (None, None),
+    };
     let mut callout = super::content_width(row())
         .key(key.clone())
         .center_y()
@@ -702,22 +717,22 @@ pub(super) fn parent_callout(
         .fill(t.surface1)
         .border(1.0, t.border)
         .radius(16.0);
-    let parent = state.agent_by_id(&id);
-    if let Some(parent) = parent {
+    if let Some(provider) = provider {
         callout.push_child(crate::plugin_icons::agent_provider_glyph(
-            &parent.provider,
-            crate::state::displayed_host(state),
+            provider,
+            server.or(crate::state::displayed_host(state)),
             16.0,
             t.foreground,
         ));
-        let bucket = agent_bucket(parent);
-        if bucket != StatusBucket::Done {
-            callout.push_child(mark(&key, bucket, t));
-        }
     }
-    let title = parent
-        .filter(|parent| !parent.title_is_placeholder)
-        .map_or(tr(lang, "親エージェント"), |parent| &parent.title);
+    if let Some(bucket) = listed.map(agent_bucket)
+        && bucket != StatusBucket::Done
+    {
+        callout.push_child(mark(&key, bucket, t));
+    }
+    let title = title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(tr(lang, "親エージェント"));
     let open = tr(lang, "親を開く");
     let title = text(title.to_owned())
         .font(type_scale::base_medium())
@@ -726,6 +741,7 @@ pub(super) fn parent_callout(
         .min_w(0.0)
         .shrink()
         .truncate();
+    let server = server.map(str::to_owned);
     let open = action_button(
         format!("{key}-open"),
         open,
@@ -734,7 +750,8 @@ pub(super) fn parent_callout(
         t.surface3,
         t.foreground,
         move |state: &mut State, _| {
-            let host = crate::state::displayed_host_id(state);
+            let displayed = || crate::state::displayed_host_id(state);
+            let host = server.clone().unwrap_or_else(displayed);
             crate::sidebar_actions::open_plugin_agent(state, &host, &id);
         },
     );

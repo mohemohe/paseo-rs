@@ -1545,6 +1545,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::PluginPanelsUpdated { plugins } => {
                 state.replace_plugin_runtime_snapshots(plugins);
             }
+            BridgeEvent::HostPlugins { server_id, update } => {
+                state.update_host_plugins(&server_id, update)
+            }
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
@@ -1758,6 +1761,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.sync_chats();
+    state.sync_host_plugins();
     changed |= crate::completion::poll(state, tx);
     changed |= poll_editors(state, tx);
     // Apply queued directory updates before expiring pending history opens.

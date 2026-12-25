@@ -22,7 +22,7 @@ pub(super) fn overlay(state: &State, t: &Theme, _kit: &Kit, layer: &mut Vec<El>)
     );
     let plugin_label = tr_en(lang, "プラグイン", "Plugin");
     let host_label = tr(lang, "ホスト");
-    let plugin_value = plugin_identity(state, &request.plugin_id);
+    let plugin_value = plugin_identity(state, &request.server_id, &request.plugin_id);
     let host_value = host_identity(state, &request.server_id);
     let decline_label = tr_en(lang, "許可しない", "Don't allow");
     let allow_label = tr(lang, "許可");
@@ -150,12 +150,10 @@ pub(super) fn overlay(state: &State, t: &Theme, _kit: &Kit, layer: &mut Vec<El>)
         .build(layer);
 }
 
-fn plugin_identity(state: &State, plugin_id: &str) -> String {
+fn plugin_identity(state: &State, server_id: &str, plugin_id: &str) -> String {
     let display = state
-        .plugins
-        .iter()
-        .find(|plugin| plugin.id == plugin_id)
-        .map(|plugin| plugin.title.trim())
+        .plugin_name_on(server_id, plugin_id)
+        .map(str::trim)
         .filter(|title| !title.is_empty())
         .unwrap_or(plugin_id);
     if display == plugin_id {

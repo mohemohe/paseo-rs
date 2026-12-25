@@ -247,7 +247,7 @@ fn a_reply_keeps_streaming_past_a_prompt_that_steers_it() {
             turn("a", row(2, TimelineKind::Assistant, "keep")),
             turn(last, row(3, TimelineKind::User, "more")),
         ];
-        crate::timeline_transform::sync(&state, last, &rows, true);
+        crate::timeline_transform::sync(&state, "", last, &rows, true);
         let seen = RefCell::default();
         answer(requests(&rx).remove(0), &seen);
         assert_eq!(seen.take(), [json!(["keep", streaming])]);
@@ -297,7 +297,7 @@ fn plugins_read_rows_as_the_items_they_came_from() {
     state.plugin_runtime_snapshots[0].timeline_transformers = transformers.clone();
     let (tx, rx) = channel();
     state.bridge_commands = Some(tx);
-    crate::timeline_transform::sync(&state, "any", &rows, false);
+    crate::timeline_transform::sync(&state, "", "any", &rows, false);
     let seen = RefCell::new(Vec::new());
     let plugins = [(PLUGIN, transformers)];
     TransformedRows::new(requests(&rx).remove(0), plugins.into_iter(), |_, items| {

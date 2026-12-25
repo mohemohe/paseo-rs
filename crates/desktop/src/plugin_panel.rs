@@ -4734,7 +4734,7 @@ mod tests {
             turn_id: Some("turn".into()),
             ..Default::default()
         };
-        crate::timeline_transform::sync(&view, "agent", std::slice::from_ref(&row), true);
+        crate::timeline_transform::sync(&view, "", "agent", std::slice::from_ref(&row), true);
         let Ok(crate::bridge::BridgeCommand::TransformTimeline(request)) = sent.try_recv() else {
             panic!("nothing was sent")
         };
@@ -4743,7 +4743,7 @@ mod tests {
             panic!("no answer")
         };
         view.timeline_transforms.get_mut().apply(*rows);
-        let shown = crate::timeline_transform::sync(&view, "agent", &[row], true);
+        let shown = crate::timeline_transform::sync(&view, "", "agent", &[row], true);
         let entry = &shown["row"][0];
         assert_eq!(entry.turn_id.as_deref(), Some("turn"));
         assert_eq!(

@@ -389,7 +389,7 @@ pub(crate) fn session_content(
     let plain = match access {
         SessionAccess::Chat { composer: None, .. } => {
             let key = session.key("parent-agent-callout");
-            return pane.children(super::tracks::parent_callout(state, agent, key, t));
+            return pane.children(super::tracks::parent_callout(state, agent, None, key, t));
         }
         SessionAccess::Chat { owner, .. } => state.chats.plain(owner),
         _ => false,
@@ -565,11 +565,11 @@ fn timeline_entries(
         || agent.turn_running(),
         |child| child.status.eq_ignore_ascii_case("running"),
     );
-    let replaced = if session.remote {
-        Default::default()
-    } else {
-        crate::timeline_transform::sync(state, session.agent_id, rows, open)
-    };
+    let server = session
+        .server_id
+        .or_else(|| crate::state::displayed_host(state))
+        .unwrap_or_default();
+    let replaced = crate::timeline_transform::sync(state, server, session.agent_id, rows, open);
     let (prompts, pending): (&[_], _) = if child.is_some() || session.remote {
         (&[], Vec::new())
     } else {
@@ -700,11 +700,9 @@ fn timeline_entries(
     let sending = crate::accounts::signed_in(state).filter(|_| !pending.is_empty());
     let (authors, sender) = crate::accounts::authors(rows, &slots, accounts, sending);
     *session.source.authors.borrow_mut() = authors;
-    if !session.remote {
-        session
-            .source
-            .register_plugins(state, session, &slots, rows);
-    }
+    session
+        .source
+        .register_plugins(state, session, &slots, rows);
     let mut above = slots.last().map(|slot| slot.shape(rows));
     if !slots.is_empty() {
         let stream = stream::rows(session, &slots, rows, gaps);
@@ -1075,7 +1073,12 @@ fn archived_peer<'a>(state: &'a State, id: &str) -> Option<&'a crate::state::His
         })
 }
 
-fn lookup_peer(state: &State, server: &str, id: &str) -> Option<crate::state::HistoryEntry> {
+/// An agent that is not in the lists, once its host answered.
+pub(super) fn lookup_peer(
+    state: &State,
+    server: &str,
+    id: &str,
+) -> Option<crate::state::HistoryEntry> {
     use crate::state::PeerLookup;
     let mut cache = state.peer_senders.borrow_mut();
     let key = (server.to_owned(), id.to_owned());
@@ -2637,20 +2640,10 @@ pub(crate) fn sync_plugin_rows(state: &mut State) {
 const PENDING_PLUGIN_ROW: f32 = 24.0;
 
 fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
-    if session.remote {
-        // Remote timelines never mount local plugin rows: their controls would dispatch
-        // local plugin callbacks from a view advertised as read-only.
-        return inert_plugin_row(
-            state.settings.lang(),
-            session.key(&format!("timeline-entry-{}", entry.id)),
-            entry,
-            t,
-        );
-    }
-    let Some((plugin, key, input)) = plugin_row_input(state, session, entry) else {
-        return unavailable_plugin_row(state.settings.lang(), entry, t);
-    };
     let path = session.key(&format!("timeline-entry-{}", entry.id));
+    let Some((plugin, key, input)) = plugin_row_input(state, session, entry) else {
+        return inert_plugin_row(state.settings.lang(), path, entry, t);
+    };
     // A row whose data changed keeps its last tree until the plugin drew the new one.
     let drawn = plugin.timeline.get(&key).filter(|row| {
         let of = &row.input.item;
@@ -2670,12 +2663,12 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
                 .child(crate::plugin_view::render_panel_tree(
                     state,
                     tree,
-                    &key.plugin,
+                    &state.plugin_id_on(&key.server, &key.plugin),
                     &crate::plugin_view::PluginPalette::new(t),
                     &format!("{path}-plugin"),
                 ))
         }
-        _ => unavailable_plugin_row(state.settings.lang(), entry, t),
+        _ => inert_plugin_row(state.settings.lang(), path, entry, t),
     };
     match session.source.plugin_rect(&entry.id) {
         Some(rect) => content.drawn_rect_into(&rect),
@@ -2694,9 +2687,11 @@ fn plugin_row_input<'a>(
     crate::state::PluginRowInput,
 )> {
     let item = entry.plugin.as_ref()?;
-    let server = crate::state::displayed_host(state)?;
+    let server = session
+        .server_id
+        .or_else(|| crate::state::displayed_host(state))?;
     let plugin = state
-        .plugin_runtime_snapshots
+        .plugins_on(server)
         .iter()
         .find(|p| p.plugin_id == item.plugin_id)?;
     let key = crate::state::PluginRowKey {
@@ -2714,14 +2709,13 @@ fn plugin_row_input<'a>(
             .and_then(crate::sidebar_model::iso_millis)
             .unwrap_or_default(),
         theme: state.plugin_theme.get(),
-        host_label: crate::state::displayed_host_label(state),
+        host_label: match session.server_id {
+            Some(server) => crate::state::host_label_for(state, server),
+            None => crate::state::displayed_host_label(state),
+        },
     };
     input.version()?;
     Some((plugin, key, input))
-}
-
-fn unavailable_plugin_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
-    inert_plugin_row(lang, format!("timeline-entry-{}", entry.id), entry, t)
 }
 
 fn inert_plugin_row(lang: Lang, key: String, entry: &TimelineEntry, t: &Theme) -> El {

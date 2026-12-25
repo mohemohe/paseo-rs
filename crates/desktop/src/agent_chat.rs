@@ -428,6 +428,19 @@ fn remote_chat(
         composer,
     ));
     state.chats.layer.replace(layer);
+    if !has_composer {
+        let (host, key) = (Some(&*view.server_id), key("parent-agent-callout"));
+        let callout = crate::view::parent_callout(state, &view.session, host, key, t);
+        let place = |callout| {
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .items_center()
+                .child(callout)
+        };
+        content = content.children(callout.map(place));
+    }
     if has_composer && !state.chats.plain(&owner) {
         content = if active {
             composer::file_drop_zone(content, state, t)

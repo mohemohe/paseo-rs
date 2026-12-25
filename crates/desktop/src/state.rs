@@ -38,6 +38,7 @@ mod connected_hosts;
 pub(crate) mod host_access;
 mod host_devices;
 mod host_directories;
+mod host_plugins;
 mod host_profile;
 pub(crate) mod host_remote_data;
 pub(crate) use connected_hosts::*;
@@ -46,6 +47,9 @@ pub use host_access::{AccessChange, AccessSnapshot};
 pub(crate) use host_devices::HostDevices;
 pub use host_devices::{DevicePart, HostReach};
 pub use host_directories::HostWorkspaceDirectory;
+#[doc(hidden)]
+pub use host_plugins::{HostPluginUpdate, HostPluginsWanted};
+pub(crate) use host_plugins::{HostPlugins, host_plugin_id, split_host_plugin};
 pub(crate) use host_profile::ProfileForm;
 #[doc(hidden)]
 pub use host_profile::{ProfileField, ProfileSaved};
@@ -2197,6 +2201,9 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
     if let Some(cwd) = page.cwd {
         view.session.config.cwd = cwd;
     }
+    if let Some(parent) = page.parent_agent_id {
+        view.session.parent_agent_id = parent;
+    }
     if let Some(workspace_id) = page.workspace_id.filter(|id| !id.trim().is_empty()) {
         view.workspace_id = Some(workspace_id);
     }
@@ -2540,6 +2547,8 @@ pub struct State {
     pub(crate) file_panels: crate::file_panels::FilePanels,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
+    /// The client plugins of the hosts other than the manager.
+    pub(crate) host_plugins: HostPlugins,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
     plugin_back_stack: Vec<Page>,
     pub(crate) plugin_surfaces: Vec<PluginWorkspacePanelSnapshot>,
@@ -3090,6 +3099,7 @@ impl Default for State {
             file_panels: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
+            host_plugins: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
             plugin_back_stack: Vec::new(),
             plugin_surfaces: Vec::new(),
@@ -3652,6 +3662,7 @@ impl State {
         self.close_plugin_pill();
         self.plugin_pills.reset();
         self.plugin_runtime_snapshots.clear();
+        self.host_plugins.clear();
         self.reset_file_panels();
         self.plugin_surfaces.clear();
         self.plugins_listed = false;
@@ -3845,7 +3856,9 @@ impl State {
         if self.prefs.plugin_approval_bypass() {
             return None;
         }
-        self.prefs.plugin_approval(host_id(self)?, plugin_id)
+        let (plugin_id, server_id) = split_host_plugin(plugin_id);
+        let server_id = server_id.or_else(|| host_id(self))?;
+        self.prefs.plugin_approval(server_id, plugin_id)
     }
 
     /// Whether the plugin's client code may run (upstream `isApproved`).
@@ -3899,6 +3912,15 @@ impl State {
             .filter(|plugin| self.client_plugins.contains(&plugin.id))
             .map(|plugin| plugin.id.clone())
             .collect();
+        self.ask_plugin_approvals(&server_id, promptable);
+    }
+
+    /// Asks about those of `promptable`, the client plugins of `server_id`, that the user has not
+    /// decided on.
+    fn ask_plugin_approvals(&mut self, server_id: &str, promptable: Vec<String>) {
+        if self.prefs.plugin_approval_bypass() {
+            return;
+        }
         let active: BTreeSet<&str> = promptable.iter().map(String::as_str).collect();
         self.plugin_approval_queue
             .retain(|item| item.server_id != server_id || active.contains(item.plugin_id.as_str()));
@@ -3906,7 +3928,7 @@ impl State {
             self.plugin_approval_completed = 0;
         }
         for plugin_id in promptable {
-            if self.prefs.plugin_approval(&server_id, &plugin_id).is_some() {
+            if self.prefs.plugin_approval(server_id, &plugin_id).is_some() {
                 continue;
             }
             if self
@@ -3920,7 +3942,7 @@ impl State {
             self.plugin_approval_next_id += 1;
             self.plugin_approval_queue.push(PluginApprovalRequest {
                 id,
-                server_id: server_id.clone(),
+                server_id: server_id.to_owned(),
                 plugin_id,
             });
         }
@@ -5298,6 +5320,9 @@ impl State {
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
                 }
+                if let Some(parent) = page.parent_agent_id {
+                    view.session.parent_agent_id = parent;
+                }
                 if let Some(workspace_id) = page.workspace_id.filter(|id| !id.trim().is_empty()) {
                     view.workspace_id = Some(workspace_id);
                 }
@@ -5777,7 +5802,7 @@ impl State {
         let at = agent.timeline.iter().position(|entry| entry.id == row)?;
         timeline::present_slots(
             &agent.timeline,
-            &self.timeline_transforms.borrow().shown(agent_id),
+            &self.replaced_rows(agent_id),
             self.prompt_index(agent_id),
             agent.turn_running(),
             self.settings.auto_expand_reasoning,

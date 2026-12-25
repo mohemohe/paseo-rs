@@ -780,6 +780,59 @@ fn a_subagents_chat_without_a_composer_names_its_model_and_parent() {
 }
 
 #[test]
+fn a_far_subagents_chat_names_the_parent_on_its_host() {
+    let (mut rt, sent) = panel(&[json!({"agentId": "far", "hostId": "srv-a"})]);
+    let owner = chat(&rt, "far");
+    let callout = key(&owner, "parent-agent-callout");
+    rt.update(|state, _| {
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        let request_id = state.remote_chats[0].request_id;
+        // An agent here has the same id.
+        let page = crate::bridge::RemoteAgentPage {
+            parent_agent_id: Some(Some("agent-review".into())),
+            ..Default::default()
+        };
+        state.apply_remote_agent("srv-a".into(), "far".into(), request_id, Ok(page));
+    });
+    settle(&mut rt);
+    let asked = sent.try_iter().any(|command| {
+        matches!(command, BridgeCommand::FetchPeer { server_id, agent_id }
+            if server_id == "srv-a" && agent_id == "agent-review")
+    });
+    assert!(asked);
+    let texts = |rt: &Runtime<State>| {
+        let elements = rt.elements().into_iter();
+        elements.filter_map(|e| e.text).collect::<Vec<_>>()
+    };
+    assert!(texts(&rt).iter().any(|text| text == "親エージェント"));
+    rt.update(|state, _| {
+        let row = crate::state::HistoryEntry {
+            title: "Far parent".into(),
+            archive: None,
+            has_workspace_placement: false,
+            agent_id: "agent-review".into(),
+            workspace_id: None,
+            provider: String::new(),
+            status_label: String::new(),
+            archived: false,
+            cwd: String::new(),
+            updated: String::new(),
+        };
+        state.peer_senders.get_mut().insert(
+            ("srv-a".into(), "agent-review".into()),
+            crate::state::PeerLookup::Resolved(Some(Box::new(row))),
+        );
+    });
+    settle(&mut rt);
+    assert!(texts(&rt).iter().any(|text| text == "Far parent"));
+    rt.click(&format!("{callout}-open"));
+    let view = rt.state.remote_agent.as_ref().unwrap();
+    assert!(view.is("srv-a", "agent-review"));
+}
+
+#[test]
 fn the_timelines_of_chats_are_subscribed_to() {
     let (mut rt, sent) = panel(&[json!({"agentId": "agent-review", "composer": {}})]);
     let owner = chat(&rt, "agent-review");
