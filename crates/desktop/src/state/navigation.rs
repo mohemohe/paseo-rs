@@ -163,7 +163,7 @@ impl TimelinePage {
                 .as_ref()
                 .is_none_or(|at| at.epoch != previous.epoch)
         {
-            self.viewport.set(None);
+            self.forget_viewports();
             self.older_failed = false;
             self.requested_start = None;
             return false;
@@ -657,7 +657,7 @@ impl State {
             return self.window_failed(find);
         }
         page.record_window(&window);
-        page.viewport.set(None);
+        page.forget_viewports();
         page.active_segment_start_seq = page
             .active_segment_start_seq
             .max(window.active_segment_start_seq);

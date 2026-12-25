@@ -94,8 +94,16 @@ pub(crate) fn plugin_panel_tab(
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec::default())
+        .on_pointer_move_local(keep_pointer)
         .child(content)
         .with_scroll_bar(&palette.theme)
+}
+
+/// Scrolling can bring a control under a pointer that does not move, and Rune does not tell the
+/// control where that is.
+fn keep_pointer(state: &mut State, pointer: rune::PointerEvent, tx: &mut Tx) {
+    state.plugin_pointer = Some([pointer.window_x, pointer.window_y]);
+    tx.live_only();
 }
 
 pub(crate) fn screen_content(
@@ -1698,6 +1706,9 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             } else if scroll {
                 container = container.scroll(ScrollSpec::default());
             }
+            if scroll {
+                container = container.on_pointer_move_local(keep_pointer);
+            }
             let content_children: Vec<El> = children
                 .iter()
                 .enumerate()
@@ -1884,7 +1895,23 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         )
     };
     if let Some(changed) = state_changed(paseo_plugin_ui::HOVERED_EVENT) {
-        element = element.on_hover_change(move |state: &mut State, on, _| changed(state, on, None));
+        let (moved, hovered) = (path.clone(), path.clone());
+        // Rune tells where the pointer is before it tells of the hovering.
+        element = element
+            .on_pointer_move_local(move |state: &mut State, pointer, tx| {
+                let point = [pointer.window_x, pointer.window_y, pointer.x, pointer.y];
+                state.plugin_hover_points.insert(moved.clone(), point);
+                tx.live_only();
+            })
+            .on_hover_change(move |state: &mut State, on, _| {
+                let point = if on {
+                    state.plugin_hover_points.get(&hovered).copied()
+                } else {
+                    state.plugin_hover_points.remove(&hovered)
+                };
+                let point = point.or_else(|| state.plugin_pointer.map(|[x, y]| [x, y, 0.0, 0.0]));
+                changed(state, on, point);
+            });
     }
     if let Some(changed) = state_changed(paseo_plugin_ui::FOCUSED_EVENT) {
         element = element
@@ -3656,6 +3683,69 @@ mod tests {
     }
 
     #[test]
+    fn a_control_that_scrolls_under_the_pointer_tells_where_it_is() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.bridge_commands = Some(commands);
+        let mut rt = rune::Runtime::new(
+            state,
+            |_, _| {
+                let space = json!({"height": 100, "flexShrink": 0});
+                let pressable = NeutralNode::Element {
+                    component: HostComponentKind::Pressable,
+                    key: None,
+                    props: BTreeMap::new(),
+                    style: serde_json::from_value(space.clone()).unwrap(),
+                    accessibility_role: None,
+                    accessibility_label: None,
+                    events: BTreeMap::from([(paseo_plugin_ui::HOVERED_EVENT.to_owned(), 1)]),
+                    children: vec![],
+                };
+                let spacer = node(HostComponentKind::View, space, vec![]);
+                let mut list = node(
+                    HostComponentKind::View,
+                    json!({"height": 100}),
+                    vec![spacer, pressable],
+                );
+                if let NeutralNode::Element { props, .. } = &mut list {
+                    props.insert("scrollEnabled".into(), json!(true));
+                }
+                let tree = NeutralUiTree {
+                    panel_id: "list".into(),
+                    instance_id: 1,
+                    revision: 1,
+                    root: list,
+                    shortcuts: Default::default(),
+                };
+                render_neutral_tree(&tree, "test", &PluginPalette::new(theme::theme(true)))
+            },
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.pointer_move(10.0, 50.0);
+        rt.frame(0.016);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(10.0, 50.0));
+        for frame in 2..60 {
+            rt.frame(f64::from(frame) * 0.016);
+        }
+        rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(10.0, 50.0));
+        for frame in 60..120 {
+            rt.frame(f64::from(frame) * 0.016);
+        }
+        let told = received.try_iter().filter_map(|command| match command {
+            crate::bridge::BridgeCommand::DispatchPluginUiEvent { payload, .. } => payload,
+            _ => None,
+        });
+        let at = |on| json!({"on": on, "x": 10.0, "y": 50.0, "localX": 0.0, "localY": 0.0});
+        assert_eq!(told.collect::<Vec<_>>(), [at(true), at(false)]);
+    }
+
+    #[test]
     fn a_pressable_reports_its_states_around_its_press() {
         let (commands, received) = std::sync::mpsc::channel();
         let mut state = State::default();
@@ -3734,7 +3824,7 @@ mod tests {
         rt.frame(0.0);
         rt.pointer_move(10.0, 18.0);
         rt.frame(0.016);
-        assert_eq!(sent(), [state(4, true)]);
+        assert_eq!(sent(), [(4, at(Some(true)))]);
         rt.pointer_down(10.0, 18.0);
         rt.frame(0.016);
         assert_eq!(sent(), [state(3, true), (2, at(Some(true)))]);
@@ -3767,7 +3857,8 @@ mod tests {
         rt.pointer_move(10.0, 90.0);
         rt.frame(0.016);
         let ended = sent();
-        assert!(ended.contains(&state(4, false)), "{ended:?}");
+        let left = json!({"on": false, "x": 10.0, "y": 5.0, "localX": 10.0, "localY": 5.0});
+        assert!(ended.contains(&(4, Some(left))), "{ended:?}");
         rt.pointer_move(10.0, 18.0);
         rt.pointer_down(10.0, 18.0);
         rt.pointer_up(10.0, 18.0);

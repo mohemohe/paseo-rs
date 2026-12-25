@@ -179,6 +179,7 @@ pub(crate) fn session_content(
         .get(&agent.id)
         .filter(|_| child.is_none() && !remote);
     let status = page.map(|page| page.status()).unwrap_or_default();
+    let chat = pane_id.filter(|id| crate::agent_chat::is_chat(*id));
     let entries = timeline_entries(state, agent, session, t, layer);
     let scroll_key = session.key(&scroll_key);
     let mut scroll = col()
@@ -193,7 +194,7 @@ pub(crate) fn session_content(
         .scroll(ScrollSpec {
             // Static scenes have no scroll input or poll hook. Start an explicitly
             // scrolled-up scene at the top; Rune owns pinning throughout live use.
-            stick_bottom: state.live_mode || !page.is_some_and(|page| page.away),
+            stick_bottom: state.live_mode || !page.is_some_and(|page| page.is_away(chat)),
         })
         .child(entries);
     if remote {
@@ -214,10 +215,16 @@ pub(crate) fn session_content(
     }
     if let Some(page) = page {
         let viewport = page.viewport.clone();
+        let chats = page.chat_viewports.clone();
         let wake = state.compose.waker.clone();
         scroll = scroll.scroll_anchor().on_scroll_offset(move |pos| {
             let next = TimelineViewport::measured(pos);
-            if (viewport.replace(next) != next || has_plugins)
+            let before = match (chat, next) {
+                (None, _) => viewport.replace(next),
+                (Some(chat), Some(next)) => chats.borrow_mut().insert(chat, next),
+                (Some(chat), None) => chats.borrow_mut().remove(&chat),
+            };
+            if (before != next || has_plugins)
                 && let Some(wake) = &wake
             {
                 wake();
@@ -322,7 +329,7 @@ pub(crate) fn session_content(
             viewport.push_child(sync_status(&session, label, t));
         }
     }
-    if page.is_some_and(|page| page.away) {
+    if page.is_some_and(|page| page.is_away(chat)) {
         viewport.push_child(
             el().key(session.key("scroll-to-bottom-button"))
                 .pin(None, None, None, Some(16.0))

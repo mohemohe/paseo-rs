@@ -5,7 +5,7 @@
 //! has left the process. The `outgoing_actions` and `plugin_events` vectors are the
 //! explicit mock boundary that later daemon integration can replace.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -2254,8 +2254,12 @@ pub(crate) struct TimelinePage {
     requested_start: Option<AgentTimelineCursor>,
     pub load: TimelineLoad,
     pub(crate) history_ready: bool,
+    /// Whether the agent's tab is scrolled up, and what it shows.
     pub away: bool,
     pub viewport: Rc<Cell<Option<TimelineViewport>>>,
+    /// The same of the plugins' chats, which scroll apart from the tab.
+    pub away_chats: BTreeSet<u64>,
+    pub chat_viewports: Rc<RefCell<BTreeMap<u64, TimelineViewport>>>,
     /// The key of the first message in the viewport, which paging in older rows holds in place.
     pub first_row: Option<String>,
     older_failed: bool,
@@ -2271,19 +2275,47 @@ pub(crate) struct TimelinePage {
 }
 
 impl TimelinePage {
-    /// `partial` is whether the newest turn still lacks its prompt.
-    fn poll_viewport(&mut self, partial: bool) -> (bool, bool) {
-        let Some(view) = self.viewport.get() else {
-            return (false, false);
-        };
-        let moved = self.away != view.away;
-        self.away = view.away;
-        let load = (view.near_top || partial)
+    /// `partial` is whether the newest turn still lacks its prompt, `tab` whether the agent's
+    /// tab is on the screen, and `chats` holds the chats that are.
+    fn poll_viewport(
+        &mut self,
+        partial: bool,
+        tab: bool,
+        chats: &crate::agent_chat::AgentChats,
+    ) -> (bool, bool) {
+        let mut views = self.chat_viewports.borrow_mut();
+        views.retain(|id, _| chats.contains(*id));
+        let away = views.iter().filter(|(_, view)| view.away);
+        let away = away.map(|(id, _)| *id).collect();
+        let mut moved = self.away_chats != away;
+        self.away_chats = away;
+        let tab = self.viewport.get().filter(|_| tab);
+        if let Some(view) = tab {
+            moved |= self.away != view.away;
+            self.away = view.away;
+        }
+        if tab.is_none() && views.is_empty() {
+            return (moved, false);
+        }
+        let near_top = tab.iter().chain(views.values()).any(|view| view.near_top);
+        drop(views);
+        let load = (near_top || partial)
             && self.jump.is_none()
             && self.status() == TimelineLoad::Idle
             && self.oldest().is_some()
             && self.older_request.is_none();
         (moved, load)
+    }
+
+    /// Whether the agent's tab, or that chat, is scrolled up.
+    pub(crate) fn is_away(&self, chat: Option<u64>) -> bool {
+        chat.map_or(self.away, |chat| self.away_chats.contains(&chat))
+    }
+
+    /// Waits for the next measurement.
+    fn forget_viewports(&self) {
+        self.viewport.set(None);
+        self.chat_viewports.borrow_mut().clear();
     }
 
     fn retired(&self, entry: &TimelineEntry) -> bool {
@@ -2294,7 +2326,7 @@ impl TimelinePage {
         if let Some(cursor) = cursor {
             self.advance_tail(cursor);
             self.has_older = true;
-            self.viewport.set(None);
+            self.forget_viewports();
         }
     }
 
@@ -2322,7 +2354,7 @@ impl TimelinePage {
             }
         }
         // Wait for a measurement of the new layout, even if the old one was underfilled.
-        self.viewport.set(None);
+        self.forget_viewports();
         true
     }
 
@@ -2393,6 +2425,11 @@ pub struct State {
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
     pub(crate) tracks: crate::tracks::Tracks,
+    /// Where the pointer last was over a plugin's control that tells of hovering, by its path:
+    /// in the window and in the control.
+    pub(crate) plugin_hover_points: BTreeMap<String, [f32; 4]>,
+    /// Where the pointer last moved over what scrolls in a plugin's view, in the window.
+    pub(crate) plugin_pointer: Option<[f32; 2]>,
     pub(crate) chats: crate::agent_chat::AgentChats,
     /// Keep closed child tabs out of directory reconciliation until explicitly reopened.
     pub(crate) closed_child_tabs: BTreeSet<String>,
@@ -3238,6 +3275,8 @@ impl Default for State {
             saved_directory: None,
             attention: Default::default(),
             tracks: Default::default(),
+            plugin_hover_points: BTreeMap::new(),
+            plugin_pointer: None,
             chats: Default::default(),
             forge_search: false,
             queue_supported: false,
@@ -3372,7 +3411,7 @@ impl State {
             page.jump = None;
             page.prompt_request = None;
             page.older_request = None;
-            page.viewport.set(None);
+            page.forget_viewports();
             if page.load == TimelineLoad::Retrying {
                 page.load = TimelineLoad::Failed;
             } else if page.load == TimelineLoad::Loading {
@@ -5645,14 +5684,14 @@ impl State {
         let in_workspace = self.page == Page::Workspace;
         let mut changed = false;
         let connected = matches!(self.connection, ConnectionStatus::Connected { .. });
-        let mut others = self.chats.agents();
+        let mut tabs = BTreeSet::new();
         if in_workspace
             && let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
             && matches!(layout.root, SplitNode::Group { .. })
         {
             for (pane, focused) in layout.panes() {
                 if !focused && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected {
-                    others.insert(id.clone());
+                    tabs.insert(id.clone());
                 }
             }
         }
@@ -5660,30 +5699,18 @@ impl State {
             && self.active_tab == ActiveTab::Agent
             && self.compose.pending_selection.is_none();
         if focused {
-            others.remove(&self.selected_agent);
+            tabs.insert(self.selected_agent.clone());
         }
-        for id in others {
-            let partial = self.completes_turn(&id);
-            let Some(page) = self.timeline_pages.get_mut(&id) else {
+        for id in self.chats.agents().union(&tabs) {
+            let partial = self.completes_turn(id);
+            let Some(page) = self.timeline_pages.get_mut(id) else {
                 continue;
             };
-            let (moved, near_top) = page.poll_viewport(partial);
+            let (moved, near_top) = page.poll_viewport(partial, tabs.contains(id), &self.chats);
             changed |= moved;
             if connected && near_top {
-                changed |= self.load_older_timeline_for(&id);
+                changed |= self.load_older_timeline_for(id);
             }
-        }
-        if !focused {
-            return changed;
-        }
-        let partial = self.completes_turn(&self.selected_agent);
-        let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
-            return changed;
-        };
-        let (moved, near_top) = page.poll_viewport(partial);
-        changed |= moved;
-        if connected && near_top {
-            changed |= self.load_older_timeline();
         }
         changed
     }
@@ -5696,6 +5723,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn load_older_timeline(&mut self) -> bool {
         self.load_older_timeline_for(&self.selected_agent.clone())
     }
@@ -5809,7 +5837,7 @@ impl State {
         page.prompt_request = None;
         page.jump = None;
         page.outline.reset();
-        page.viewport.set(None);
+        page.forget_viewports();
         self.find.history_reset(agent_id);
         if let Some(rows) = self.agent_timeline_mut(agent_id) {
             for cut in new {

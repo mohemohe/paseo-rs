@@ -17,6 +17,13 @@ use crate::state::{ActiveTab, AgentSession, ComposerDraftKey, Page, PeerLookup, 
 use crate::theme::{Theme, type_scale};
 use crate::view::{Chrome, session};
 
+/// Set in the ids of chats. Workspace panes count up from zero.
+const CHAT: u64 = 1 << 63;
+
+pub(crate) fn is_chat(id: u64) -> bool {
+    id & CHAT != 0
+}
+
 /// The surface around a chat.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -343,8 +350,7 @@ fn chat(
     let mut hasher = DefaultHasher::new();
     let tab = matches!(place, Place::Tab(_));
     (panel, steady.unwrap_or(path), tab, agent_id).hash(&mut hasher);
-    // Workspace panes count up from zero.
-    let id = hasher.finish() | 1 << 63;
+    let id = hasher.finish() | CHAT;
     let Some((workspace, agent)) = found else {
         let mut unlisted = state.chats.drawing_unlisted.borrow_mut();
         unlisted.insert(agent_id.to_owned());

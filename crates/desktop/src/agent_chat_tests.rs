@@ -217,6 +217,7 @@ fn a_chat_keeps_its_draft_as_its_tab_moves_to_a_pane() {
 #[test]
 fn a_chat_read_to_its_top_loads_older_messages() {
     let (mut rt, sent) = panel(&[json!({"agentId": "agent-review"})]);
+    let id = *rt.state.chats.shown.borrow().keys().next().unwrap();
     let viewport = crate::state::TimelineViewport {
         away: true,
         near_top: true,
@@ -231,8 +232,16 @@ fn a_chat_read_to_its_top_loads_older_messages() {
             seq: 9,
         });
         page.has_older = true;
+        // The tab, which was read to its top before, is not on the screen.
         page.viewport.set(Some(viewport));
         state.poll_agent_viewport();
+        let page = &state.timeline_pages["agent-review"];
+        assert!(page.older_request.is_none());
+        assert!(!page.is_away(None) && !page.is_away(Some(id)));
+        page.chat_viewports.borrow_mut().insert(id, viewport);
+        state.poll_agent_viewport();
+        let page = &state.timeline_pages["agent-review"];
+        assert!(!page.is_away(None) && page.is_away(Some(id)));
     });
     assert!(sent.try_iter().any(|command| matches!(
         command,
