@@ -9,7 +9,13 @@ use crate::preferences::OpenSource;
 use crate::vim::{Answer, Ask, Outcome, Place, Vim};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
 use rune::{Image, ImageCache, ImageLimits, TextEdit, Tx};
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+    rc::Rc,
+    sync::mpsc::Sender,
+};
 
 pub(crate) type Files = BTreeMap<(String, String), Model>;
 type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
@@ -150,7 +156,7 @@ const SCROLL_MARGIN_LINES: f32 = 3.0;
 /// Frames to wait for the source panel's layout before dropping a pending line scroll.
 const SCROLL_LAYOUT_RETRIES: u8 = 4;
 
-/// The source editor viewport's vertical extent, reported by the view.
+/// The source editor viewport, reported by the view.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FileViewport {
     /// Top of the scroll viewport in window points.
@@ -158,8 +164,40 @@ pub(crate) struct FileViewport {
     /// Vertical scroll offset of the source content.
     pub(crate) offset: f32,
     pub(crate) height: f32,
-    /// Its right edge in window points.
+    /// Its left and right edges in window points.
+    pub(crate) left: f32,
     pub(crate) right: f32,
+}
+
+impl FileViewport {
+    /// How many lines fit without scrolling.
+    pub(crate) fn rows(&self) -> usize {
+        let height = self.height - 2. * EDITOR_PADDING;
+        (height / crate::theme::type_scale::code().line_px()).max(1.) as usize
+    }
+
+    /// The part of the source that shows, in steps of half a viewport.
+    pub(crate) fn step(&self, offset: f32) -> usize {
+        let half = (self.rows() / 2).max(1) as f32;
+        let lines = offset.max(0.) / crate::theme::type_scale::code().line_px();
+        (lines / half) as usize
+    }
+
+    /// The lines of the step that shows and half a viewport around them. Rune paints a text as
+    /// slowly as it has spans, shown or not.
+    fn painted_lines(&self) -> Range<usize> {
+        let half = (self.rows() / 2).max(1);
+        let step = self.step(self.offset);
+        step.saturating_sub(1) * half..(step + 5) * half
+    }
+}
+
+/// Whether the lines of the file wrap: Markdown is prose (upstream `WRAPPED_EXTENSIONS`).
+pub(crate) fn wraps(path: &str) -> bool {
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    ["md", "markdown"]
+        .iter()
+        .any(|name| extension.eq_ignore_ascii_case(name))
 }
 
 /// A line link's scroll into the source viewport, consumed once it is laid out.
@@ -285,6 +323,10 @@ pub(crate) struct Model {
     pub(crate) viewport: Rc<Cell<Option<FileViewport>>>,
     /// How far the source is scrolled, also while it is hidden.
     pub(crate) source_offset: Rc<Cell<f32>>,
+    /// The text whose longest line was measured last, and how many cells that is.
+    longest: RefCell<(String, usize)>,
+    /// The text and the width whose wrapped lines were counted last, and how many rows each takes.
+    wrapped: RefCell<(String, f32, Rc<[usize]>)>,
     /// A line link's scroll target waiting for the source panel to lay out.
     scroll_target: Option<ScrollTarget>,
     /// The user edited the file since the autosave was scheduled.
@@ -348,6 +390,62 @@ impl Model {
             place: None,
             retries: 0,
         });
+    }
+
+    /// How many rows each line takes in `width`.
+    pub(crate) fn wrapped_rows(&self, width: f32) -> Rc<[usize]> {
+        let mut wrapped = self.wrapped.borrow_mut();
+        if wrapped.1 != width || wrapped.0 != self.edit.text {
+            let style = crate::theme::type_scale::code();
+            let rows = self.edit.text.split('\n').map(|line| {
+                rune::text::measure_lines(line, style, Some(width))
+                    .len()
+                    .max(1)
+            });
+            *wrapped = (self.edit.text.clone(), width, rows.collect());
+        }
+        wrapped.2.clone()
+    }
+
+    /// How wide the source is without wrapping, or a little more.
+    pub(crate) fn width(&self) -> f32 {
+        use unicode_width::UnicodeWidthStr;
+
+        let mut longest = self.longest.borrow_mut();
+        if longest.0 != self.edit.text {
+            let cells = |line: &str| {
+                let tabs = line.bytes().filter(|byte| *byte == b'\t').count();
+                let width = if line.is_ascii() {
+                    line.len()
+                } else {
+                    line.width()
+                };
+                width + 3 * tabs
+            };
+            let cells = self.edit.text.lines().map(cells).max();
+            *longest = (self.edit.text.clone(), cells.unwrap_or_default());
+        }
+        // Another font may draw some of it wider.
+        let cells = longest.1 as f32 * 1.02 + 2.;
+        cells * crate::view::terminal::cell_size().0 + 2. * EDITOR_PADDING
+    }
+
+    /// The part of the text that is painted in colour.
+    pub(crate) fn painted(&self, path: &str) -> Range<usize> {
+        let text = &self.edit.text;
+        if wraps(path) {
+            // How far down a line is depends on how the ones above it wrap.
+            return 0..text.len();
+        }
+        // Before the first layout, more than fits.
+        let viewport = self.viewport.get().filter(|viewport| viewport.height > 0.);
+        let lines = viewport.map_or(0..200, |viewport| viewport.painted_lines());
+        let mut ends = text.match_indices('\n').map(|(at, _)| at + 1);
+        let start = match lines.start.checked_sub(1) {
+            Some(before) => ends.nth(before).unwrap_or(text.len()),
+            None => 0,
+        };
+        start..ends.nth(lines.len() - 1).unwrap_or(text.len())
     }
 
     /// How many lines the source viewport shows.
@@ -937,6 +1035,17 @@ impl State {
         let viewport = file.viewport.clone();
         let viewport_key = source_viewport_key(&workspace, &path);
         let editor_key = self.file_editor_key();
+        // Lines that wrap do not scroll sideways.
+        let sideways = editor_key.strip_suffix("/input").unwrap_or_default();
+        let sideways = (!wraps(&path)).then(|| sideways.to_owned());
+        let pane = Rc::new(Cell::new(None));
+        if let Some(key) = sideways.clone() {
+            let pane = pane.clone();
+            tx.read_layout(key, move |_: &mut State, rect, tx| {
+                pane.set(rect);
+                tx.live_only();
+            });
+        }
         tx.text_line(editor_key, byte, move |state: &mut State, line, tx| {
             let Some(file) = state.files.get_mut(&key) else {
                 return;
@@ -957,19 +1066,37 @@ impl State {
                 return;
             };
             file.scroll_target = None;
+            let [x, y, ..] = line.rect;
+            // Where what is revealed starts and ends in its row.
+            let (start, end) = file.edit.range();
+            let (from, to) = if start == byte {
+                (byte, end)
+            } else {
+                (byte, byte)
+            };
+            let row = file.edit.text.get(line.start..).unwrap_or_default();
+            let row = row.lines().next().unwrap_or_default();
+            let place = |at: usize| {
+                let before = row.get(..at - line.start).unwrap_or(row);
+                if before.is_empty() {
+                    return x;
+                }
+                x + rune::text::measure(before, &[], crate::theme::type_scale::code(), None).0
+            };
+            let (left, mut right) = (place(from), place(to));
+            if let (Some(key), Some([pane_left, _, width, _])) = (sideways, pane.get()) {
+                let by = sideways_into_view(pane_left, width, left, right);
+                if by != 0. {
+                    tx.scroll_to_x(key, (pane_left + EDITOR_PADDING - x + by).max(0.));
+                    right -= by;
+                }
+            }
             let offset = match target.place {
                 Some(place) => Some(placed_offset(viewport, line.rect, place)),
                 None if state.file_find.open_for(&key) => {
                     // Clear of the widget, which goes to the other side where it cannot be.
                     let find = &mut state.file_find;
                     let covered = find.clearance();
-                    let [x, y, ..] = line.rect;
-                    let row = file.edit.text.get(line.start..file.edit.range().1);
-                    let cells = row.map_or(0, |row| {
-                        let row = row.lines().next().unwrap_or_default();
-                        unicode_width::UnicodeWidthStr::width(row)
-                    });
-                    let right = x + cells as f32 * crate::view::terminal::cell_size().0;
                     let inset = crate::file_find::INSET;
                     let beside = viewport.right - inset - crate::view::pane_find::WIDTH;
                     let above = y - viewport.top + viewport.offset;
@@ -1017,6 +1144,23 @@ impl State {
             self.ask_for_vim(key.clone(), ask, tx);
         }
         outcome.consumed
+    }
+
+    /// The editor changed the text of the file `key`.
+    pub(crate) fn file_typed(&mut self, key: &(String, String), tx: &mut Tx) {
+        let vim = self.settings.vim_keybindings;
+        if let Some(file) = self.files.get_mut(key) {
+            if vim {
+                let (locked, lines) = (file.locked(), file.visible_lines());
+                let taken = file.vim.typed(&mut self.vim, &mut file.edit, locked, lines);
+                if let Some(outcome) = taken {
+                    self.finish_vim(key, outcome, tx);
+                    return;
+                }
+            }
+            file.edited = true;
+        }
+        self.publish_unsaved();
     }
 
     fn answer_vim(&mut self, key: &(String, String), answer: Answer, tx: &mut Tx) {
@@ -1119,8 +1263,8 @@ impl State {
                 && !(self.explorer_open && self.explorer_sheet().is_some()))
             .then_some(layout.focused_pane_id)
         });
-        // The input field is keyed `input` inside the `file-editor` wrapper.
-        crate::view::pane_key(pane_id, "file-editor/input")
+        // The input field is keyed `input` inside the code beside the line numbers.
+        crate::view::pane_key(pane_id, "file-editor/file-code/input")
     }
 
     pub(super) fn poll_files(&mut self) -> bool {
@@ -1361,6 +1505,17 @@ fn scroll_offset_for_line(viewport: FileViewport, line_rect: [f32; 4]) -> Option
     };
     let content_y = line_rect[1] - viewport.top + viewport.offset;
     Some((content_y - SCROLL_MARGIN_LINES * line_height).max(0.0))
+}
+
+/// How far to scroll the pane sideways to show what is between `left` and `right`, or at least
+/// where it starts.
+fn sideways_into_view(pane: f32, width: f32, left: f32, right: f32) -> f32 {
+    let (first, last) = (pane + EDITOR_PADDING, pane + width - EDITOR_PADDING);
+    if left < first {
+        left - first
+    } else {
+        (right - last).max(0.).min(left - first)
+    }
 }
 
 /// How many rows down from the one at `from` is the first in the viewport scrolled to `offset`.
@@ -1987,7 +2142,8 @@ mod tests {
         assert_eq!(status(&rt).0, "1 / 111");
         assert!(!rt.state.file_find.bottom);
         press(&mut rt, Key::Escape, false);
-        let left = rt.text_line("file-editor/input", 0).unwrap().rect[0];
+        let field = "file-editor/file-code/input";
+        let left = rt.text_line(field, 0).unwrap().rect[0];
         let cell = crate::view::terminal::cell_size().0;
         let before = ((viewport.right - left) / cell) as usize - 12;
         let long = format!("{} end\n{lines}", "a".repeat(before));
@@ -2000,6 +2156,163 @@ mod tests {
         press(&mut rt, Key::Command('f'), false);
         assert_eq!(status(&rt).0, "1 / 1");
         assert!(rt.state.file_find.bottom);
+    }
+
+    #[test]
+    fn keys_indent_the_source_and_a_match_far_right_scrolls_into_view() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        for vim in [false, true] {
+            let mut s = State::default();
+            crate::scenes::explorer_files(&mut s);
+            crate::state::update_settings(&mut s, |s| s.vim_keybindings = vim);
+            let (tx, rx) = channel();
+            s.bridge_commands = Some(tx);
+            s.live_mode = true;
+            let spec = crate::spec();
+            let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+            rt.on_key = spec.on_key;
+            rt.poll = spec.poll;
+            rt.frame(0.);
+            rt.click("explorer-row-src/main.rs");
+            let open = request(&rx);
+            rt.update(|s, _| content(s, &open, "fn main()"));
+            rt.frame(0.);
+            rt.click("file-editor");
+            let mut now = 2.;
+            let mut press = |rt: &mut Runtime<State>, key: Key, shift: bool| {
+                let mods = Mods {
+                    shift,
+                    ..Default::default()
+                };
+                rt.key(KeyEvent { key, mods });
+                for _ in 0..3 {
+                    now += 0.02;
+                    rt.frame(now);
+                }
+            };
+            let text = |rt: &Runtime<State>| rt.state.file_tab(PATH).unwrap().edit.text.clone();
+            if vim {
+                press(&mut rt, Key::Text("A".into()), true);
+            } else {
+                press(&mut rt, Key::End, false);
+            }
+            for key in [" ", "{", "\n", "a", ":", "\n", "b", "\n", "}"] {
+                let key = match key {
+                    "\n" => Key::Enter,
+                    key => Key::Text(key.into()),
+                };
+                press(&mut rt, key, false);
+            }
+            assert_eq!(text(&rt), "fn main() {\n  a:\n  b\n}", "{vim}");
+            press(&mut rt, Key::Tab, false);
+            assert_eq!(text(&rt), "fn main() {\n  a:\n  b\n  }", "{vim}");
+            press(&mut rt, Key::Tab, true);
+            assert_eq!(text(&rt), "fn main() {\n  a:\n  b\n}", "{vim}");
+            assert!(rt.state.file_tab(PATH).unwrap().dirty());
+            if vim {
+                press(&mut rt, Key::Escape, false);
+                assert!(!rt.state.file_tab(PATH).unwrap().vim.inserts());
+                // A macro indents as it did when it was recorded.
+                for key in "qaA{\nx\u{1b}q@a".chars() {
+                    let key = match key {
+                        '\n' => Key::Enter,
+                        '\u{1b}' => Key::Escape,
+                        key => Key::Text(key.into()),
+                    };
+                    press(&mut rt, key, false);
+                }
+                let played = "fn main() {\n  a:\n  b\n}{\n  x{\n    x";
+                assert_eq!(text(&rt), played);
+                // So does what went after the caret, when a command is repeated.
+                for key in "ggdGif({},{})\u{1b}hi\nx\u{1b}k0f}.".chars() {
+                    let key = match key {
+                        '\n' => Key::Enter,
+                        '\u{1b}' => Key::Escape,
+                        key => Key::Text(key.into()),
+                    };
+                    press(&mut rt, key, false);
+                }
+                assert_eq!(text(&rt), "f({\n  x\n},{\n  x\n})");
+                continue;
+            }
+            rt.update(|s, _| {
+                let file = s.files.values_mut().next().unwrap();
+                let len = file.edit.text.len();
+                file.edit.set_selection(0, len);
+            });
+            press(&mut rt, Key::Tab, false);
+            assert_eq!(text(&rt), "  fn main() {\n    a:\n    b\n  }");
+            // A match far to the right scrolls into view, and back.
+            let long = format!("one\n\t{} two\n", "x".repeat(400));
+            rt.update(|s, _| {
+                let file = s.files.values_mut().next().unwrap();
+                file.edit.set_selection(0, file.edit.text.len());
+                file.edit.insert(&long);
+                file.edit.set_caret(0);
+                s.file_find.input = rune::TextEdit::new("two");
+            });
+            press(&mut rt, Key::Function(1), false);
+            let field = "file-editor/file-code/input";
+            let x = |rt: &Runtime<State>| rt.text_line(field, 0).unwrap().rect[0];
+            let first = x(&rt);
+            rt.update(|s, tx| {
+                assert!(s.open_file_find(tx));
+                s.step_file_find(false, tx);
+            });
+            press(&mut rt, Key::Function(1), false);
+            let cell = crate::view::terminal::cell_size().0;
+            let right = rt
+                .state
+                .file_tab(PATH)
+                .unwrap()
+                .viewport
+                .get()
+                .unwrap()
+                .right;
+            let end = x(&rt) + 408. * cell;
+            assert!((end - (right - EDITOR_PADDING)).abs() < 2., "{end} {right}");
+            rt.update(|s, tx| {
+                s.file_find.input = rune::TextEdit::new("one");
+                s.step_file_find(false, tx);
+            });
+            press(&mut rt, Key::Function(1), false);
+            assert_eq!(x(&rt), first);
+        }
+    }
+
+    #[test]
+    fn line_numbers_follow_the_rows_and_wrapping_is_for_prose() {
+        use rune::{Env, Runtime};
+
+        for (path, wrapped) in [("docs/a.md", true), ("src/a.rs", false)] {
+            let mut s = State::default();
+            crate::scenes::explorer_files(&mut s);
+            let spec = crate::spec();
+            let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+            rt.frame(0.);
+            let long = "a word and 日本語 ".repeat(40);
+            let text = format!("{long}\n\n").repeat(60);
+            rt.update(move |state, _| {
+                state.open_file_tab(path);
+                crate::scenes::load_file(state, path, &text);
+                state.show_file_source(path, true);
+            });
+            for frame in 1..5 {
+                rt.frame(frame as f64);
+            }
+            let height = |rt: &Runtime<State>, path: &str| {
+                let elements = rt.elements();
+                let mut found = elements
+                    .iter()
+                    .filter(|element| element.path.ends_with(path));
+                found.next().unwrap().rect[3]
+            };
+            let lines = height(&rt, "file-lines/#0");
+            let line = crate::theme::type_scale::code().line_px();
+            assert_eq!(lines, height(&rt, "file-code/#0/input"));
+            assert_eq!(lines > 121. * line, wrapped, "{lines}");
+        }
     }
 
     #[test]
@@ -2121,12 +2434,26 @@ mod tests {
         assert_eq!(file(&rt).1, 151);
         assert!((offset(&rt).0 - scrolled - line).abs() < 1.5);
         // A row of a line that wraps.
+        const PROSE: &str = "docs/a.md";
+        let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        rt.update(move |state, _| {
+            state.open_file_tab(PROSE);
+            crate::scenes::load_file(state, PROSE, &lines);
+            state.show_file_source(PROSE, true);
+        });
+        rt.frame(21.);
+        rt.frame(21.1);
+        rt.click("file-editor");
+        let file = |rt: &Runtime<State>| {
+            let file = rt.state.file_tab(PROSE).unwrap();
+            ((), file.position(file.vim.caret(&file.edit)).0)
+        };
         let long = "word ".repeat(200);
         keys(&mut rt, "ggO");
         rt.paste(&long);
         keys(&mut rt, "\u{1b}0lgj");
         let caret = |rt: &Runtime<State>| {
-            let file = rt.state.file_tab(PATH).unwrap();
+            let file = rt.state.file_tab(PROSE).unwrap();
             file.vim.caret(&file.edit)
         };
         assert_eq!(file(&rt).1, 1);
@@ -2155,7 +2482,7 @@ mod tests {
         assert!(rt.find("file-vim-notice").is_some());
         keys(&mut rt, ":s/word/x/c\n");
         let asks = crate::vim::Notice::Replace("x".into());
-        let file_tab = rt.state.file_tab(PATH).unwrap();
+        let file_tab = rt.state.file_tab(PROSE).unwrap();
         assert_eq!(file_tab.vim.notice(), Some(&asks));
         assert!(rt.find("file-vim-notice").is_some());
         keys(&mut rt, "nqa");
@@ -2467,6 +2794,7 @@ mod tests {
             top: 40.0,
             offset: 0.0,
             height: 300.0,
+            left: 0.,
             right: 0.,
         };
         // Soft wrapping pushed line 120 far below its fixed-height estimate.
@@ -2508,6 +2836,7 @@ mod tests {
                 top: 40.0,
                 offset: 2000.0,
                 height: 400.0,
+                left: 0.,
                 right: 0.,
             }));
         state.active_tab = ActiveTab::Agent;

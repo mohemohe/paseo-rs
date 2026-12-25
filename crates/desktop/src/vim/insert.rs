@@ -211,6 +211,7 @@ impl Vim {
             span: None,
             typed: String::new(),
             deleted: 0,
+            after: String::new(),
         });
         self.before = None;
         self.insert_mode(edit, 1, false);

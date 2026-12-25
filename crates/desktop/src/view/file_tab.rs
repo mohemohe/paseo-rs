@@ -1,11 +1,11 @@
 //! The source panel for an open workspace file.
 use crate::i18n::{Lang, tr, trf};
 use crate::{
-    State, file_find,
+    State, code_keys, file_find,
     file_panels::{Preview, directory, preview_viewport_key},
     icons,
     plugin_view::{PluginPalette, panel_error, render_panel_tree},
-    state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key},
+    state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key, wraps},
     theme::{Theme, metrics, type_scale},
     view::{
         ScrollBarExt, action_button,
@@ -17,8 +17,11 @@ use crate::{
 use rune::{
     Color, El, KeyEvent, ScrollSpec, SelectionStyle, Span, SurfaceFit, col, el, icon, row, text,
 };
-use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics};
-use std::{borrow::Cow, ops::Range};
+use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics, syntax};
+use std::{borrow::Cow, fmt::Write as _, ops::Range};
+
+/// Padding beside the line numbers.
+const GUTTER_PADDING: f32 = 10.;
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
@@ -115,13 +118,13 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         }
         _ => {}
     }
+    let theme = crate::theme::preview_syntax(t, kit);
     let mut kit = kit.clone();
     kit.metrics.text_area = Some(TextAreaMetrics {
         style: type_scale::code(),
         padding: EDITOR_PADDING,
     });
     let key = (state.selected_workspace.clone(), path.to_owned());
-    let edited = key.clone();
     let find_key = key.clone();
     let read_only = file.locked();
     let mut edit = Cow::Borrowed(&file.edit);
@@ -131,40 +134,81 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         // Only what is drawn selects the character under the cursor.
         edit.to_mut().set_selection(block.end, block.start);
     }
+    let viewport = file.viewport.get().unwrap_or_default();
+    let line_count = file.extent().1;
+    let digits = "0".repeat(line_count.to_string().len().max(2));
+    let gutter = rune::text::advance(&digits, type_scale::code()) + 2. * GUTTER_PADDING + 1.;
+    let pane = (viewport.right - viewport.left - gutter).max(0.);
+    // Before the first layout, prose takes all there is.
+    let width = if wraps(path) {
+        (pane > 0.).then_some(pane)
+    } else {
+        Some(file.width().max(pane))
+    };
+    let edited = key.clone();
+    let typed = key.clone();
     let mut input = TextArea::new(&edit)
         .plain()
         .label(path.to_owned())
-        .width(None)
+        .width(width)
+        .rows(viewport.rows())
         .spellcheck(false)
+        .line_home_end(true)
         .return_inserts_newline(true)
         .read_only(read_only)
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
-        .on_change(move |s: &mut State, tx| {
-            if let Some(file) = s.files.get_mut(&edited) {
-                if vim {
-                    let lines = file.visible_lines();
-                    let taken = file.vim.typed(&mut s.vim, &mut file.edit, read_only, lines);
-                    if let Some(outcome) = taken {
-                        s.finish_vim(&edited, outcome, tx);
-                        return;
-                    }
-                }
-                file.edited = true;
-            }
-            s.publish_unsaved();
-        });
-    if vim {
-        let key = (state.selected_workspace.clone(), path.to_owned());
-        input = input.on_key(move |s: &mut State, event: &KeyEvent, tx| {
-            let Some(file) = s.files.get_mut(&key) else {
+        .on_change(move |s: &mut State, tx| s.file_typed(&edited, tx))
+        .on_key(move |s: &mut State, event: &KeyEvent, tx| {
+            let Some(file) = s.files.get_mut(&typed) else {
                 return false;
             };
-            let lines = file.visible_lines();
-            let outcome = file
-                .vim
-                .key(&mut s.vim, &mut file.edit, event, read_only, lines);
-            s.finish_vim(&key, outcome, tx)
+            let mut indents = !read_only;
+            let language = code_keys::language(&typed.1);
+            if vim {
+                file.vim.language = language;
+                let lines = file.visible_lines();
+                let outcome = file
+                    .vim
+                    .key(&mut s.vim, &mut file.edit, event, read_only, lines);
+                if s.finish_vim(&typed, outcome, tx) {
+                    return true;
+                }
+                indents &= s.files[&typed].vim.inserts();
+            }
+            let Some(file) = s.files.get_mut(&typed).filter(|_| indents) else {
+                return false;
+            };
+            let Some(after) = code_keys::indent(&mut file.edit, language, event, vim) else {
+                return false;
+            };
+            if vim {
+                file.vim.indented(&file.edit, after);
+            }
+            s.file_typed(&typed, tx);
+            true
         });
+    let painted = file.painted(path);
+    let language = code_keys::language(path);
+    let colours = syntax::highlight(language, &file.edit.text);
+    let first = colours.partition_point(|(range, _)| range.end <= painted.start);
+    let last = colours.partition_point(|(range, _)| range.start < painted.end);
+    let mut spans = theme.spans(&colours[first..last.max(first)], 0);
+    let shows = |range: &Range<usize>| range.end > painted.start && range.start < painted.end;
+    let caret = block.as_ref().map_or(file.edit.focus, |block| block.start);
+    // The bracket before the caret comes first, but the cursor of Vim is on one.
+    let near = [
+        caret.checked_sub(1).filter(|_| block.is_none()),
+        Some(caret),
+    ];
+    let near = near.into_iter().flatten();
+    let brackets = near
+        .filter(|_| file.edit.anchor == file.edit.focus)
+        .find_map(|at| code_keys::brackets(&file.edit.text, language, at));
+    if let Some((open, close)) = brackets {
+        let color = t.accent.alpha(0.3);
+        spans.extend([open, close].map(|at| Span::new(at, at + 1).bg(color, 0.)));
+    }
+    if vim {
         let key = (state.selected_workspace.clone(), path.to_owned());
         input = input.on_input_paste(move |s: &mut State, content, _| {
             let file = s.files.get_mut(&key);
@@ -174,7 +218,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             Span::new(found.start, found.end).bg(t.status_warning.alpha(0.35), 0.)
         };
         let found = file.vim.matches(&state.vim, &file.edit.text);
-        input = input.spans(found.into_iter().map(mark).collect::<Vec<_>>());
+        spans.extend(found.into_iter().filter(shows).map(mark));
     }
     if state.file_find.open_for(&find_key) {
         let (start, end) = file.edit.range();
@@ -184,7 +228,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             Span::new(found.start, found.end).bg(t.accent.alpha(alpha), 0.)
         };
         let found = state.file_find.matches(&file.edit.text);
-        input = input.spans(found.into_iter().map(mark).collect::<Vec<_>>());
+        spans.extend(found.into_iter().filter(shows).map(mark));
     }
     if block.is_some() {
         let cursor = SelectionStyle::new(t.foreground)
@@ -192,7 +236,31 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             .inactive(t.surface4, None);
         input = input.selection_style(cursor);
     }
-    let input = input.build(&kit).key(pane_key(id, "file-editor"));
+    let scrolled = file.viewport.clone();
+    let step = move |y: Option<f32>| {
+        let viewport = scrolled.get().unwrap_or_default();
+        viewport.step(y.map_or(viewport.offset, |y| viewport.top - y))
+    };
+    let shown = step(None);
+    let prose = width.filter(|_| wraps(path));
+    let rows = prose.map(|width| file.wrapped_rows(width - 2. * EDITOR_PADDING));
+    let active = file.edit.line_of_byte(caret);
+    let numbers = line_numbers(line_count, rows.as_deref(), active, t).w(gutter);
+    let mut code = col().key("file-code").grow(1.).shrink().min_w(0.);
+    if !wraps(path) {
+        code = code.scroll_x();
+    }
+    let input = row()
+        .key(pane_key(id, "file-editor"))
+        .w_full()
+        .child(numbers)
+        .child(code.child(input.spans(spans).build(&kit)))
+        .on_layout_tx(move |_: &mut State, rect: [f32; 4], tx| {
+            // What is painted follows the scrolling.
+            if step(Some(rect[1])) == shown {
+                tx.live_only();
+            }
+        });
     let viewport = file.viewport.clone();
     let layout_viewport = file.viewport.clone();
     let key = source_viewport_key(&state.selected_workspace, path);
@@ -213,11 +281,16 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .scroll(ScrollSpec::default())
         .on_layout_tx(move |_: &mut State, rect: [f32; 4], tx| {
             let mut current = layout_viewport.get().unwrap_or_default();
+            let size = (current.rows(), current.right - current.left);
             current.top = rect[1];
             current.height = rect[3];
+            current.left = rect[0];
             current.right = rect[0] + rect[2];
             layout_viewport.set(Some(current));
-            tx.live_only();
+            // The editor fills it.
+            if (current.rows(), rect[2]) == size {
+                tx.live_only();
+            }
         })
         .on_scroll_offset(move |pos| {
             let mut current = viewport.get().unwrap_or_default();
@@ -230,11 +303,42 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .with_scroll_bar(t);
     // The widget floats over the source.
     let mut over = col().grow(1.).shrink().min_h(0.).w_full().child(source);
-    let active = pane_key(id, "file-editor/input") == state.file_editor_key();
+    let active = pane_key(id, "file-editor/file-code/input") == state.file_editor_key();
     if active && state.file_find.open_for(&find_key) {
         over.push_child(find_panel(state, file, lang, t));
     }
     body.child(over)
+}
+
+/// The number of each line, at the first of the rows it takes.
+fn line_numbers(count: usize, rows: Option<&[usize]>, active: usize, t: &Theme) -> El {
+    let digits = count.to_string().len().max(2);
+    let mut numbers = String::with_capacity(count * (digits + 1));
+    let mut shown = 0..0;
+    for line in 0..count {
+        if line > 0 {
+            let rows = rows.and_then(|rows| rows.get(line - 1));
+            numbers.extend(std::iter::repeat_n('\n', rows.copied().unwrap_or(1)));
+        }
+        let start = numbers.len();
+        let _ = write!(numbers, "{:>digits$}", line + 1);
+        if line == active {
+            shown = start..numbers.len();
+        }
+    }
+    col()
+        .key("file-lines")
+        .self_stretch()
+        .py(EDITOR_PADDING)
+        .px(GUTTER_PADDING)
+        .border_sides([0., 1., 0., 0.], t.border)
+        .a11y_hidden()
+        .child(
+            text(numbers)
+                .font(type_scale::code())
+                .color(t.foreground_muted)
+                .spans(vec![Span::new(shown.start, shown.end).color(t.foreground)]),
+        )
 }
 
 fn find_panel(state: &State, file: &Model, lang: Lang, t: &Theme) -> El {

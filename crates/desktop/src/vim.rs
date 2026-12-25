@@ -435,6 +435,8 @@ struct Repeat {
     /// before it.
     typed: String,
     deleted: usize,
+    /// What went after the caret as it was typed.
+    after: String,
 }
 
 /// Where typing goes on after the command that follows `Ctrl-o`.
@@ -465,12 +467,16 @@ struct Insert {
     before: (String, usize, usize),
     /// The line began with a copied indentation.
     indented: bool,
+    /// What went after the caret as it was typed: the rest of a pair of brackets that was split.
+    after: String,
     /// The other rows of a block: how much text follows them, and the spaces they lack.
     rows: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Vim {
+    /// The language of the file, which says how a macro indents.
+    pub(crate) language: Option<&'static str>,
     mode: Mode,
     /// The visual selection's first character and the one under the cursor.
     anchor: usize,
@@ -1323,6 +1329,11 @@ impl Vim {
         }
     }
 
+    /// Whether what is typed goes into the text without taking the place of any.
+    pub(crate) fn inserts(&self) -> bool {
+        self.mode == Mode::Insert && !self.over
+    }
+
     /// The search pattern being typed, with its `/` or `?`, or the command with its `:`.
     pub(crate) fn prompt(&self) -> Option<&str> {
         self.prompt.map(|at| &self.keys[at..])
@@ -1463,6 +1474,7 @@ impl Vim {
             count,
             before: self.before.take().unwrap_or_else(|| self.before(edit)),
             indented,
+            after: String::new(),
             rows: Vec::new(),
         });
     }
@@ -1503,6 +1515,7 @@ impl Vim {
             insert.head = edit.text[line_start(&edit.text, start)..start].to_owned();
             insert.count = 1;
             insert.indented = false;
+            insert.after.clear();
             insert.rows.clear();
             self.replaced.clear();
             self.repeat = Some(Repeat {
@@ -1512,7 +1525,17 @@ impl Vim {
                 span: None,
                 typed: String::new(),
                 deleted: 0,
+                after: String::new(),
             });
+        }
+    }
+
+    /// The editor indented what was typed, and put `after` bytes after the caret.
+    pub(crate) fn indented(&mut self, edit: &TextEdit, after: usize) {
+        if let Some(insert) = &mut self.insert {
+            let at = edit.focus;
+            insert.after.insert_str(0, &edit.text[at..at + after]);
+            insert.tail = edit.text.len() - at;
         }
     }
 
@@ -1557,6 +1580,7 @@ impl Vim {
             if let Some(repeat) = &mut self.repeat {
                 repeat.typed = typed;
                 repeat.deleted = deleted;
+                repeat.after = insert.after;
             }
             join_steps(edit, &insert.before);
         }
@@ -1677,8 +1701,15 @@ impl Vim {
             self.show(edit);
             return outcome;
         }
-        let Some(key) = input(event) else {
-            return outcome;
+        let mods = event.mods;
+        let indents = event.key == Key::Tab
+            && self.mode == Mode::Insert
+            && !(mods.cmd || mods.ctrl || mods.alt || mods.logo);
+        let key = match input(event) {
+            _ if indents && mods.shift => CTRL_D,
+            _ if indents => CTRL_T,
+            Some(key) => key,
+            None => return outcome,
         };
         if self.mode == Mode::Insert {
             if let Some(outcome) = self.insert_key(memory, edit, key) {
@@ -1729,6 +1760,7 @@ impl Vim {
             span: None,
             typed: String::new(),
             deleted: 0,
+            after: String::new(),
         });
         self.insert_mode(edit, 1, false);
         false
@@ -2108,6 +2140,13 @@ impl Vim {
                 }
                 if read_only {
                     edit.key_in_read_only(event, None);
+                } else if let Some(after) = self
+                    .inserts()
+                    .then(|| crate::code_keys::indent(edit, self.language, event, true))
+                    .flatten()
+                {
+                    // As it did when it was recorded.
+                    self.indented(edit, after);
                 } else {
                     edit.key(event, None);
                 }
@@ -2157,6 +2196,7 @@ impl Vim {
                 span: self.span(&edit.text),
                 typed: String::new(),
                 deleted: 0,
+                after: String::new(),
             });
         }
         self.execute(memory, edit, count, command, page)
@@ -2239,6 +2279,14 @@ impl Vim {
                 edit.insert(&repeat.typed);
                 self.type_over(edit, &repeat.typed);
                 edited = true;
+            }
+            if !repeat.after.is_empty() {
+                let at = edit.focus;
+                edit.insert(&repeat.after);
+                edit.set_caret(at);
+                if let Some(insert) = &mut self.insert {
+                    insert.tail += repeat.after.len();
+                }
             }
             edited |= self.leave_insert(edit);
         }
