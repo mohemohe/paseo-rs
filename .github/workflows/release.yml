@@ -422,12 +422,12 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
-            - macOS (Apple Silicon): `Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg` を開き、`Paseo.rs.app` を Applications にドラッグしてください（署名・公証済み、`Contents/MacOS/paseo-rs` CLI 同梱）。
-            - macOS (Intel): `Paseo.rs-${{ needs.prepare.outputs.version }}-macos-x86_64.dmg` を使ってください。インストール方法は Apple Silicon 版と同じです。
-            - Linux (x86_64): `Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz` を展開し、`paseo-desktop` または `paseo-rs` を実行してください（未署名、`paseo-plugin-host` 同梱）。
-            - Windows (x86_64): `Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` を展開し、`paseo-desktop.exe` または `paseo-rs.exe` を実行してください（未署名、`paseo-plugin-host.exe` 同梱）。
+            - macOS (Apple Silicon): Open `Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg` and drag `Paseo.rs.app` to Applications (signed and notarized; includes the `Contents/MacOS/paseo-rs` CLI).
+            - macOS (Intel): Use `Paseo.rs-${{ needs.prepare.outputs.version }}-macos-x86_64.dmg`. The installation steps are the same as for Apple Silicon.
+            - Linux (x86_64): Extract `Paseo.rs-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz` and run `paseo-desktop` or `paseo-rs` (unsigned; includes `paseo-plugin-host`).
+            - Windows (x86_64): Extract `Paseo.rs-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` and run `paseo-desktop.exe` or `paseo-rs.exe` (unsigned; includes `paseo-plugin-host.exe`).
 
-            ダウンロードしたファイルの SHA-256 は `SHA256SUMS.txt` で確認できます。
+            You can verify the SHA-256 checksums of the downloaded files with `SHA256SUMS.txt`.
           fail_on_unmatched_files: true
           files: |
             artifacts/Paseo.rs-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
