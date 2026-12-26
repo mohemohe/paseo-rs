@@ -202,6 +202,7 @@ fn paging_older_rows_into_a_long_timeline_holds_the_reader() {
 #[test]
 fn an_opened_run_of_thousands_of_calls_builds_the_ones_in_sight() {
     let mut rt = long_runtime(10);
+    rt.state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseToolCalls;
     with_timeline(&mut rt, |rows| {
         rows.extend((11..3000).map(|seq| TimelineEntry {
             id: format!("call-{seq}"),

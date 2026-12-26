@@ -27,10 +27,10 @@ fn manual_workspace_drag_and_number_badges() {
     let mut state = State::default();
     state.set_sidebar_sort(Sort::Manual);
     let mut rt = runtime(state);
-    rt.state.sidebar_numbers = true;
+    rt.update(|state, _| state.sidebar_numbers = true);
     rt.frame(0.016);
     assert!(rt.find("workspace-ws-paseo-shortcut").is_some());
-    rt.state.sidebar_numbers = false;
+    rt.update(|state, _| state.sidebar_numbers = false);
     rt.frame(0.016);
     drag_sidebar(&mut rt, "workspace-ws-plugins", "workspace-ws-paseo", true);
     let order = crate::shortcuts::sidebar_workspace_order(&rt.state);
@@ -201,6 +201,7 @@ fn sidebar_display_choices_control_independent_row_details() {
     settings.sidebar_row_items.project = true;
     settings.sidebar_row_items.change_request = false;
     settings.sidebar_checks_display = SidebarChecksDisplay::Icon;
+    rt.invalidate();
     rt.frame(0.016);
     for key in [
         "workspace-ws-paseo-branch",
@@ -448,7 +449,9 @@ fn service_status_follows_preferences_and_prioritizes_unhealthy() {
             .and_then(|(_, node)| node.label().map(str::to_owned))
     };
     assert!(label(&mut rt).unwrap().contains("api"));
-    rt.state.setup.scripts.get_mut("ws-paseo").unwrap().pop();
+    rt.update(|state, _| {
+        state.setup.scripts.get_mut("ws-paseo").unwrap().pop();
+    });
     rt.frame(0.);
     assert!(label(&mut rt).unwrap().contains("web"));
     crate::state::update_settings(&mut rt.state, |settings| {

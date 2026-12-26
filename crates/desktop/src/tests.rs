@@ -5118,7 +5118,7 @@ mod script_replay {
 #[test]
 fn a_collapsed_turn_folds_its_work_and_ends_in_a_footer() {
     let mut state = State::default();
-    // By default only the runs of tool calls fold.
+    // By default nothing folds.
     state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseTurns;
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -7460,6 +7460,7 @@ fn find_reveals_intermediate_replies_and_thinking_inside_completed_turns() {
 fn timeline_jump_expands_reasoning_inside_folded_work() {
     let mut state = live_agent_state();
     state.settings.auto_expand_reasoning = false;
+    state.settings.turn_display_mode = crate::preferences::TurnDisplayMode::CollapseToolCalls;
     let mut rows = daemon_rows("a", 1..=2);
     rows[0].kind = TimelineKind::Tool;
     rows[1].kind = TimelineKind::Reasoning;
