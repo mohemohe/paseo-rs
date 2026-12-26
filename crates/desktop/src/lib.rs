@@ -168,8 +168,23 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 /// Hiragino Sans (W0-W9) and CSS weight matching takes W4 for 400, a step heavier than upstream.
 /// ProN ships only W3 and W6, so the same matching picks W3 up to 500 and W6 above, as
 /// upstream's text does. Where the family is absent (Linux, Windows) the stack skips it and
-/// Japanese text keeps the platform's fallback.
+/// Japanese text keeps the platform's fallback for its language (`state::apply_language`).
 pub const SANS_FAMILIES: &str = "Inter, Hiragino Kaku Gothic ProN";
+
+/// The sans stack for Japanese text on Windows. `system-ui` is Yu Gothic UI there, but Rune's
+/// fallback prefers Yu Gothic, the document face with full-width kana in the same font files.
+const WINDOWS_JAPANESE_SANS_FAMILIES: &str = "Inter, Yu Gothic UI";
+
+/// The sans stack for text in `language`. Only Japanese names a Windows family, so Chinese and
+/// Korean text keep their own fallback fonts.
+fn sans_families(windows: bool, language: Option<&str>) -> &'static str {
+    let japanese = language.is_some_and(|tag| tag == "ja" || tag.starts_with("ja-"));
+    if windows && japanese {
+        WINDOWS_JAPANESE_SANS_FAMILIES
+    } else {
+        SANS_FAMILIES
+    }
+}
 
 /// Builds the application specification, including deterministic headless scenes.
 pub fn spec() -> AppSpec<State> {
@@ -202,6 +217,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let file_images = state.poll_file_images();
     let file_scroll = state.poll_file_scroll(tx);
     let file_saved = state.poll_autosave(seconds, tx);
+    let fonts_changed = view::poll_fonts(state, tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -210,6 +226,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || badges_changed
         || file_scroll
         || file_saved
+        || fonts_changed
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {

@@ -75,6 +75,20 @@ fn primary_subtag(tag: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The BCP 47 tag that picks the CJK font and glyph forms of Han text, for
+/// `rune::text::set_language`. Without one, Rune draws text made only of Han characters in a
+/// Simplified Chinese font. An English interface still shows CJK content, so it takes the first
+/// CJK language among the `system` ones, as Chromium does for upstream.
+pub(crate) fn text_language(lang: Lang, system: &[String]) -> Option<String> {
+    match lang {
+        Lang::Ja => Some("ja".to_owned()),
+        Lang::En => system
+            .iter()
+            .find(|tag| matches!(primary_subtag(tag).as_str(), "ja" | "ko" | "zh"))
+            .cloned(),
+    }
+}
+
 pub fn tr(lang: Lang, ja: &str) -> &str {
     if lang == Lang::En
         && let Ok(i) = EN.binary_search_by_key(&ja, |&(key, _)| key)
@@ -2193,6 +2207,27 @@ mod tests {
         first.set(Lang::Ja);
         assert_eq!(worker.get(), Lang::Ja);
         assert_eq!(second.get(), Lang::En);
+    }
+
+    #[test]
+    fn text_language_follows_the_interface_then_the_system() {
+        let system = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
+        let chinese_first = system(&["en-US", "zh-Hans-CN", "ja-JP"]);
+        assert_eq!(
+            text_language(Lang::Ja, &chinese_first).as_deref(),
+            Some("ja")
+        );
+        assert_eq!(
+            text_language(Lang::En, &chinese_first).as_deref(),
+            Some("zh-Hans-CN")
+        );
+        assert_eq!(
+            text_language(Lang::En, &system(&["en-US", "ja-JP"])).as_deref(),
+            Some("ja-JP")
+        );
+        // Javanese and Konkani only start with the same letters.
+        assert_eq!(text_language(Lang::En, &system(&["jav", "kok-IN"])), None);
+        assert_eq!(text_language(Lang::En, &[]), None);
     }
 
     #[test]

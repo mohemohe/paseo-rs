@@ -258,7 +258,7 @@ fn commit_family(state: &mut State, tx: &mut Tx) {
         && family != state.settings.mono_font_family
     {
         update_settings(state, |s| s.mono_font_family = family);
-        super::super::apply_mono_font(state, tx);
+        super::super::apply_fonts(state, tx);
     }
     state
         .appearance_drafts
@@ -456,6 +456,30 @@ mod tests {
             rt.font_families(),
             (crate::SANS_FAMILIES, "Menlo, ui-monospace")
         );
+    }
+
+    #[test]
+    fn fonts_follow_a_change_made_without_tx() {
+        let mut rt = appearance();
+        rt.poll = Some(|state, _, tx| crate::view::poll_fonts(state, tx));
+        rt.state.settings.mono_font_family = "Menlo".into();
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(
+            rt.font_families(),
+            (crate::SANS_FAMILIES, "Menlo, ui-monospace")
+        );
+    }
+
+    #[test]
+    fn only_japanese_text_on_windows_names_the_japanese_ui_font() {
+        for tag in ["ja", "ja-JP"] {
+            assert_eq!(crate::sans_families(true, Some(tag)), "Inter, Yu Gothic UI");
+            assert_eq!(crate::sans_families(false, Some(tag)), crate::SANS_FAMILIES);
+        }
+        for tag in [None, Some("zh-Hans-CN"), Some("ko-KR")] {
+            assert_eq!(crate::sans_families(true, tag), crate::SANS_FAMILIES);
+        }
     }
 
     #[test]

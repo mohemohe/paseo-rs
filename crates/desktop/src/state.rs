@@ -2591,7 +2591,10 @@ pub struct State {
     pub settings: AppSettings,
     pub(crate) bridge_lang: crate::i18n::LangHandle,
     pub(crate) appearance_drafts: AppearanceDrafts,
-    pub(crate) applied_mono: Option<String>,
+    /// The language Han text is drawn in (`i18n::text_language`); None outside the live app.
+    pub(crate) text_language: Option<String>,
+    /// The sans and mono families last given to Rune.
+    pub(crate) applied_fonts: Option<(&'static str, String)>,
     pub theme_preference: ThemePreference,
     /// Whether the left sidebar is shown (the titlebar toggle and ⌘B flip it).
     pub sidebar_open: bool,
@@ -3137,7 +3140,8 @@ impl Default for State {
             settings: AppSettings::default(),
             bridge_lang: Default::default(),
             appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
-            applied_mono: None,
+            text_language: None,
+            applied_fonts: None,
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             sidebar_drag_width: None,
@@ -9025,13 +9029,24 @@ fn sync_theme(state: &mut State) {
     };
 }
 
+/// Gives the bridge and Rune's text the effective display language. Rune keeps its language per
+/// process, so only the live app sets it: tests run in parallel and scenes stay deterministic.
+fn apply_language(state: &mut State) {
+    let lang = state.settings.lang();
+    state.bridge_lang.set(lang);
+    if state.live_mode && !cfg!(test) {
+        state.text_language = crate::i18n::text_language(lang, &rune::system_languages());
+        rune::text::set_language(state.text_language.as_deref());
+    }
+}
+
 pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings)) {
     let mut before = state.settings.clone();
     before.sanitize();
     f(&mut state.settings);
     state.settings.sanitize();
     if state.settings != before {
-        state.bridge_lang.set(state.settings.lang());
+        apply_language(state);
         state.prefs.set_app_settings(&state.settings);
         if state.settings.vim_keybindings != before.vim_keybindings {
             for file in state.files.values_mut() {
@@ -9044,7 +9059,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
-    state.bridge_lang.set(state.settings.lang());
+    apply_language(state);
     state.sidebar_layout = prefs.sidebar_layout();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
@@ -9061,7 +9076,7 @@ pub(crate) fn sync_preferences(state: &mut State) -> bool {
     let changed = state.prefs.sync();
     if changed.contains(APP_SETTINGS_KEY) {
         state.settings = state.prefs.app_settings();
-        state.bridge_lang.set(state.settings.lang());
+        apply_language(state);
         state.appearance_drafts = AppearanceDrafts::from(&state.settings);
         sync_theme(state);
     }

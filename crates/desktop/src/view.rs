@@ -218,18 +218,30 @@ pub(crate) fn content_width(element: El) -> El {
     }
 }
 
-fn apply_mono_font(state: &mut State, tx: &mut Tx) {
+/// Gives Rune the font families of the current settings and text language. True when they changed.
+fn apply_fonts(state: &mut State, tx: &mut Tx) -> bool {
+    let sans = crate::sans_families(cfg!(windows), state.text_language.as_deref());
     let family = &state.settings.mono_font_family;
-    if state.applied_mono.as_ref() == Some(family) {
-        return;
+    if state
+        .applied_fonts
+        .as_ref()
+        .is_some_and(|(s, m)| *s == sans && m == family)
+    {
+        return false;
     }
     let mono = if family.is_empty() {
         "ui-monospace".to_owned()
     } else {
         format!("{family}, ui-monospace")
     };
-    tx.set_font_families(crate::SANS_FAMILIES, mono);
-    state.applied_mono = Some(family.clone());
+    tx.set_font_families(sans, mono);
+    state.applied_fonts = Some((sans, family.clone()));
+    true
+}
+
+/// Follows a language change, which has no `Tx`, once the root has mounted.
+pub(crate) fn poll_fonts(state: &mut State, tx: &mut Tx) -> bool {
+    state.applied_fonts.is_some() && apply_fonts(state, tx)
 }
 
 pub(crate) fn is_compact(width: f32) -> bool {
@@ -401,7 +413,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .on_mount(|state: &mut State, tx| {
-            apply_mono_font(state, tx);
+            apply_fonts(state, tx);
             // Only the applied-family marker changed. Rune invalidates text layouts
             // itself if needed. Avoid rebuilding autofocus overlays on first paint.
             tx.live_only();
