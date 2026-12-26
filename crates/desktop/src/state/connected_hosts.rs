@@ -13,9 +13,7 @@ pub(crate) enum HostAppearanceMenu {
 pub(crate) struct HostManagement {
     pub appearance_menu: Option<HostAppearanceMenu>,
     pub picker_open: bool,
-    pub adding: bool,
-    pub connection: TextEdit,
-    pub label: TextEdit,
+    pub adding: Option<AddHostForm>,
     pub removing: Option<String>,
     pub pending: bool,
     pub error: Option<String>,
@@ -23,10 +21,8 @@ pub(crate) struct HostManagement {
 
 impl HostManagement {
     pub(super) fn close_dialog(&mut self) {
-        self.adding = false;
+        self.adding = None;
         self.removing = None;
-        self.connection = TextEdit::new("");
-        self.label = TextEdit::new("");
     }
 }
 
@@ -413,7 +409,7 @@ pub(crate) fn apply_connected_host_change(
 }
 
 // Registry mutations always belong to the managing daemon, even with a remote selection.
-fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
+pub(super) fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
     if state.host_management.pending || !state.manager_supports("connectedHosts") {
         return;
     }
@@ -424,15 +420,6 @@ fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand)
     state.host_management.pending = sent;
     state.host_management.error =
         (!sent).then(|| tr(state.settings.lang(), "ホストが利用できません").into());
-}
-
-pub(crate) fn open_add_host(state: &mut State) {
-    if !state.host_management.pending {
-        state.host_management = HostManagement {
-            adding: true,
-            ..Default::default()
-        };
-    }
 }
 
 fn decode_query_component(value: &str) -> String {
@@ -453,7 +440,7 @@ fn decode_query_component(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn normalize_connected_host(input: &str) -> String {
+pub(super) fn normalize_connected_host(input: &str) -> String {
     let Some((scheme, rest)) = input.trim().split_once("://") else {
         return input.to_owned();
     };
@@ -507,21 +494,6 @@ fn normalize_connected_host(input: &str) -> String {
         );
     }
     target
-}
-
-pub(crate) fn submit_connected_host(state: &mut State) {
-    let form = &state.host_management;
-    let connection = normalize_connected_host(form.connection.text.trim());
-    if connection.is_empty() {
-        return;
-    }
-    let label = form.label.text.trim();
-    let label = (!label.is_empty()).then(|| label.to_owned());
-    send_change(state, |server_id| BridgeCommand::AddConnectedHost {
-        server_id,
-        connection,
-        label,
-    });
 }
 
 pub(crate) fn toggle_connected_host(state: &mut State, registration_id: String, enabled: bool) {

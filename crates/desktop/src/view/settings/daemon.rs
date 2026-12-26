@@ -855,7 +855,10 @@ mod tests {
         ] {
             let (mut rt, rx) = connected_hosts_settings();
             rt.click("connected-host-add");
-            rt.click("connected-host-connection");
+            rt.click("add-host-method-direct");
+            rt.update(|s, _| crate::state::edit_add_host(s).set_uri_mode(true));
+            rt.frame(0.0);
+            rt.click("connected-host-uri");
             rt.paste(address);
             rt.click("connected-host-add-confirm");
             assert!(matches!(
@@ -921,10 +924,16 @@ mod tests {
     fn connected_hosts_add_trims_and_keeps_dialog_on_error() {
         let (mut rt, rx) = connected_hosts_settings();
         rt.click("connected-host-add");
+        rt.click("add-host-method-direct");
         rt.click("connected-host-add-confirm");
         assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rt.state.host_management.error.as_deref(),
+            Some("ホストは必須です")
+        );
         rt.click("connected-host-connection");
         rt.paste(" build.local:6767 ");
+        assert!(rt.state.host_management.error.is_none());
         rt.click("connected-host-label");
         rt.paste(" Build ");
         rt.click("connected-host-add-confirm");
@@ -932,12 +941,12 @@ mod tests {
             rx.try_recv().unwrap(),
             BridgeCommand::AddConnectedHost {
                 server_id: "test-host".into(),
-                connection: "build.local:6767".into(),
+                connection: "tcp://build.local:6767".into(),
                 label: Some("Build".into())
             }
         );
         rt.update(|s, _| crate::state::apply_connected_host_change(s, "other".into(), Ok(())));
-        assert!(rt.state.host_management.pending && rt.state.host_management.adding);
+        assert!(rt.state.host_management.pending && rt.state.host_management.adding.is_some());
         let error = "duplicate_host: Already registered";
         rt.update(|s, _| {
             crate::state::apply_connected_host_change(s, "test-host".into(), Err(error.into()))
@@ -952,7 +961,7 @@ mod tests {
                         && node.label() == Some(error)
                 )
         );
-        rt.update(|s, _| s.host_management.label = rune::TextEdit::new("  "));
+        rt.update(|s, _| crate::state::edit_add_host(s).label = rune::TextEdit::new("  "));
         rt.frame(0.0);
         rt.click("connected-host-add-confirm");
         assert!(matches!(
@@ -962,6 +971,47 @@ mod tests {
         rt.update(|s, _| crate::state::apply_connected_host_change(s, "test-host".into(), Ok(())));
         rt.frame(0.0);
         assert!(rt.find("connected-host-connection").is_none());
+    }
+
+    #[test]
+    fn connected_hosts_add_pairs_with_a_link_over_the_relay() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-add");
+        assert!(rt.find("connected-host-add-confirm").is_none());
+        rt.click("add-host-method-pair-link");
+        // The field has the focus, so the link can be pasted at once.
+        rt.paste("https://app.paseo.sh/");
+        rt.click("connected-host-add-confirm");
+        assert!(rt.state.host_management.error.is_some());
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-cancel");
+        rt.click("add-host-method-pair-link");
+        let link = "relay://relay.example:443/srv?key=k&ssl=true";
+        rt.paste(link);
+        rt.click("connected-host-password");
+        rt.paste("secret");
+        rt.click("connected-host-add-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::AddConnectedHost {
+                server_id: "test-host".into(),
+                connection: format!("{link}&password=secret"),
+                label: None
+            }
+        );
+    }
+
+    #[test]
+    fn connected_hosts_add_connects_over_ssh() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-add");
+        rt.click("add-host-method-remote-ssh");
+        rt.paste("ssh://me@build");
+        rt.click("connected-host-add-confirm");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::AddConnectedHost { connection, .. }) if connection == "ssh://me@build"
+        ));
     }
 
     #[test]

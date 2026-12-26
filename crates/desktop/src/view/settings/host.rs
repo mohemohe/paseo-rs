@@ -398,6 +398,6 @@ mod tests {
         assert!(rt.state.connected_hosts.is_empty());
         rt.click("settings-host-header");
         rt.click("settings-add-host");
-        assert!(rt.find("connected-host-connection").is_some());
+        assert!(rt.find("add-host-method-pair-link").is_some());
     }
 }

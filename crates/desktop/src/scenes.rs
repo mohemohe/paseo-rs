@@ -694,6 +694,21 @@ fn host_refusal_scene(state: &mut State) {
     }));
 }
 
+fn add_host_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    crate::state::open_add_host(state);
+}
+
+fn add_host_direct_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    crate::state::choose_add_host_step(state, crate::state::AddHostStep::Direct);
+}
+
+fn add_host_link_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    crate::state::choose_add_host_step(state, crate::state::AddHostStep::Link);
+}
+
 fn host_picker_scene(state: &mut State) {
     connected_hosts_scene(state);
     state.host_management.picker_open = true;
@@ -2547,6 +2562,9 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings-plugin-theme", plugin_theme_scene),
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
+    ("settings-add-host", add_host_scene),
+    ("settings-add-host-direct", add_host_direct_scene),
+    ("settings-add-host-link", add_host_link_scene),
     ("settings-devices", settings_devices_scene),
     ("settings-devices-access", settings_devices_access_scene),
     ("settings-devices-invite", settings_devices_invite_scene),

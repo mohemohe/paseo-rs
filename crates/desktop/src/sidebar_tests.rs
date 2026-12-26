@@ -4089,7 +4089,7 @@ fn hosts_button_add_opens_form() {
     rt.click("sidebar-hosts");
     rt.click("sidebar-host-add");
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
-    assert!(rt.find("connected-host-connection").is_some());
+    assert!(rt.find("add-host-method-pair-link").is_some());
 }
 
 #[test]

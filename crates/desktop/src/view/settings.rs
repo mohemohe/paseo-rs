@@ -6,6 +6,7 @@
 
 mod about;
 mod access;
+mod add_host;
 pub(crate) mod agent_profiles;
 mod appearance;
 mod chat;

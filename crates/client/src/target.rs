@@ -402,6 +402,27 @@ pub fn describe_target(target: &str) -> String {
     }
 }
 
+/// The target with the password its daemon asks for. A password in the target itself wins.
+pub fn target_with_password(target: &str, password: &str) -> String {
+    let has_own = || parse_daemon_endpoint(target).is_ok_and(|own| own.password.is_some());
+    if password.is_empty() || has_own() {
+        return target.to_owned();
+    }
+    if let Some(Ok((offer, _))) = paseo_relay::Offer::parse(target) {
+        return offer.uri(Some(password));
+    }
+    let separator = if target.contains('?') { '&' } else { '?' };
+    let mut target = format!("{target}{separator}password=");
+    for byte in password.bytes() {
+        if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
+            target.push(byte as char);
+        } else {
+            target.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    target
+}
+
 /// Parse a daemon target without resolving DNS or opening a connection.
 pub fn parse_daemon_endpoint(input: &str) -> Result<DaemonEndpoint, TargetError> {
     parse_endpoint_with_home(input, user_home)

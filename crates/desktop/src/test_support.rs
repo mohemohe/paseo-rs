@@ -266,9 +266,11 @@ pub fn remote_config(state: &State) -> RemoteConfig<'_> {
 
 /// Submit a connection through the add-host dialog.
 pub fn add_host(state: &mut State, address: String, label: &str) {
-    state::open_add_host(state);
-    state.host_management.connection = rune::TextEdit::new(address);
-    state.host_management.label = rune::TextEdit::new(label);
+    state::choose_add_host_step(state, state::AddHostStep::Direct);
+    let form = state::edit_add_host(state);
+    form.uri = true;
+    form.connection = rune::TextEdit::new(address);
+    form.label = rune::TextEdit::new(label);
     state::submit_connected_host(state);
 }
 
@@ -279,7 +281,7 @@ pub fn host_error(state: &State) -> Option<&str> {
 
 /// Check whether the add-host dialog is active.
 pub fn adding_host(state: &State) -> bool {
-    state.host_management.adding
+    state.host_management.adding.is_some()
 }
 
 /// Request a restart of the selected daemon.

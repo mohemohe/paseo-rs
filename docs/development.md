@@ -113,6 +113,7 @@ The fake implements only the scripted cases the tests need. Running against a re
 - `settings` (Settings on 一般)
 - `settings-plugins` (Settings → プラグイン, with a failed plugin and a log tail)
 - `settings-host-picker` and `settings-connected-hosts` (host selection and management)
+- `settings-add-host`, `settings-add-host-direct` and `settings-add-host-link` (the steps of adding a host)
 - `settings-remote-daemon` and `settings-remote-plugins` (a selected remote host)
 - `provider-detail` (provider and model controls)
 - `history` (履歴 beside the sidebar)

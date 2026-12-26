@@ -31,6 +31,7 @@ use crate::sidebar_model::{
 };
 use crate::timeline;
 
+mod add_host;
 mod browser_events;
 mod browser_host;
 mod browser_routing;
@@ -41,6 +42,7 @@ mod host_directories;
 mod host_plugins;
 mod host_profile;
 pub(crate) mod host_remote_data;
+pub(crate) use add_host::*;
 pub(crate) use connected_hosts::*;
 #[doc(hidden)]
 pub use host_access::{AccessChange, AccessSnapshot};

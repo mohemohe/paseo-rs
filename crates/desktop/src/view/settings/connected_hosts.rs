@@ -1,11 +1,9 @@
 use super::host::{display_label, status_label};
 use super::*;
-use crate::state::{
-    open_add_host, remove_connected_host, submit_connected_host, toggle_connected_host,
-};
+use crate::state::{open_add_host, remove_connected_host, toggle_connected_host};
 use crate::view::action_button;
 use paseo_protocol::ConnectedHost;
-use rune_kit::{Dialog, Kit, TextInput};
+use rune_kit::{Dialog, Kit};
 
 pub(super) fn host_card(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
@@ -16,7 +14,7 @@ pub(super) fn host_card(state: &State, t: &Theme) -> El {
         .iter()
         .map(|host| registration_row(lang, host, active, t))
         .collect();
-    if !form.adding
+    if form.adding.is_none()
         && form.removing.is_none()
         && let Some(error) = &form.error
     {
@@ -95,7 +93,7 @@ fn registration_row(lang: Lang, host: &ConnectedHost, active: bool, t: &Theme) -
     .key(format!("connected-host-{}", host.registration_id))
 }
 
-fn cancel(state: &mut State) {
+pub(super) fn cancel(state: &mut State) {
     if !state.host_management.pending {
         state.host_management = Default::default();
     }
@@ -103,68 +101,33 @@ fn cancel(state: &mut State) {
 
 pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
-    let form = &state.host_management;
-    if !state.manager_supports("connectedHosts") || (!form.adding && form.removing.is_none()) {
+    let management = &state.host_management;
+    if !state.manager_supports("connectedHosts") {
         return;
     }
-    let can_submit = state.is_connected() && !form.pending;
-    let mut body = col().w_full().padding(20.0).gap(12.0);
-    let title = if form.adding {
-        tr(lang, "ホストを追加")
-    } else {
-        tr(lang, "ホストを削除")
+    if let Some(form) = &management.adding {
+        super::add_host::dialog(state, form, t, kit, layer);
+        return;
+    }
+    let Some(host) = management.removing.as_ref().and_then(|id| {
+        let mut hosts = state.connected_hosts.iter();
+        hosts.find(|host| &host.registration_id == id)
+    }) else {
+        return;
     };
-    body.push_child(
-        text(title)
-            .w_full()
-            .wrap()
-            .font(type_scale::xl())
-            .color(t.foreground),
-    );
-    let confirm = if form.adding {
-        body.push_child(
-            TextInput::new(&form.connection)
-                .label(tr(lang, "接続先"))
-                .placeholder("host:port")
-                .width(None)
-                .read_only(form.pending)
-                .on_edit(|s: &mut State| &mut s.host_management.connection)
-                .on_submit(|s: &mut State, _| submit_connected_host(s))
-                .build(kit)
-                .key("connected-host-connection")
+    let title = tr(lang, "ホストを削除");
+    let mut body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .child(
+            text(title)
                 .w_full()
-                .autofocus(),
-        );
-        body.push_child(
-            TextInput::new(&form.label)
-                .label(tr(lang, "表示名（任意）"))
-                .placeholder(tr(lang, "表示名（任意）"))
-                .width(None)
-                .read_only(form.pending)
-                .on_edit(|s: &mut State| &mut s.host_management.label)
-                .on_submit(|s: &mut State, _| submit_connected_host(s))
-                .build(kit)
-                .key("connected-host-label")
-                .w_full(),
-        );
-        action_button(
-            "connected-host-add-confirm",
-            tr(lang, "追加"),
-            title,
-            can_submit && !form.connection.text.trim().is_empty(),
-            t.accent,
-            t.accent_foreground,
-            |s, _| submit_connected_host(s),
+                .wrap()
+                .font(type_scale::xl())
+                .color(t.foreground),
         )
-    } else {
-        let Some(host) = state
-            .connected_hosts
-            .iter()
-            .find(|host| Some(&host.registration_id) == form.removing.as_ref())
-        else {
-            return;
-        };
-        body.push_child(
+        .child(
             text(trf(
                 lang,
                 "{0} を接続されているホストから削除しますか？",
@@ -175,17 +138,7 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             .font(type_scale::base())
             .color(t.foreground_muted),
         );
-        action_button(
-            "connected-host-remove-confirm",
-            tr(lang, "削除"),
-            title,
-            can_submit,
-            t.destructive,
-            Color::WHITE,
-            |s, _| remove_connected_host(s),
-        )
-    };
-    if let Some(error) = &form.error {
+    if let Some(error) = &management.error {
         body.push_child(message_row(
             "connected-host-dialog-error".into(),
             error.clone(),
@@ -199,12 +152,20 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             "connected-host-cancel",
             tr(lang, "キャンセル"),
             tr(lang, "キャンセル"),
-            !form.pending,
+            !management.pending,
             t.surface3,
             t.foreground,
             |s, _| cancel(s),
         ))
-        .child(confirm);
+        .child(action_button(
+            "connected-host-remove-confirm",
+            tr(lang, "削除"),
+            title,
+            state.is_connected() && !management.pending,
+            t.destructive,
+            Color::WHITE,
+            |s, _| remove_connected_host(s),
+        ));
     Dialog::new("connected-host-dialog", title)
         .open(true)
         .width(460.0)
