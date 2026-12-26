@@ -1,6 +1,6 @@
 //! Desktop display language. Japanese source strings double as fallback text.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
@@ -48,29 +48,31 @@ pub fn resolve(preference: &str) -> Lang {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// The display language for the "system" setting, read from the OS once per launch, as upstream
+/// does: views ask for it many times a frame.
 fn system_language() -> Lang {
-    use objc2_foundation::NSLocale;
-    if NSLocale::preferredLanguages()
-        .firstObject()
-        .is_some_and(|s| s.to_string().starts_with("ja"))
-    {
-        Lang::Ja
-    } else {
-        Lang::En
-    }
+    static SYSTEM: OnceLock<Lang> = OnceLock::new();
+    *SYSTEM.get_or_init(|| supported_language(&rune::system_languages()))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn system_language() -> Lang {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+/// The first of the OS's preferred languages the app is translated into, or English.
+fn supported_language(system: &[String]) -> Lang {
+    system
         .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
-    if locale.is_some_and(|s| s.starts_with("ja")) {
-        Lang::Ja
-    } else {
-        Lang::En
-    }
+        .find_map(|tag| match primary_subtag(tag).as_str() {
+            "ja" => Some(Lang::Ja),
+            "en" => Some(Lang::En),
+            _ => None,
+        })
+        .unwrap_or(Lang::En)
+}
+
+/// The language of a BCP 47 tag without its script and region, in lowercase.
+fn primary_subtag(tag: &str) -> String {
+    tag.split('-')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 pub fn tr(lang: Lang, ja: &str) -> &str {
@@ -2191,6 +2193,23 @@ mod tests {
         first.set(Lang::Ja);
         assert_eq!(worker.get(), Lang::Ja);
         assert_eq!(second.get(), Lang::En);
+    }
+
+    #[test]
+    fn system_setting_takes_the_first_supported_language() {
+        for (tags, lang) in [
+            (&["ja"][..], Lang::Ja),
+            (&["ja-JP", "en-US"], Lang::Ja),
+            (&["JA-jp"], Lang::Ja),
+            (&["en-US", "ja-JP"], Lang::En),
+            (&["de-DE", "ja-JP", "en-US"], Lang::Ja),
+            (&["de-DE"], Lang::En),
+            (&["jav"], Lang::En),
+            (&[], Lang::En),
+        ] {
+            let tags: Vec<_> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+            assert_eq!(supported_language(&tags), lang, "{tags:?}");
+        }
     }
 
     #[test]
